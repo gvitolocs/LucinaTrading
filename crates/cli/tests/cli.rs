@@ -71,6 +71,7 @@ fn help_lists_the_phase_one_surface_and_no_live_command() {
         "status",
         "ingest-csv",
         "ingest-eu",
+        "report",
         "backtest",
         "paper-check",
         "paper-cycle",
@@ -95,9 +96,10 @@ fn help_lists_the_phase_one_surface_and_no_live_command() {
 #[test]
 fn every_subcommand_documents_its_flags() {
     let dir = tempfile::TempDir::new().unwrap();
-    let cases: [(&str, &[&str]); 6] = [
+    let cases: [(&str, &[&str]); 7] = [
         ("status", &["--policy", "--mybook", "--journal"]),
         ("ingest-csv", &["--symbol", "--input", "--mybook"]),
+        ("report", &["--policy", "--mybook", "--journal"]),
         (
             "ingest-eu",
             &["--symbols", "--range", "--map", "--base-url", "--mybook"],
@@ -647,4 +649,419 @@ async fn ingest_eu_overrides_the_mapping_and_reports_a_partial_run() {
             .any(|url| url.starts_with("/v8/finance/chart/SAPX.DE")),
         "{called:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// report
+// ---------------------------------------------------------------------------
+
+use chrono::{TimeZone, Utc};
+use lucina_trading_core::{
+    DailyLogEntry, ExecutionMode, Fill, MarketObservation, OrderState, OrderStatus, OrderType,
+    Position, RejectionCode, RejectionReason, Side, TimeValidity, TradeCandidate,
+};
+use lucina_trading_storage::Journal;
+
+fn observed(hour: u32) -> chrono::DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 7, hour, 0, 0).unwrap()
+}
+
+/// A paper journal that already traded: a held position with its rationale, an
+/// closed round trip, one refused candidate and one untouched instrument.
+fn seed_paper_journal(dir: &Path) -> String {
+    let path = dir.join("lucina.db");
+    let journal = Journal::open(&path).expect("journal opens");
+    journal
+        .record_order_with_rationale(
+            ExecutionMode::Paper,
+            &OrderStatus {
+                order_id: "o-1".to_string(),
+                client_order_id: Some("cid-1".to_string()),
+                symbol: "VWCEd_EQ".to_string(),
+                side: Side::Buy,
+                order_type: OrderType::Limit,
+                time_validity: TimeValidity::Day,
+                currency: "EUR".to_string(),
+                requested_quantity: 2.0,
+                filled_quantity: 2.0,
+                limit_price: Some(112.4),
+                average_fill_price: Some(112.4),
+                state: OrderState::Filled,
+                status_message: None,
+                created_at: observed(9),
+                updated_at: observed(9),
+            },
+            Some("25-day SMA divergence -8.42% <= -8.00% threshold; limit buy at 112.40 EUR"),
+        )
+        .expect("order journaled");
+    journal
+        .record_fill(
+            ExecutionMode::Paper,
+            &Fill {
+                fill_id: "f-1".to_string(),
+                order_id: "o-1".to_string(),
+                symbol: "VWCEd_EQ".to_string(),
+                side: Side::Buy,
+                quantity: 2.0,
+                price: 112.4,
+                commission: 1.0,
+                fx_fee: 0.0,
+                currency: "EUR".to_string(),
+                timestamp: observed(9),
+            },
+        )
+        .expect("fill journaled");
+    journal
+        .record_order_with_rationale(
+            ExecutionMode::Paper,
+            &OrderStatus {
+                order_id: "o-2".to_string(),
+                client_order_id: Some("cid-2".to_string()),
+                symbol: "SAPd_EQ".to_string(),
+                side: Side::Sell,
+                order_type: OrderType::Limit,
+                time_validity: TimeValidity::Day,
+                currency: "EUR".to_string(),
+                requested_quantity: 1.0,
+                filled_quantity: 1.0,
+                limit_price: Some(96.0),
+                average_fill_price: Some(96.0),
+                state: OrderState::Filled,
+                status_message: None,
+                created_at: observed(9),
+                updated_at: observed(9),
+            },
+            Some("stop 7% breached at 96.0000 against a 103.0000 average cost; exit"),
+        )
+        .expect("exit journaled");
+    for (id, symbol, side, quantity, price, commission, day) in [
+        ("f-2", "SAPd_EQ", Side::Buy, 1.0, 100.0, 0.5, 4),
+        ("f-3", "SAPd_EQ", Side::Sell, 1.0, 96.0, 0.5, 7),
+    ] {
+        journal
+            .record_fill(
+                ExecutionMode::Paper,
+                &Fill {
+                    fill_id: id.to_string(),
+                    order_id: format!("o-{id}"),
+                    symbol: symbol.to_string(),
+                    side,
+                    quantity,
+                    price,
+                    commission,
+                    fx_fee: 0.0,
+                    currency: "EUR".to_string(),
+                    timestamp: Utc.with_ymd_and_hms(2026, 12, day, 9, 0, 0).unwrap(),
+                },
+            )
+            .expect("exit fills journaled");
+    }
+    journal
+        .record_rejected_candidate(
+            &TradeCandidate {
+                candidate_id: "c-1".to_string(),
+                symbol: "SAPd_EQ".to_string(),
+                side: Side::Buy,
+                quantity: 1.0,
+                limit_price: 180.0,
+                expected_notional: 180.0,
+                currency: "EUR".to_string(),
+                sma: 190.0,
+                divergence: -0.0526,
+                rationale: "dip detected".to_string(),
+                created_at: observed(9),
+                mode: ExecutionMode::Paper,
+            },
+            &[RejectionReason::new(
+                RejectionCode::SpreadAboveMaximum,
+                "spread 31.2 bps > 25.0 bps max",
+            )],
+        )
+        .expect("rejection journaled");
+    journal
+        .record_observation(&MarketObservation {
+            symbol: "ASMLa_EQ".to_string(),
+            observed_at: observed(9),
+            last_price: 700.0,
+            bid: None,
+            ask: None,
+            spread_bps: Some(12.0),
+            daily_volume: 120_000.0,
+            sma: Some(720.0),
+            divergence: Some(-0.0278),
+            mode: ExecutionMode::Paper,
+        })
+        .expect("observation journaled");
+    journal
+        .upsert_position(
+            &Position {
+                symbol: "VWCEd_EQ".to_string(),
+                quantity: 2.0,
+                average_price: 112.4,
+                current_price: Some(113.0),
+                market_value: 226.0,
+                unrealised_pnl: 1.2,
+                currency: "EUR".to_string(),
+            },
+            observed(9),
+        )
+        .expect("position mirrored");
+    journal
+        .record_daily_log(
+            &DailyLogEntry {
+                day: chrono::NaiveDate::from_ymd_opt(2026, 11, 2).unwrap(),
+                mode: ExecutionMode::Paper,
+                starting_capital: 2000.0,
+                ending_capital: 2000.0,
+                realised_pnl: 0.0,
+                unrealised_pnl: 0.0,
+                commission_total: 1.0,
+                fx_fee_total: 0.0,
+                orders_submitted: 1,
+                orders_filled: 1,
+                candidates_rejected: 1,
+                gpu_window_open_at_log: true,
+                notes: "seed".to_string(),
+            },
+            observed(9),
+        )
+        .expect("day logged");
+    journal.checkpoint().expect("checkpointed");
+    drop(journal);
+    path.to_string_lossy().into_owned()
+}
+
+/// Benchmark bars in the archive, through the supported ingest path.
+fn seed_benchmark(dir: &Path) -> String {
+    let root = dir.join("mybook");
+    std::fs::create_dir_all(&root).expect("archive root");
+    let csv = write(
+        dir,
+        "vwce.csv",
+        "date,open,high,low,close,volume\n2026-06-02,100.0,100.5,99.5,100.0,120000\n2026-06-03,100.0,103.5,100.0,103.1,140000\n",
+    );
+    let (out, err, ok) = stdout(
+        dir,
+        &[
+            "ingest-csv",
+            "--symbol",
+            "VWCEd_EQ",
+            "--input",
+            &csv,
+            "--currency",
+            "EUR",
+            "--mybook",
+            &root.to_string_lossy(),
+        ],
+    );
+    assert!(ok, "{err}\n{out}");
+    root.to_string_lossy().into_owned()
+}
+
+#[test]
+fn report_answers_when_nothing_is_ready() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mybook = dir.path().join("mybook");
+    std::fs::create_dir_all(&mybook).unwrap();
+    let (out, err, ok) = stdout(
+        dir.path(),
+        &[
+            "report",
+            "--mybook",
+            &mybook.to_string_lossy(),
+            "--journal",
+            &dir.path().join("lucina.db").to_string_lossy(),
+        ],
+    );
+    assert!(ok, "{err}");
+    // An empty book is a valid answer, not a crash: no numbers are invented.
+    assert!(out.contains("LucinaTrading PAPER idle"), "{out}");
+    assert!(out.contains("account      unreadable"), "{out}");
+    assert!(out.contains("since start  unknown"), "{out}");
+    assert!(out.contains("positions    flat"), "{out}");
+    assert!(out.contains("decisions    last 0"), "{out}");
+    // The demo credentials are not in this sandboxed environment.
+    assert!(out.contains("errors"), "{out}");
+    assert!(out.contains("credentials"), "{out}");
+    assert!(
+        out.lines().count() <= 40,
+        "{} lines:\n{out}",
+        out.lines().count()
+    );
+}
+
+#[test]
+fn report_json_describes_the_paper_book() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let journal = seed_paper_journal(dir.path());
+    let mybook = seed_benchmark(dir.path());
+    let policy = funded_policy(dir.path());
+    let (out, err, ok) = stdout(
+        dir.path(),
+        &[
+            "--json",
+            "report",
+            "--policy",
+            &policy,
+            "--mybook",
+            &mybook,
+            "--journal",
+            &journal,
+        ],
+    );
+    assert!(ok, "{err}");
+    let value: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+    assert_eq!(value["command"], "report");
+    assert_eq!(value["mode"], "paper");
+    assert_eq!(value["running"], false);
+    assert!(value["as_of"].is_string());
+    assert_eq!(value["mybook_healthy"], true);
+    assert_eq!(value["journal_healthy"], true);
+    assert_eq!(value["positions_source"], "journal");
+    // No credentials in this environment: the account stays null, not zero.
+    assert!(!value["recent_errors"].as_array().unwrap().is_empty());
+    // Capital comes from the policy, the benchmark from the archive.
+    assert_eq!(value["account"]["starting_capital"], 2000.0);
+    assert_eq!(
+        value["account"]["capital_basis"],
+        "policy.experimental_capital"
+    );
+    assert_eq!(value["account"]["benchmark_symbol"], "VWCEd_EQ");
+    let benchmark = value["account"]["benchmark_return_pct"].as_f64().unwrap();
+    assert!((benchmark - 3.1).abs() < 1e-9, "{benchmark}");
+    assert!(value["account"]["pnl_abs"].is_null());
+    assert!(value["account"]["excess_return_pct"].is_null());
+    // Realised P&L is rebuilt from the journaled fills, fees included: the SAP
+    // round trip cost 100.50 and returned 95.50.
+    let realised = value["account"]["realised_pnl"].as_f64().unwrap();
+    assert!((realised + 5.0).abs() < 1e-9, "{realised}");
+    let today = value["account"]["realised_pnl_today"].as_f64().unwrap();
+    assert!((today + 5.0).abs() < 1e-9, "{today}");
+
+    let decisions = value["recent_decisions"].as_array().unwrap();
+    assert_eq!(decisions.len(), 4, "{decisions:?}");
+    let actions: Vec<&str> = decisions
+        .iter()
+        .map(|entry| entry["action"].as_str().unwrap())
+        .collect();
+    for expected in ["BUY", "SELL", "REJECTED", "HOLD"] {
+        assert!(actions.contains(&expected), "{actions:?}");
+    }
+    let buy = decisions
+        .iter()
+        .find(|entry| entry["action"] == "BUY")
+        .unwrap();
+    assert_eq!(buy["symbol"], "VWCEd_EQ");
+    assert_eq!(buy["price"], 112.4);
+    assert_eq!(buy["quantity"], 2.0);
+    assert!(
+        buy["reason"]
+            .as_str()
+            .unwrap()
+            .contains("limit buy at 112.40 EUR"),
+        "{buy:?}"
+    );
+    let rejected = decisions
+        .iter()
+        .find(|entry| entry["action"] == "REJECTED")
+        .unwrap();
+    assert!(
+        rejected["reason"]
+            .as_str()
+            .unwrap()
+            .contains("spread_above_maximum"),
+        "{rejected:?}"
+    );
+
+    let positions = value["positions"].as_array().unwrap();
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0]["symbol"], "VWCEd_EQ");
+    assert_eq!(positions[0]["current_price"], 113.0);
+    assert_eq!(
+        positions[0]["entry_rationale"],
+        "25-day SMA divergence -8.42% <= -8.00% threshold; limit buy at 112.40 EUR"
+    );
+}
+
+#[test]
+fn report_text_justifies_every_choice_in_forty_lines() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let journal = seed_paper_journal(dir.path());
+    let mybook = seed_benchmark(dir.path());
+    let policy = funded_policy(dir.path());
+    let (out, err, ok) = stdout(
+        dir.path(),
+        &[
+            "report",
+            "--policy",
+            &policy,
+            "--mybook",
+            &mybook,
+            "--journal",
+            &journal,
+        ],
+    );
+    assert!(ok, "{err}");
+    assert!(
+        out.lines().count() <= 40,
+        "{} lines:\n{out}",
+        out.lines().count()
+    );
+    // Exact figures Lucina has to be able to repeat.
+    assert!(
+        out.contains(
+            "account      started 2000.00 EUR (policy.experimental_capital) -> no account read"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("realised     -5.00 EUR closed so far, -5.00 EUR today"),
+        "{out}"
+    );
+    assert!(out.contains("benchmark    VWCEd_EQ +3.10%"), "{out}");
+    assert!(out.contains("positions    1"), "{out}");
+    assert!(
+        out.contains("VWCEd_EQ 2.0000 @ 112.4000 EUR -> 113.0000"),
+        "{out}"
+    );
+    assert!(
+        out.contains("entry      25-day SMA divergence -8.42% <= -8.00% threshold"),
+        "{out}"
+    );
+    assert!(out.contains("BUY"), "{out}");
+    assert!(out.contains("stop 7% breached at 96.0000"), "{out}");
+    assert!(
+        out.contains("rejected: spread_above_maximum: spread 31.2 bps > 25.0 bps max"),
+        "{out}"
+    );
+    assert!(out.contains("HOLD"), "{out}");
+    assert!(out.contains("25-day SMA 720.0000"), "{out}");
+    assert!(out.contains("no demo credentials"), "{out}");
+    // Nothing secret-shaped leaks into a report meant for a chat window.
+    assert!(!out.to_ascii_lowercase().contains("api_key"), "{out}");
+}
+
+#[test]
+fn report_without_a_policy_falls_back_to_the_first_logged_day() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let journal = seed_paper_journal(dir.path());
+    let mybook = dir.path().join("mybook");
+    std::fs::create_dir_all(&mybook).unwrap();
+    let (out, err, ok) = stdout(
+        dir.path(),
+        &[
+            "report",
+            "--mybook",
+            &mybook.to_string_lossy(),
+            "--journal",
+            &journal,
+        ],
+    );
+    assert!(ok, "{err}");
+    assert!(
+        // No policy and no account read, so the currency is not known either.
+        out.contains("account      started 2000.00 base (journal daily_logbook 2026-11-02) -> no account read"),
+        "{out}"
+    );
+    assert!(out.contains("VWCEd_EQ unpriced"), "{out}");
 }

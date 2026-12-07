@@ -8,6 +8,7 @@
 
 mod commands;
 mod csv;
+mod explain;
 mod pnl;
 mod yahoo;
 
@@ -118,6 +119,16 @@ enum Command {
         /// Currency conversion fee, in basis points, for foreign listings.
         #[arg(long, value_name = "BPS", default_value_t = 0.0)]
         fx_fee_bps: f64,
+    },
+    /// Report what the book is worth, up or down by how much, and why.
+    Report {
+        /// Policy file, for the declared starting capital and base currency.
+        #[arg(long, value_name = "PATH")]
+        policy: Option<PathBuf>,
+        #[arg(long, value_name = "PATH")]
+        mybook: Option<PathBuf>,
+        #[arg(long, value_name = "PATH")]
+        journal: Option<PathBuf>,
     },
     /// Read the Trading 212 demo account and reconcile it against the journal.
     PaperCheck {
@@ -278,6 +289,19 @@ async fn dispatch(cli: &Cli) -> Result<commands::Rendered> {
                 now,
             };
             commands::backtest(&run).context("backtest cycle failed")
+        }
+        Command::Report {
+            policy,
+            mybook,
+            journal,
+        } => {
+            let paths = Paths {
+                mybook: mybook.clone(),
+                journal: journal.clone(),
+            };
+            commands::report(policy.as_deref(), &paths, now)
+                .await
+                .context("report failed")
         }
         Command::PaperCheck {
             policy,

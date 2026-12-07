@@ -30,6 +30,7 @@ use lucina_trading_strategy::{
 };
 
 use crate::csv::read_bars;
+use crate::explain::{self, ReportError};
 use crate::pnl;
 use crate::yahoo;
 
@@ -1030,6 +1031,140 @@ fn drift_lines(report: &ReconciliationReport) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------
+// report
+// ---------------------------------------------------------------------------
+
+/// Read the demo account for the report, never failing: a missing credential
+/// file or a rate-limited venue becomes an entry in `recent_errors` instead of
+/// an exit code, because `/state` and `/observe` must always answer.
+pub async fn read_demo_account(
+    base_currency: Option<&str>,
+    now: DateTime<Utc>,
+) -> (Option<AccountSummary>, Vec<Position>, Vec<ReportError>) {
+    let credentials = match Trading212Credentials::load(None) {
+        Ok(credentials) => credentials,
+        Err(error) => {
+            return (
+                None,
+                Vec::new(),
+                vec![ReportError::new(
+                    "broker",
+                    format!("no demo credentials available: {error}"),
+                    now,
+                )],
+            );
+        }
+    };
+    let mut client = Trading212Client::paper(credentials);
+    if let Some(currency) = base_currency {
+        client = client.with_account_currency(currency.to_ascii_uppercase());
+    }
+    let summary = match client.account_summary().await {
+        Ok(summary) => summary,
+        Err(error) => {
+            return (
+                None,
+                Vec::new(),
+                vec![ReportError::new(
+                    "broker",
+                    format!("account summary request failed: {error}"),
+                    now,
+                )],
+            );
+        }
+    };
+    let mut failures = Vec::new();
+    let positions = match client.positions().await {
+        Ok(positions) => positions,
+        Err(error) => {
+            failures.push(ReportError::new(
+                "broker",
+                format!("positions request failed: {error}"),
+                now,
+            ));
+            Vec::new()
+        }
+    };
+    (Some(summary), positions, failures)
+}
+
+/// Render an already-assembled state report.
+pub fn render_report(state: &explain::TradingStateReport) -> Result<Rendered> {
+    let mut out = Rendered::new("report", serde_json::to_value(state)?);
+    for line in explain::observe_text(state).lines() {
+        out.line(line.to_string());
+    }
+    Ok(out)
+}
+
+/// Assemble the current state, reading the demo account first and falling back to
+/// the journaled position snapshot when the venue is dark. Never fails: whatever
+/// could not be read is listed in `recent_errors` instead.
+pub async fn gather_state(
+    policy_path: Option<&Path>,
+    paths: &Paths,
+    running: bool,
+    now: DateTime<Utc>,
+) -> explain::TradingStateReport {
+    let base_currency = policy_path.and_then(|path| {
+        CapitalPolicy::load(path)
+            .ok()
+            .and_then(|policy| policy.base_currency().map(str::to_owned))
+    });
+    let (account, mut positions, mut failures) =
+        read_demo_account(base_currency.as_deref(), now).await;
+    let mut positions_source = "broker";
+    if positions.is_empty() {
+        positions = journal_positions(paths, &mut failures, now);
+        positions_source = if positions.is_empty() {
+            "none"
+        } else {
+            "journal"
+        };
+    }
+    let mut request = explain::ReportRequest::idle(now, paths.clone());
+    request.policy_path = policy_path.map(PathBuf::from);
+    request.running = running;
+    request.account = account;
+    request.positions = positions;
+    request.positions_source = positions_source;
+    request.failures = failures;
+    explain::build(&request)
+}
+
+/// `lucina-trading report`: the portfolio justification for Lucina to read out.
+pub async fn report(
+    policy_path: Option<&Path>,
+    paths: &Paths,
+    now: DateTime<Utc>,
+) -> Result<Rendered> {
+    render_report(&gather_state(policy_path, paths, false, now).await).context("report failed")
+}
+
+/// The last positions mirrored into the journal, used when the venue is dark.
+fn journal_positions(
+    paths: &Paths,
+    failures: &mut Vec<ReportError>,
+    now: DateTime<Utc>,
+) -> Vec<Position> {
+    let path = paths.journal_path();
+    if !path.exists() {
+        return Vec::new();
+    }
+    match Journal::open(&path).and_then(|journal| journal.load_positions()) {
+        Ok(positions) => positions,
+        Err(error) => {
+            failures.push(ReportError::new(
+                "journal",
+                format!("{} positions unreadable: {error}", path.display()),
+                now,
+            ));
+            Vec::new()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // paper-cycle
 // ---------------------------------------------------------------------------
 
@@ -1333,7 +1468,11 @@ pub async fn paper_cycle(run: &PaperCycleRun) -> Result<Rendered> {
         if decision.is_approved() && !run.dry_run {
             match client.place_limit_order(&request).await {
                 Ok(status) => {
-                    journal.record_order(ExecutionMode::Paper, &status)?;
+                    journal.record_order_with_rationale(
+                        ExecutionMode::Paper,
+                        &status,
+                        Some(&candidate.rationale),
+                    )?;
                     let refreshed = match client.get_order(&status.order_id).await {
                         Ok(fresh) => {
                             journal.record_order(ExecutionMode::Paper, &fresh)?;

@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS orders (
     average_fill_price REAL,
     state              TEXT NOT NULL,
     status_message     TEXT,
+    rationale          TEXT,
     currency           TEXT NOT NULL,
     mode               TEXT NOT NULL,
     created_at         TEXT NOT NULL,
@@ -160,11 +161,27 @@ pub struct JournalHealth {
     pub message: Option<String>,
 }
 
+/// Journals written before rationales existed carry no such column. Adding it in
+/// place keeps an existing audit trail readable instead of asking the operator to
+/// delete a journal they rely on.
+fn add_rationale_column(connection: &Connection) -> Result<()> {
+    let present = connection
+        .prepare("SELECT 1 FROM pragma_table_info('orders') WHERE name = 'rationale'")?
+        .exists([])?;
+    if !present {
+        connection.execute("ALTER TABLE orders ADD COLUMN rationale TEXT", [])?;
+    }
+    Ok(())
+}
+
 /// A journaled order plus the execution mode it was submitted under.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JournaledOrder {
     pub mode: ExecutionMode,
     pub status: OrderStatus,
+    /// Why the strategy asked for this order, kept so a filled position can
+    /// still be justified long after the bars that produced it have moved.
+    pub rationale: Option<String>,
 }
 
 /// A rejected candidate and the reasons the risk engine reported.
@@ -194,6 +211,7 @@ impl Journal {
         // WAL keeps readers non-blocking; FULL makes every commit durable.
         connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?;
         connection.execute_batch(SCHEMA)?;
+        add_rationale_column(&connection)?;
         Ok(Self { connection, path })
     }
 
@@ -237,12 +255,26 @@ impl Journal {
 
     /// Insert or update an order row.
     pub fn record_order(&self, mode: ExecutionMode, order: &OrderStatus) -> Result<()> {
+        self.record_order_with_rationale(mode, order, None)
+    }
+
+    /// Record an order together with the decision text that produced it.
+    ///
+    /// A later refresh of the same order id must not blank a rationale that was
+    /// already earned, so the update arm keeps the stored text whenever this
+    /// call brings none.
+    pub fn record_order_with_rationale(
+        &self,
+        mode: ExecutionMode,
+        order: &OrderStatus,
+        rationale: Option<&str>,
+    ) -> Result<()> {
         self.connection.execute(
             r#"INSERT INTO orders (
                    order_id, client_order_id, symbol, side, order_type, time_validity,
                    requested_quantity, filled_quantity, limit_price, average_fill_price,
-                   state, status_message, currency, mode, created_at, updated_at
-               ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
+                   state, status_message, rationale, currency, mode, created_at, updated_at
+               ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
                ON CONFLICT(order_id) DO UPDATE SET
                    client_order_id = excluded.client_order_id,
                    requested_quantity = excluded.requested_quantity,
@@ -250,6 +282,7 @@ impl Journal {
                    average_fill_price = excluded.average_fill_price,
                    state = excluded.state,
                    status_message = excluded.status_message,
+                   rationale = COALESCE(excluded.rationale, orders.rationale),
                    updated_at = excluded.updated_at"#,
             params![
                 order.order_id,
@@ -264,6 +297,7 @@ impl Journal {
                 order.average_fill_price,
                 order.state.as_str(),
                 order.status_message,
+                rationale,
                 order.currency,
                 mode.as_str(),
                 Self::text(order.created_at),
@@ -445,7 +479,7 @@ impl Journal {
         let mut statement = self.connection.prepare(
             "SELECT order_id, client_order_id, symbol, side, order_type, time_validity,
                     requested_quantity, filled_quantity, limit_price, average_fill_price,
-                    state, status_message, currency, mode, created_at, updated_at
+                    state, status_message, rationale, currency, mode, created_at, updated_at
              FROM orders ORDER BY created_at, order_id",
         )?;
         let rows = statement.query_map([], |row| {
@@ -462,10 +496,11 @@ impl Journal {
                 row.get::<_, Option<f64>>(9)?,
                 row.get::<_, String>(10)?,
                 row.get::<_, Option<String>>(11)?,
-                row.get::<_, String>(12)?,
+                row.get::<_, Option<String>>(12)?,
                 row.get::<_, String>(13)?,
                 row.get::<_, String>(14)?,
                 row.get::<_, String>(15)?,
+                row.get::<_, String>(16)?,
             ))
         })?;
         let mut orders = Vec::new();
@@ -483,12 +518,14 @@ impl Journal {
                 average_fill_price,
                 state,
                 status_message,
+                rationale,
                 currency,
                 mode,
                 created_at,
                 updated_at,
             ) = row?;
             orders.push(JournaledOrder {
+                rationale,
                 mode: parse_mode(&mode)?,
                 status: OrderStatus {
                     order_id,
@@ -1032,6 +1069,96 @@ mod tests {
             .load_orders_for_symbol("SAPd_EQ")
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn a_recorded_rationale_survives_the_next_status_refresh() {
+        let temp = tempfile::tempdir().unwrap();
+        let journal = journal(temp.path());
+        journal
+            .record_order_with_rationale(
+                ExecutionMode::Paper,
+                &status("o-1", OrderState::Pending, 0.0),
+                Some("25-day SMA divergence -8.42% <= -8.00% threshold; limit buy at 112.40 EUR"),
+            )
+            .unwrap();
+        let reloaded = journal.load_orders().unwrap().pop().unwrap();
+        assert_eq!(
+            reloaded.rationale.as_deref(),
+            Some("25-day SMA divergence -8.42% <= -8.00% threshold; limit buy at 112.40 EUR")
+        );
+
+        // A later read of the same order carries no rationale of its own; the
+        // decision text must not be traded away for the newer state.
+        journal
+            .record_order(
+                ExecutionMode::Paper,
+                &status("o-1", OrderState::Filled, 2.0),
+            )
+            .unwrap();
+        let reloaded = journal.load_orders().unwrap().pop().unwrap();
+        assert_eq!(reloaded.status.state, OrderState::Filled);
+        assert!(reloaded.rationale.is_some());
+
+        // An explicit newer text does win.
+        journal
+            .record_order_with_rationale(
+                ExecutionMode::Paper,
+                &status("o-1", OrderState::Filled, 2.0),
+                Some("stop 7% breached; exit at market"),
+            )
+            .unwrap();
+        assert_eq!(
+            journal
+                .load_orders()
+                .unwrap()
+                .pop()
+                .unwrap()
+                .rationale
+                .as_deref(),
+            Some("stop 7% breached; exit at market")
+        );
+    }
+
+    #[test]
+    fn a_journal_written_without_rationales_is_upgraded_in_place() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("old.db");
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection.execute_batch(SCHEMA).unwrap();
+            // What the first journals looked like, before a rationale existed.
+            connection
+                .execute_batch("ALTER TABLE orders DROP COLUMN rationale")
+                .unwrap();
+            let rows = connection
+                .prepare("SELECT 1 FROM pragma_table_info('orders') WHERE name = 'rationale'")
+                .unwrap()
+                .exists([])
+                .unwrap();
+            assert!(!rows, "the fixture must not already have the column");
+            connection
+                .execute(
+                    r#"INSERT INTO orders (
+                       order_id, client_order_id, symbol, side, order_type, time_validity,
+                       requested_quantity, filled_quantity, limit_price, average_fill_price,
+                       state, status_message, currency, mode, created_at, updated_at
+                   ) VALUES ('o-1',NULL,'VWCEd_EQ','buy','limit','DAY',2.0,2.0,11.0,10.9,
+                             'filled',NULL,'EUR','paper',?1,?2)"#,
+                    params![Journal::text(ts()), Journal::text(ts())],
+                )
+                .unwrap();
+        }
+
+        let journal = Journal::open(&path).expect("a legacy journal opens");
+        let orders = journal.load_orders().unwrap();
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].rationale, None);
+        assert_eq!(orders[0].status.state, OrderState::Filled);
+
+        // The added column is durable: reopening does not migrate twice.
+        let journal = Journal::open(&path).expect("the migrated journal reopens");
+        assert_eq!(journal.load_orders().unwrap().len(), 1);
     }
 
     #[test]
