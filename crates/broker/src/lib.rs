@@ -18,7 +18,7 @@ use lucina_trading_core::{
 pub mod sim;
 pub mod trading212;
 
-pub use sim::{SimBroker, SimConfig};
+pub use sim::{SimBroker, SimConfig, SimCosts};
 pub use trading212::{Trading212Client, Trading212Credentials, LIVE_BASE_URL, PAPER_BASE_URL};
 
 /// Errors raised while talking to a broker.

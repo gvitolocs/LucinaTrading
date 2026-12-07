@@ -190,6 +190,31 @@ impl SimBroker {
         self.lock().orders.clone()
     }
 
+    /// Open positions as the ledger sees them, without the async round trip.
+    pub fn holdings(&self) -> Vec<Position> {
+        let state = self.lock();
+        state
+            .positions
+            .values()
+            .map(|position| {
+                let price = state
+                    .last_prices
+                    .get(&position.symbol)
+                    .copied()
+                    .unwrap_or(position.average_price);
+                Position {
+                    symbol: position.symbol.clone(),
+                    quantity: position.quantity,
+                    average_price: position.average_price,
+                    current_price: Some(price),
+                    market_value: position.quantity * price,
+                    unrealised_pnl: (price - position.average_price) * position.quantity,
+                    currency: position.currency.clone(),
+                }
+            })
+            .collect()
+    }
+
     pub fn bars_applied(&self) -> usize {
         self.lock().bars_applied
     }
@@ -514,27 +539,7 @@ impl Broker for SimBroker {
     }
 
     async fn positions(&self) -> Result<Vec<Position>> {
-        let state = self.lock();
-        Ok(state
-            .positions
-            .values()
-            .map(|position| {
-                let price = state
-                    .last_prices
-                    .get(&position.symbol)
-                    .copied()
-                    .unwrap_or(position.average_price);
-                Position {
-                    symbol: position.symbol.clone(),
-                    quantity: position.quantity,
-                    average_price: position.average_price,
-                    current_price: Some(price),
-                    market_value: position.quantity * price,
-                    unrealised_pnl: (price - position.average_price) * position.quantity,
-                    currency: position.currency.clone(),
-                }
-            })
-            .collect())
+        Ok(self.holdings())
     }
 
     async fn open_orders(&self) -> Result<Vec<OrderStatus>> {

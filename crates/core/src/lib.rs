@@ -9,7 +9,7 @@ pub mod types;
 
 pub use policy::{CapitalPolicy, PolicyError, RiskDecision, RiskEngine, ShutdownPolicy};
 pub use scheduler::{
-    is_eu_market_hours, is_gpu_window_open, next_gpu_window_start, GpuJob, GpuJobQueue,
+    copenhagen, is_eu_market_hours, is_gpu_window_open, next_gpu_window_start, GpuJob, GpuJobQueue,
 };
 pub use types::{
     AccountSummary, Bar, DailyLogEntry, ExecutionMode, Fill, MarketContext, MarketObservation,
