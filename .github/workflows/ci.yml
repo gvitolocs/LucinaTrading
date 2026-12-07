@@ -6,7 +6,7 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'prop/**']
   pull_request:
   workflow_dispatch:
 
@@ -49,3 +49,24 @@ jobs:
       # are stubbed with wiremock, so this passes on a runner with no credentials.
       - name: Tests
         run: cargo test --workspace --locked
+
+  # Singular property verification. A branch named prop/<something> carries exactly one
+  # property suite; the filter selects it by name and a branch without prop_ tests — main
+  # today — reports zero matches and still exits 0.
+  property-verify:
+    name: property verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          rustup show active-toolchain
+          cargo --version
+
+      - name: Cache build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Property tests
+        run: cargo test --workspace --locked prop_
