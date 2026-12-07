@@ -139,10 +139,9 @@ pub fn status(policy_path: Option<&Path>, paths: &Paths, now: DateTime<Utc>) -> 
         out.line("gpu window     OPEN — closes 23:00 Europe/Copenhagen");
     } else {
         out.line(format!(
-            "gpu window     closed — next opens {next}",
-            next = next
-                .with_timezone(&copenhagen())
-                .format("%Y-%m-%d %H:%M:%S %Z")
+            "gpu window     closed — next opens {} Europe/Copenhagen",
+            next.with_timezone(&copenhagen())
+                .format("%Y-%m-%d %H:%M:%S")
         ));
     }
     out.line(format!(
@@ -2134,6 +2133,39 @@ VWCEd_EQ = "global-equities"
         assert!(out.value["gpu_window"]["open"] == json!(true));
         assert!(out.render(true).starts_with('{'));
         assert_eq!(out.value["command"], json!("status"));
+    }
+
+    #[test]
+    fn status_names_the_timezone_on_both_window_edges() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let paths = Paths {
+            mybook: Some(dir.path().join("mybook")),
+            journal: Some(dir.path().join("journal.db")),
+        };
+        let line_at = |utc: DateTime<Utc>| {
+            status(None, &paths, utc)
+                .unwrap()
+                .render(false)
+                .lines()
+                .find(|line| line.starts_with("gpu window"))
+                .unwrap_or_default()
+                .to_string()
+        };
+        // 2026-12-07 06:00 UTC is 07:00 CET: closed, and opens 08:00 the same morning.
+        assert_eq!(
+            line_at(Utc.with_ymd_and_hms(2026, 12, 7, 6, 0, 0).unwrap()),
+            "gpu window     closed — next opens 2026-12-07 08:00:00 Europe/Copenhagen"
+        );
+        // 2026-12-07 23:30 UTC is 00:30 CET the next morning: closed.
+        assert_eq!(
+            line_at(Utc.with_ymd_and_hms(2026, 12, 7, 23, 30, 0).unwrap()),
+            "gpu window     closed — next opens 2026-12-08 08:00:00 Europe/Copenhagen"
+        );
+        // 2026-12-07 09:00 UTC is 10:00 CET: open.
+        assert_eq!(
+            line_at(fixed_now()),
+            "gpu window     OPEN — closes 23:00 Europe/Copenhagen"
+        );
     }
 
     #[test]
