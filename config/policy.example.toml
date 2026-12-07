@@ -1,0 +1,87 @@
+# LucinaTrading — example capital / risk policy.
+#
+# This file is a TEMPLATE, not a live configuration. It is safe to read in CI.
+# Monetary and risk limits are deliberately commented out: LucinaTrading never
+# invents live monetary defaults in code. Copy this file, uncomment the fields
+# you intend to enforce and fill in values you own.
+#
+#   cp config/policy.example.toml ~/.config/lucina-trading/policy.toml
+#
+# Loading: `lucina-trading status --policy <path>` prints which fields are set
+# and whether the policy would be accepted for BACKTEST / PAPER / LIVE.
+
+# Account currency used to interpret every monetary field below.
+# Trading 212 demo accounts are commonly EUR, GBP, USD, DKK or NOK.
+base_currency = "EUR"
+
+# ---------------------------------------------------------------------------
+# Hard capital limits. REQUIRED (positive) before LIVE is permitted.
+# Values left commented out below are placeholders, not defaults.
+# ---------------------------------------------------------------------------
+
+# Total capital the experiment may ever have at risk, in `base_currency`.
+# experimental_capital = 500.0
+
+# Largest single position that may be opened, in `base_currency`.
+# maximum_position_size = 100.0
+
+# Loss within a single Copenhagen calendar day that halts new entries.
+# maximum_daily_loss = 25.0
+
+# Cumulative loss across the whole experiment that halts new entries.
+# maximum_total_loss = 100.0
+
+# Sum of |position value| across the book, in `base_currency`.
+# maximum_portfolio_exposure = 400.0
+
+# Sum of |position value| within one sector, in `base_currency`.
+# maximum_sector_exposure = 150.0
+
+# ---------------------------------------------------------------------------
+# Flow and microstructure limits. REQUIRED (positive) before LIVE is permitted.
+# ---------------------------------------------------------------------------
+
+# maximum_order_frequency_per_day = 10
+# minimum_liquidity_daily_volume = 100000.0
+# maximum_spread_bps = 25.0
+
+# ---------------------------------------------------------------------------
+# Instrument universe.
+# ---------------------------------------------------------------------------
+
+# Trading 212 EU tickers. `authorized_instruments` must be non-empty for LIVE.
+# Examples use the Trading 212 `_EQ` suffix convention for European listings.
+authorized_instruments = [
+    "VWCEd_EQ",
+    "SAPd_EQ",
+    "ASMLa_EQ",
+    "NOVOb_EQ",
+    "Novo-B_EQ",
+]
+
+# Optional ticker -> sector map, used only by `maximum_sector_exposure`.
+# Tickers absent from this map are exempt from the sector limit.
+# [sector_map]
+# VWCEd_EQ = "global-equities"
+# SAPd_EQ = "software"
+# ASMLa_EQ = "semiconductor-equipment"
+# NOVOb_EQ = "pharmaceuticals"
+# "Novo-B_EQ" = "pharmaceuticals"
+
+# ---------------------------------------------------------------------------
+# Safety switches.
+# ---------------------------------------------------------------------------
+
+# Leverage is never permitted in Phase 1, in any mode. Any explicit `true`
+# here makes the policy invalid even for PAPER and BACKTEST.
+allow_leverage = false
+
+# LIVE requires a deliberate, separately reviewed owner decision. Keep this
+# false; `lucina-trading` refuses to construct a LIVE broker otherwise.
+live_authorized = false
+
+# Behaviour when the experiment is halted.
+#   "hold-existing"                keep positions, stop new orders
+#   "cancel-open-orders-and-hold"  pull working orders, keep fills
+#   "flatten-on-next-session"      exit positions on the next EU session
+shutdown_policy = "hold-existing"

@@ -1,0 +1,20 @@
+[package]
+name = "lucina-trading-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Local SSD execution journal and MyBook persistent storage for LucinaTrading"
+
+[dependencies]
+arrow-array.workspace = true
+arrow-schema.workspace = true
+chrono.workspace = true
+parquet.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+
+lucina-trading-core.workspace = true

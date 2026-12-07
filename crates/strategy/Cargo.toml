@@ -1,0 +1,19 @@
+[package]
+name = "lucina-trading-strategy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Deterministic strategy baselines and backtest engine for LucinaTrading"
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+lucina-trading-broker.workspace = true
+lucina-trading-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
