@@ -1007,7 +1007,6 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "chrono",
- "futures",
  "lucina-trading-core",
  "reqwest",
  "serde",

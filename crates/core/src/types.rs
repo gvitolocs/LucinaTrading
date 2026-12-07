@@ -320,19 +320,19 @@ impl Position {
     }
 }
 
-/// Broker account snapshot.
+/// Broker account snapshot. All amounts are in the account base currency;
+/// unrealised profit and loss lives per position, not in the summary.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AccountSummary {
     /// Account base currency.
     pub currency: String,
     pub cash: f64,
-    /// Market value of all holdings, in the base currency.
+    /// Market value of all holdings.
     pub equities: f64,
-    /// Cash plus holdings, in the base currency.
+    /// Cash plus holdings.
     pub total: f64,
     pub available_cash_to_trade: f64,
-    /// Unrealised profit and loss on open positions, in the base currency.
-    pub unrealised_pnl: f64,
+    pub margin_exposure: f64,
 }
 
 /// One OHLCV bar. `timestamp` is the bar's open time in UTC.
