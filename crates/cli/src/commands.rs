@@ -20,8 +20,8 @@ use lucina_trading_broker::{
 use lucina_trading_core::{
     copenhagen, is_eu_market_hours, is_gpu_window_open, next_gpu_window_start, AccountSummary, Bar,
     CapitalPolicy, DailyLogEntry, ExecutionMode, Fill, MarketContext, MarketObservation,
-    OrderRequest, OrderStatus, PortfolioState, Position, RejectionCode, RejectionReason,
-    RiskDecision, RiskEngine, Side, TimeValidity, TradeCandidate,
+    OrderRequest, OrderState, OrderStatus, PortfolioState, Position, RejectionCode,
+    RejectionReason, RiskDecision, RiskEngine, Side, TimeValidity, TradeCandidate,
 };
 use lucina_trading_storage::{Journal, JournalHealth, MyBook, MyBookHealth};
 use lucina_trading_strategy::{
@@ -1000,6 +1000,14 @@ pub async fn paper_cycle(run: &PaperCycleRun) -> Result<Rendered> {
             "shutdown       HALTED by operator switch; policy says {}",
             policy.shutdown_policy
         ));
+        if policy.shutdown_policy.cancels_open_orders() {
+            match cancel_working_orders(&client, &journal, run, &mut out).await {
+                Ok(count) => out.set("shutdown_orders_cancelled", json!(count)),
+                Err(error) => {
+                    out.line(format!("shutdown       working orders unreadable: {error}"))
+                }
+            }
+        }
     }
 
     let action = match signal.clone() {
@@ -1304,6 +1312,64 @@ fn orders_on(journal: &Journal, mode: ExecutionMode, day: NaiveDate) -> u32 {
         .unwrap_or(0)
 }
 
+/// Working orders a shutdown must pull: everything the broker may still fill.
+fn orders_to_cancel(working: &[OrderStatus]) -> Vec<&OrderStatus> {
+    working
+        .iter()
+        .filter(|order| !order.state.is_terminal())
+        .collect()
+}
+
+/// Pull every working order the broker may still fill, journal each cancellation
+/// and count what actually left the book. Dry runs report without touching the
+/// venue, and a refusal is logged rather than aborting the cycle.
+async fn cancel_working_orders(
+    client: &dyn Broker,
+    journal: &Journal,
+    run: &PaperCycleRun,
+    out: &mut Rendered,
+) -> Result<usize> {
+    let working = client
+        .open_orders()
+        .await
+        .context("working orders request failed")?;
+    let mut cancelled = 0usize;
+    for order in orders_to_cancel(&working) {
+        if run.dry_run {
+            out.line(format!(
+                "shutdown       would cancel {} ({})",
+                order.order_id, order.state
+            ));
+            continue;
+        }
+        match client.cancel_order(&order.order_id).await {
+            Ok(()) => {
+                let status = OrderStatus {
+                    state: OrderState::Cancelled,
+                    updated_at: run.now,
+                    status_message: Some("cancelled by shutdown policy".to_string()),
+                    ..order.clone()
+                };
+                journal.record_order(ExecutionMode::Paper, &status)?;
+                cancelled += 1;
+                out.line(format!("shutdown       cancelled {}", order.order_id));
+            }
+            Err(error) => {
+                out.line(format!(
+                    "shutdown       could not cancel {}: {error}",
+                    order.order_id
+                ));
+                out.set(
+                    "shutdown_cancel_error",
+                    json!({ "order_id": order.order_id, "error": error.to_string() }),
+                );
+            }
+        }
+    }
+    out.set("shutdown_orders_cancelled", json!(cancelled));
+    Ok(cancelled)
+}
+
 fn reconcile(
     journal: &Journal,
     remote: &[OrderStatus],
@@ -1440,7 +1506,194 @@ pub fn fixed_now() -> DateTime<Utc> {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+    use lucina_trading_broker::BrokerError;
     use lucina_trading_core::{Fill, OrderState};
+
+    /// A venue that reports the orders it was given, pulls the ones it accepts
+    /// and remembers what it was asked to do.
+    struct SpyVenue {
+        working: Vec<OrderStatus>,
+        refusals: Vec<String>,
+        unreachable: bool,
+        pulled: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl SpyVenue {
+        fn holding(working: Vec<OrderStatus>) -> Self {
+            Self {
+                working,
+                refusals: Vec::new(),
+                unreachable: false,
+                pulled: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn pulled(&self) -> Vec<String> {
+            self.pulled.lock().unwrap().clone()
+        }
+
+        fn refused(mut self, order_id: &str) -> Self {
+            self.refusals.push(order_id.to_string());
+            self
+        }
+
+        fn unreachable(mut self) -> Self {
+            self.unreachable = true;
+            self
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Broker for SpyVenue {
+        fn mode(&self) -> ExecutionMode {
+            ExecutionMode::Paper
+        }
+
+        async fn account_summary(&self) -> std::result::Result<AccountSummary, BrokerError> {
+            Err(BrokerError::Refused("not part of a shutdown".into()))
+        }
+
+        async fn positions(&self) -> std::result::Result<Vec<Position>, BrokerError> {
+            Err(BrokerError::Refused("not part of a shutdown".into()))
+        }
+
+        async fn open_orders(&self) -> std::result::Result<Vec<OrderStatus>, BrokerError> {
+            if self.unreachable {
+                return Err(BrokerError::Refused("venue unreachable".into()));
+            }
+            Ok(self.working.clone())
+        }
+
+        async fn place_limit_order(
+            &self,
+            _req: &OrderRequest,
+        ) -> std::result::Result<OrderStatus, BrokerError> {
+            Err(BrokerError::Refused(
+                "a halted cycle must not submit".into(),
+            ))
+        }
+
+        async fn cancel_order(&self, order_id: &str) -> std::result::Result<(), BrokerError> {
+            if self.refusals.iter().any(|id| id == order_id) {
+                return Err(BrokerError::Refused(format!(
+                    "{order_id} is not cancellable"
+                )));
+            }
+            self.pulled.lock().unwrap().push(order_id.to_string());
+            Ok(())
+        }
+
+        async fn get_order(
+            &self,
+            _order_id: &str,
+        ) -> std::result::Result<OrderStatus, BrokerError> {
+            Err(BrokerError::Refused("not part of a shutdown".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_halt_pulls_working_orders_and_journals_each_cancellation() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let run = cycle_run(dir.path(), false, true);
+        let venue = SpyVenue::holding(vec![
+            order_status("o-1", "SAPd_EQ", OrderState::Pending, 0.0),
+            order_status("o-2", "ASMLa_EQ", OrderState::PartiallyFilled, 1.0),
+            order_status("o-3", "SAPd_EQ", OrderState::Filled, 5.0),
+        ]);
+        let journal = Journal::open(run.paths.journal_path()).unwrap();
+        let mut out = Rendered::new("paper-cycle", json!({}));
+
+        let cancelled = cancel_working_orders(&venue, &journal, &run, &mut out)
+            .await
+            .unwrap();
+
+        assert_eq!(cancelled, 2);
+        assert_eq!(venue.pulled(), vec!["o-1", "o-2"]);
+        assert_eq!(out.value["shutdown_orders_cancelled"], json!(2));
+        let rows = journal.load_orders().unwrap();
+        let modes = rows
+            .iter()
+            .map(|row| (row.status.order_id.as_str(), row.mode, row.status.state))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            modes,
+            vec![
+                ("o-1", ExecutionMode::Paper, OrderState::Cancelled),
+                ("o-2", ExecutionMode::Paper, OrderState::Cancelled),
+            ]
+        );
+        assert_eq!(rows[0].status.updated_at, run.now);
+        assert!(out
+            .lines
+            .iter()
+            .any(|line| line.contains("cancelled") && line.contains("o-2")));
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_reports_cancellations_without_touching_the_venue() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let run = cycle_run(dir.path(), true, true);
+        let venue = SpyVenue::holding(vec![order_status(
+            "o-1",
+            "SAPd_EQ",
+            OrderState::Pending,
+            0.0,
+        )]);
+        let journal = Journal::open(run.paths.journal_path()).unwrap();
+        let mut out = Rendered::new("paper-cycle", json!({}));
+
+        let cancelled = cancel_working_orders(&venue, &journal, &run, &mut out)
+            .await
+            .unwrap();
+
+        assert_eq!(cancelled, 0);
+        assert!(venue.pulled().is_empty());
+        assert!(journal.load_orders().unwrap().is_empty());
+        assert!(out.lines[0].contains("would cancel o-1 (pending)"));
+    }
+
+    #[tokio::test]
+    async fn a_refused_cancellation_is_journaled_as_a_failure_not_a_cancel() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let run = cycle_run(dir.path(), false, true);
+        let venue = SpyVenue::holding(vec![
+            order_status("o-1", "SAPd_EQ", OrderState::Pending, 0.0),
+            order_status("o-2", "SAPd_EQ", OrderState::Pending, 0.0),
+        ])
+        .refused("o-1");
+        let journal = Journal::open(run.paths.journal_path()).unwrap();
+        let mut out = Rendered::new("paper-cycle", json!({}));
+
+        let cancelled = cancel_working_orders(&venue, &journal, &run, &mut out)
+            .await
+            .unwrap();
+
+        assert_eq!(cancelled, 1);
+        assert_eq!(venue.pulled(), vec!["o-2"]);
+        let ids = journal
+            .load_orders()
+            .unwrap()
+            .into_iter()
+            .map(|row| row.status.order_id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec!["o-2"]);
+        assert_eq!(out.value["shutdown_cancel_error"]["order_id"], json!("o-1"));
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_venue_reports_the_shutdown_could_not_be_enforced() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let run = cycle_run(dir.path(), false, true);
+        let venue = SpyVenue::holding(Vec::new()).unreachable();
+        let journal = Journal::open(run.paths.journal_path()).unwrap();
+        let mut out = Rendered::new("paper-cycle", json!({}));
+
+        let error = cancel_working_orders(&venue, &journal, &run, &mut out)
+            .await
+            .expect_err("an unreadable book is not a clean shutdown");
+        assert!(error.to_string().contains("working orders request failed"));
+        assert!(out.value.get("shutdown_orders_cancelled").is_none());
+    }
 
     /// A policy with every number the commands need. Test data, not a default.
     fn funded_policy(path: &Path) {
@@ -2157,6 +2410,23 @@ VWCEd_EQ = "global-equities"
         let text = out.render(false);
         assert!(text.contains("replication skipped"), "{text}");
         assert!(journal.load_daily_log().unwrap().len() == 1);
+    }
+
+    #[test]
+    fn a_halt_pulls_every_order_the_broker_might_still_fill() {
+        let working = vec![
+            order_status("o-1", "SAPd_EQ", OrderState::Pending, 0.0),
+            order_status("o-2", "SAPd_EQ", OrderState::PartiallyFilled, 1.0),
+            order_status("o-3", "SAPd_EQ", OrderState::Filled, 5.0),
+            order_status("o-4", "SAPd_EQ", OrderState::Cancelled, 0.0),
+            order_status("o-5", "SAPd_EQ", OrderState::Rejected, 0.0),
+        ];
+        let ids = orders_to_cancel(&working)
+            .into_iter()
+            .map(|order| order.order_id.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec!["o-1", "o-2"]);
+        assert!(orders_to_cancel(&[]).is_empty());
     }
 
     #[test]

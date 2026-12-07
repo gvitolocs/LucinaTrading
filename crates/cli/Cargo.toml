@@ -26,4 +26,5 @@ lucina-trading-storage.workspace = true
 lucina-trading-strategy.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 tempfile.workspace = true

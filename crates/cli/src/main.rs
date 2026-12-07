@@ -124,7 +124,8 @@ enum Command {
         /// Decide and log, but never submit an order.
         #[arg(long)]
         dry_run: bool,
-        /// Activate the shutdown policy for this cycle (operator kill switch).
+        /// Activate the shutdown policy for this cycle (operator kill switch): no
+        /// new entries, and a cancel-and-hold policy pulls every working order.
         #[arg(long)]
         halt: bool,
     },
