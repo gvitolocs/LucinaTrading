@@ -1,0 +1,2189 @@
+//! Subcommand implementations.
+//!
+//! Each command orchestrates the four library crates: load what the operator
+//! named on the command line, call the same code paths the unit tests exercise,
+//! write the audit trail, and report. Nothing here decides risk on its own, and
+//! nothing here can reach a LIVE venue — `ExecutionMode::Live` is never
+//! constructed in this module, and `Trading212Client::live` additionally needs a
+//! `LiveAuthorization` that only a complete owner policy can mint.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, Context, Result};
+use chrono::{DateTime, NaiveDate, Utc};
+use serde_json::{json, Value};
+
+use lucina_trading_broker::{
+    reconcile_orders, Broker, ReconciliationReport, SimConfig, Trading212Client,
+    Trading212Credentials,
+};
+use lucina_trading_core::{
+    copenhagen, is_eu_market_hours, is_gpu_window_open, next_gpu_window_start, AccountSummary, Bar,
+    CapitalPolicy, DailyLogEntry, ExecutionMode, Fill, MarketContext, MarketObservation,
+    OrderRequest, OrderStatus, PortfolioState, Position, RejectionCode, RejectionReason,
+    RiskDecision, RiskEngine, Side, TimeValidity, TradeCandidate,
+};
+use lucina_trading_storage::{Journal, JournalHealth, MyBook, MyBookHealth};
+use lucina_trading_strategy::{
+    synthetic_bars, Action, BacktestOutcome, BacktestSetup, BnfStrategy, Holding, Signal,
+};
+
+use crate::csv::read_bars;
+use crate::pnl;
+
+/// Journal file used when neither `--journal` nor `$LUCINA_JOURNAL_PATH` is set.
+pub const DEFAULT_JOURNAL_FILE: &str = "lucina-journal.db";
+/// Environment override for the journal path.
+pub const JOURNAL_PATH_ENV: &str = "LUCINA_JOURNAL_PATH";
+/// Bars generated for `--synthetic-demo` unless another length is requested.
+pub const DEFAULT_SYNTHETIC_BARS: usize = 500;
+/// Seed for `--synthetic-demo`; the generator is deterministic, so runs repeat exactly.
+pub const DEFAULT_SYNTHETIC_SEED: u64 = 20261207;
+
+/// Where the operator pointed durable storage.
+#[derive(Debug, Clone, Default)]
+pub struct Paths {
+    pub mybook: Option<PathBuf>,
+    pub journal: Option<PathBuf>,
+}
+
+impl Paths {
+    pub fn mybook(&self) -> MyBook {
+        match &self.mybook {
+            Some(root) => MyBook::new(root),
+            None => MyBook::open_default(),
+        }
+    }
+
+    /// The journal lives on the local machine, never on MyBook: MyBook is the
+    /// audit replica, and a disconnected replica must not take the book offline.
+    pub fn journal_path(&self) -> PathBuf {
+        if let Some(path) = &self.journal {
+            return path.clone();
+        }
+        if let Some(value) = std::env::var_os(JOURNAL_PATH_ENV) {
+            if !value.to_string_lossy().trim().is_empty() {
+                return PathBuf::from(value);
+            }
+        }
+        PathBuf::from(DEFAULT_JOURNAL_FILE)
+    }
+}
+
+/// Human lines plus a machine-readable value describing the same result.
+#[derive(Debug, Clone)]
+pub struct Rendered {
+    pub value: Value,
+    pub lines: Vec<String>,
+}
+
+impl Rendered {
+    fn new(command: &str, fields: Value) -> Self {
+        let mut map = match fields {
+            Value::Object(map) => map,
+            other => {
+                let mut map = serde_json::Map::new();
+                map.insert("result".to_string(), other);
+                map
+            }
+        };
+        map.insert("command".to_string(), json!(command));
+        Self {
+            value: Value::Object(map),
+            lines: Vec::new(),
+        }
+    }
+
+    fn line(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        self.lines.push(text);
+    }
+
+    fn set(&mut self, key: &str, value: Value) {
+        if let Value::Object(map) = &mut self.value {
+            map.insert(key.to_string(), value);
+        }
+    }
+
+    pub fn render(&self, as_json: bool) -> String {
+        if as_json {
+            return serde_json::to_string_pretty(&self.value).unwrap_or_else(|_| "{}".to_string());
+        }
+        self.lines.join("\n")
+    }
+}
+
+fn copenhagen_day(moment: DateTime<Utc>) -> NaiveDate {
+    moment.with_timezone(&copenhagen()).date_naive()
+}
+
+// ---------------------------------------------------------------------------
+// status
+// ---------------------------------------------------------------------------
+
+/// Report the clock, the GPU window, MyBook, the journal and the policy verdicts.
+pub fn status(policy_path: Option<&Path>, paths: &Paths, now: DateTime<Utc>) -> Result<Rendered> {
+    let mut out = Rendered::new("status", json!({ "now_utc": now.to_rfc3339() }));
+
+    let open = is_gpu_window_open(now);
+    let next = next_gpu_window_start(now);
+    out.line(format!(
+        "clock          now {}",
+        now.with_timezone(&copenhagen())
+            .format("%Y-%m-%d %H:%M:%S %Z")
+    ));
+    if open {
+        out.line("gpu window     OPEN — closes 23:00 Europe/Copenhagen");
+    } else {
+        out.line(format!(
+            "gpu window     closed — next opens {next}",
+            next = next
+                .with_timezone(&copenhagen())
+                .format("%Y-%m-%d %H:%M:%S %Z")
+        ));
+    }
+    out.line(format!(
+        "eu market      {}",
+        if is_eu_market_hours(now) {
+            "open"
+        } else {
+            "closed"
+        }
+    ));
+    out.set(
+        "gpu_window",
+        json!({
+            "open": open,
+            "window": "08:00-23:00 Europe/Copenhagen",
+            "next_start_utc": next.to_rfc3339(),
+            "eu_market_hours": is_eu_market_hours(now),
+        }),
+    );
+
+    let book = paths.mybook();
+    let health = book.check_health();
+    out.line(format!(
+        "mybook         {} {}",
+        health.root.display(),
+        describe_mybook(&health)
+    ));
+    out.set("mybook", serde_json::to_value(&health)?);
+    if health.available {
+        let mut archived = serde_json::Map::new();
+        for symbol in book.stored_symbols().unwrap_or_default() {
+            if let Ok(count) = book.bar_count(&symbol) {
+                archived.insert(symbol, json!(count));
+            }
+        }
+        out.line(format!(
+            "market data    {}",
+            if archived.is_empty() {
+                "nothing archived yet".to_string()
+            } else {
+                archived
+                    .iter()
+                    .map(|(symbol, count)| format!("{symbol}:{count}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }
+        ));
+        out.set("mybook_symbols", Value::Object(archived));
+    }
+
+    let journal_path = paths.journal_path();
+    if journal_path.exists() {
+        match Journal::open(&journal_path) {
+            Ok(journal) => {
+                let journal_health = journal.health();
+                out.line(format!(
+                    "journal        {}",
+                    describe_journal(&journal_health)
+                ));
+                out.set("journal", serde_json::to_value(&journal_health)?);
+            }
+            Err(error) => {
+                out.line(format!("journal        UNREADABLE: {error}"));
+                out.set(
+                    "journal",
+                    json!({ "path": journal_path, "healthy": false, "message": error.to_string() }),
+                );
+            }
+        }
+    } else {
+        out.line(format!(
+            "journal        not created yet ({})",
+            journal_path.display()
+        ));
+        out.set(
+            "journal",
+            json!({ "path": journal_path, "healthy": true, "message": "not created yet" }),
+        );
+    }
+
+    match policy_path {
+        None => {
+            out.line("policy         none supplied (pass --policy <path>)");
+            out.set("policy", json!({ "supplied": false }));
+        }
+        Some(path) => {
+            let policy = CapitalPolicy::load(path)
+                .with_context(|| format!("cannot load policy {}", path.display()))?;
+            let engine = RiskEngine::new(policy.clone());
+            out.line(format!(
+                "policy         {} (base_currency={}, {} instruments)",
+                path.display(),
+                policy.base_currency().unwrap_or("unset"),
+                policy.authorized_instruments.len(),
+            ));
+            let mut modes = serde_json::Map::new();
+            for mode in [
+                ExecutionMode::Backtest,
+                ExecutionMode::Paper,
+                ExecutionMode::Live,
+            ] {
+                let verdict = match engine.validate_for_mode(mode) {
+                    Ok(()) => {
+                        out.line(format!("  {:<8} accepted", mode.as_str()));
+                        json!({ "accepted": true })
+                    }
+                    Err(errors) => {
+                        out.line(format!(
+                            "  {:<8} refused: {}",
+                            mode.as_str(),
+                            errors.join("; ")
+                        ));
+                        json!({ "accepted": false, "errors": errors })
+                    }
+                };
+                modes.insert(mode.as_str().to_string(), verdict);
+            }
+            let fields: serde_json::Map<String, Value> = policy
+                .numeric_limits()
+                .into_iter()
+                .map(|(name, value)| (name.to_string(), json!(value)))
+                .collect();
+            out.set(
+                "policy",
+                json!({
+                    "supplied": true,
+                    "path": path,
+                    "base_currency": policy.base_currency(),
+                    "limits": fields,
+                    "authorized_instruments": policy.authorized_instruments,
+                    "allow_leverage": policy.allow_leverage,
+                    "live_authorized": policy.live_authorized,
+                    "shutdown_policy": policy.shutdown_policy.as_str(),
+                    "modes": modes,
+                }),
+            );
+        }
+    }
+
+    Ok(out)
+}
+
+fn describe_mybook(health: &MyBookHealth) -> String {
+    let state = if health.available {
+        "available"
+    } else {
+        "UNAVAILABLE"
+    };
+    match &health.message {
+        Some(message) => format!("({state}: {message})"),
+        None => format!("({state}, writable)"),
+    }
+}
+
+fn describe_journal(health: &JournalHealth) -> String {
+    let state = if health.healthy {
+        "healthy"
+    } else {
+        "UNHEALTHY"
+    };
+    format!(
+        "{} ({state}, mode={}, synchronous={}, orders={} fills={} observations={} rejections={} days={} reconciliations={})",
+        health.path.display(),
+        health.journal_mode,
+        health.synchronous,
+        health.orders,
+        health.fills,
+        health.observations,
+        health.rejected_candidates,
+        health.daily_logbook,
+        health.reconciliations,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// ingest-csv
+// ---------------------------------------------------------------------------
+
+/// Parse an OHLCV CSV and merge it into the MyBook Parquet archive.
+pub fn ingest_csv(
+    symbol: &str,
+    input: &Path,
+    currency: Option<&str>,
+    paths: &Paths,
+) -> Result<Rendered> {
+    let bars = read_bars(input, symbol, currency)
+        .with_context(|| format!("cannot parse {} as OHLCV", input.display()))?;
+    let book = paths.mybook();
+    let health = book.check_health();
+    if !health.available {
+        return Err(anyhow!(
+            "MyBook at {} is unavailable ({}); nothing was written",
+            health.root.display(),
+            health
+                .message
+                .clone()
+                .unwrap_or_else(|| "not writable".to_string())
+        ));
+    }
+
+    let before = book.bar_count(symbol).unwrap_or(0);
+    let stored = book
+        .upsert_bars(symbol, &bars)
+        .with_context(|| format!("cannot archive {symbol} into MyBook"))?;
+    let added = stored.saturating_sub(before);
+    let target = book.bar_file(symbol)?;
+    let first = bars
+        .first()
+        .map(|bar| bar.timestamp.to_rfc3339())
+        .unwrap_or_default();
+    let last = bars
+        .last()
+        .map(|bar| bar.timestamp.to_rfc3339())
+        .unwrap_or_default();
+
+    let mut out = Rendered::new(
+        "ingest-csv",
+        json!({
+            "symbol": symbol,
+            "input": input,
+            "currency": bars.first().and_then(|bar| bar.currency.clone()),
+            "rows_parsed": bars.len(),
+            "bars_added": added,
+            "bars_now_stored": stored,
+            "first_bar": first,
+            "last_bar": last,
+            "parquet": target,
+        }),
+    );
+    out.line(format!(
+        "parsed         {} rows from {}",
+        bars.len(),
+        input.display()
+    ));
+    out.line(format!(
+        "archived       {symbol}: {added} new bars, {stored} now stored"
+    ));
+    out.line(format!("parquet        {}", target.display()));
+    out.line(format!("range          {first} .. {last}"));
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// backtest
+// ---------------------------------------------------------------------------
+
+/// Execution-cost knobs for a simulated run. Every default is zero and is
+/// labelled in the output, because Phase 1 never invents monetary values.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CostModel {
+    pub commission_per_order: f64,
+    pub spread_bps: f64,
+    pub slippage_bps: f64,
+    pub fx_fee_bps: f64,
+}
+
+impl CostModel {
+    fn frictionless(&self) -> bool {
+        self.commission_per_order == 0.0
+            && self.spread_bps == 0.0
+            && self.slippage_bps == 0.0
+            && self.fx_fee_bps == 0.0
+    }
+}
+
+/// Everything `backtest` needs, already parsed from the command line.
+#[derive(Debug, Clone)]
+pub struct BacktestRun {
+    pub symbol: String,
+    pub benchmark: Option<String>,
+    pub policy_path: PathBuf,
+    pub synthetic_demo: bool,
+    pub bars: usize,
+    pub seed: u64,
+    pub costs: CostModel,
+    pub paths: Paths,
+    pub now: DateTime<Utc>,
+}
+
+/// Run the BNF baseline over archived (or synthetic) bars and journal the result.
+pub fn backtest(run: &BacktestRun) -> Result<Rendered> {
+    let policy = CapitalPolicy::load(&run.policy_path)
+        .with_context(|| format!("cannot load policy {}", run.policy_path.display()))?;
+    let engine = RiskEngine::new(policy.clone());
+    if let Err(errors) = engine.validate_for_mode(ExecutionMode::Backtest) {
+        return Err(anyhow!(
+            "policy rejected for BACKTEST: {}",
+            errors.join("; ")
+        ));
+    }
+    let capital = policy.experimental_capital.ok_or_else(|| {
+        anyhow!(
+            "{} sets no experimental_capital; LucinaTrading never invents capital, so add \
+             `experimental_capital = <amount>` before backtesting",
+            run.policy_path.display()
+        )
+    })?;
+
+    let book = run.paths.mybook();
+    let health = book.check_health();
+    let data_source = if run.synthetic_demo {
+        format!("synthetic-demo(days={}, seed={})", run.bars, run.seed)
+    } else {
+        "mybook-parquet".to_string()
+    };
+
+    let bars: Vec<Bar> = if run.synthetic_demo {
+        synthetic_bars(&run.symbol, run.bars, run.seed)
+    } else {
+        let loaded = book
+            .load_bars(&run.symbol)
+            .with_context(|| format!("cannot read archived bars for {} from MyBook", run.symbol))?;
+        if loaded.is_empty() {
+            return Err(anyhow!(
+                "no archived bars for {symbol} — run `ingest-csv --symbol {symbol} --input <csv>` \
+                 or pass --synthetic-demo",
+                symbol = run.symbol
+            ));
+        }
+        loaded
+    };
+
+    let benchmark_series = match &run.benchmark {
+        None => None,
+        Some(symbol) => {
+            let loaded = book
+                .load_bars(symbol.as_str())
+                .with_context(|| format!("cannot read archived benchmark bars for {symbol}"))?;
+            if loaded.is_empty() {
+                return Err(anyhow!(
+                    "no archived bars for benchmark {symbol}; ingest it first"
+                ));
+            }
+            Some(loaded)
+        }
+    };
+
+    let base_currency = policy.base_currency().unwrap_or("EUR").to_ascii_uppercase();
+    let position_budget = policy.maximum_position_size.unwrap_or(capital).min(capital);
+    let setup = BacktestSetup {
+        symbol: run.symbol.clone(),
+        currency: base_currency.clone(),
+        starting_capital: capital,
+        position_budget,
+        sim: SimConfig {
+            commission_per_order: run.costs.commission_per_order,
+            spread_bps: run.costs.spread_bps,
+            slippage_bps: run.costs.slippage_bps,
+            fx_fee_bps: run.costs.fx_fee_bps,
+            base_currency: Some(base_currency.clone()),
+        },
+        spread_bps: run.costs.spread_bps,
+        fx_rate_to_base: None,
+        mybook_durable_available: health.available,
+        data_source: data_source.clone(),
+    };
+
+    let outcome = lucina_trading_strategy::run(
+        &setup,
+        &policy,
+        &engine,
+        &BnfStrategy::baseline(),
+        &bars,
+        benchmark_series.as_deref(),
+    )
+    .map_err(|error| anyhow!("backtest failed: {error}"))?;
+
+    let journal_path = run.paths.journal_path();
+    let journal = Journal::open(&journal_path)
+        .with_context(|| format!("cannot open journal {}", journal_path.display()))?;
+    journalise_backtest(&journal, &outcome, run.now)?;
+    journal.checkpoint()?;
+
+    let replication = if health.available {
+        match book.replicate_journal_snapshot(&journal_path) {
+            Ok(snapshot) => Some(format!(
+                "snapshot {} ({} rows) + {}",
+                snapshot.snapshot.display(),
+                snapshot.exported_rows,
+                snapshot.experience_export.display()
+            )),
+            Err(error) => Some(format!("audit replication FAILED: {error}")),
+        }
+    } else {
+        Some("skipped: MyBook unavailable".to_string())
+    };
+    let journal_health = journal.health();
+
+    let report = &outcome.report;
+    let mut out = Rendered::new(
+        "backtest",
+        json!({
+            "symbol": run.symbol,
+            "benchmark": run.benchmark,
+            "policy": run.policy_path,
+            "data_source": data_source,
+            "bars_available": bars.len(),
+            "cost_model": {
+                "commission_per_order": run.costs.commission_per_order,
+                "spread_bps": run.costs.spread_bps,
+                "slippage_bps": run.costs.slippage_bps,
+                "fx_fee_bps": run.costs.fx_fee_bps,
+            },
+            "journal": journal_path,
+            "replication": replication,
+            "report": report,
+        }),
+    );
+    out.set("journal_health", serde_json::to_value(&journal_health)?);
+    out.line(report.headline());
+    out.line(format!(
+        "capital        {:.2} -> {:.2} {}",
+        report.starting_capital, report.ending_capital, report.base_currency
+    ));
+    out.line(format!(
+        "costs          {:.4} total (commission {:.4} spread {:.4} slippage {:.4} fx {:.4})",
+        report.total_costs,
+        report.costs.commission,
+        report.costs.spread_cost,
+        report.costs.slippage_cost,
+        report.costs.fx_fee,
+    ));
+    out.line(format!(
+        "flow           {} orders submitted, {} entries filled, {} candidates rejected, {} observations, {} bars observed",
+        report.orders_submitted,
+        report.entries_filled,
+        report.rejected_candidates,
+        report.observations_recorded,
+        report.bars_observed,
+    ));
+    out.line(format!(
+        "comparison     cash {:.2}%, benchmark {:.2}%, excess over benchmark {:.2}%",
+        report.cash_return * 100.0,
+        report.benchmark_return * 100.0,
+        report.excess_over_benchmark * 100.0,
+    ));
+    out.line(format!(
+        "risk           max drawdown {:.2}%, Sharpe {:.2}, {} trades, {:.1}% winners{}",
+        report.max_drawdown * 100.0,
+        report.sharpe_ratio,
+        report.trade_count,
+        report.win_rate * 100.0,
+        if report.session_forced_closed {
+            ", positions force-closed at session end"
+        } else {
+            ""
+        }
+    ));
+    if !report.trades.is_empty() {
+        out.line("trades         (first 8)");
+        for trade in report.trades.iter().take(8) {
+            out.line(format!(
+                "  {} -> {}  {:.4} @ {:.4} -> {:.4}  pnl {:+.4} {}{}",
+                trade.opened_at.format("%Y-%m-%d"),
+                trade.closed_at.format("%Y-%m-%d"),
+                trade.quantity,
+                trade.entry_price,
+                trade.exit_price,
+                trade.realised_pnl,
+                if trade.win { "win" } else { "loss" },
+                if trade.forced { "forced" } else { "" },
+            ));
+        }
+        if report.trades.len() > 8 {
+            out.line(format!("  ... {} more", report.trades.len() - 8));
+        }
+    }
+    if !report.rejections.is_empty() {
+        out.line("rejections     (first 5)");
+        for rejection in report.rejections.iter().take(5) {
+            out.line(format!(
+                "  {} {} {:.4} @ {:.4}: {}",
+                rejection.at.format("%Y-%m-%d"),
+                rejection.side,
+                rejection.quantity,
+                rejection.limit_price,
+                rejection.reasons.join("; "),
+            ));
+        }
+        if report.rejections.len() > 5 {
+            out.line(format!("  ... {} more", report.rejections.len() - 5));
+        }
+    }
+    out.line(format!(
+        "journal        {} ({} orders, {} fills, {} days)",
+        journal_path.display(),
+        journal_health.orders,
+        journal_health.fills,
+        journal_health.daily_logbook,
+    ));
+    if let Some(note) = &replication {
+        out.line(format!("audit          {note}"));
+    }
+    if run.costs.frictionless() {
+        out.line(
+            "warning        modelled costs are zero; pass --commission-per-order, --spread-bps, \
+             --slippage-bps and --fx-fee-bps to charge the strategy the way a real broker would",
+        );
+    }
+    Ok(out)
+}
+
+/// Write every backtest row into the journal in a stable order.
+fn journalise_backtest(
+    journal: &Journal,
+    outcome: &BacktestOutcome,
+    logged_at: DateTime<Utc>,
+) -> Result<()> {
+    for observation in &outcome.observations {
+        journal.record_observation(observation)?;
+    }
+    for (candidate, reasons) in &outcome.rejections {
+        journal.record_rejected_candidate(candidate, reasons)?;
+    }
+    for order in &outcome.orders {
+        journal.record_order(ExecutionMode::Backtest, order)?;
+    }
+    for fill in &outcome.fills {
+        journal.record_fill(ExecutionMode::Backtest, fill)?;
+    }
+    for position in &outcome.report.final_positions {
+        let as_of = outcome.report.last_bar.unwrap_or(logged_at);
+        journal.upsert_position(position, as_of)?;
+    }
+    for entry in &outcome.daily_log {
+        journal.record_daily_log(entry, logged_at)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// paper-check
+// ---------------------------------------------------------------------------
+
+/// Read the demo account and reconcile it against the local journal.
+pub async fn paper_check(
+    policy_path: Option<&Path>,
+    secrets_dir: Option<&Path>,
+    paths: &Paths,
+    now: DateTime<Utc>,
+) -> Result<Rendered> {
+    let credentials = Trading212Credentials::load(secrets_dir)
+        .map_err(|error| anyhow!("no demo credentials available: {error}"))?;
+    let mut client = Trading212Client::paper(credentials);
+    if let Some(path) = policy_path {
+        if let Ok(policy) = CapitalPolicy::load(path) {
+            if let Some(currency) = policy.base_currency() {
+                client = client.with_account_currency(currency.to_ascii_uppercase());
+            }
+        }
+    }
+
+    let summary = client
+        .account_summary()
+        .await
+        .context("account summary request failed")?;
+    let positions = client
+        .positions()
+        .await
+        .context("positions request failed")?;
+    let remote = client
+        .open_orders()
+        .await
+        .context("open orders request failed")?;
+
+    let journal_path = paths.journal_path();
+    let journal = Journal::open(&journal_path)
+        .with_context(|| format!("cannot open journal {}", journal_path.display()))?;
+    let local: Vec<OrderStatus> = journal
+        .load_orders()?
+        .into_iter()
+        .filter(|entry| entry.mode == ExecutionMode::Paper)
+        .map(|entry| entry.status)
+        .collect();
+    let report = reconcile_orders(&local, &remote);
+    journal.record_reconciliation(
+        ExecutionMode::Paper,
+        now,
+        local.len(),
+        remote.len(),
+        &serde_json::to_value(&report)?,
+    )?;
+    journal.checkpoint()?;
+
+    let mut out = Rendered::new(
+        "paper-check",
+        json!({
+            "endpoint": client.base_url(),
+            "credentials": "[REDACTED]",
+            "account": summary,
+            "positions": positions,
+            "open_orders": remote,
+            "journal": journal_path,
+            "reconciliation": report,
+        }),
+    );
+    out.line(format!("endpoint       {}", client.base_url()));
+    out.line(format!(
+        "account        {} cash {:.2}, equities {:.2}, total {:.2}, available {:.2}, margin {:.2}",
+        summary.currency,
+        summary.cash,
+        summary.equities,
+        summary.total,
+        summary.available_cash_to_trade,
+        summary.margin_exposure,
+    ));
+    out.line(format!("positions      {}", describe_positions(&positions)));
+    out.line(format!("open orders    {}", remote.len()));
+    for order in &remote {
+        out.line(format!(
+            "  {} {} {:.4} @ {:?} -> {} ({})",
+            order.order_id,
+            order.side,
+            order.requested_quantity,
+            order.limit_price,
+            order.state,
+            order
+                .status_message
+                .clone()
+                .unwrap_or_else(|| "no message".to_string())
+        ));
+    }
+    out.line(format!(
+        "reconciliation {} ({} local, {} remote)",
+        if report.is_consistent() {
+            "consistent".to_string()
+        } else {
+            format!("{} difference(s)", report.drift_count())
+        },
+        local.len(),
+        remote.len(),
+    ));
+    for drift in drift_lines(&report) {
+        out.line(format!("  {drift}"));
+    }
+    if let Some(path) = policy_path {
+        let policy = CapitalPolicy::load(path)
+            .with_context(|| format!("cannot load policy {}", path.display()))?;
+        let engine = RiskEngine::new(policy);
+        out.line(format!(
+            "policy         {}",
+            match engine.validate_for_mode(ExecutionMode::Paper) {
+                Ok(()) => format!("{} accepted for PAPER", path.display()),
+                Err(errors) => format!(
+                    "{} refused for PAPER: {}",
+                    path.display(),
+                    errors.join("; ")
+                ),
+            }
+        ));
+    }
+    Ok(out)
+}
+
+fn describe_positions(positions: &[Position]) -> String {
+    if positions.is_empty() {
+        return "flat".to_string();
+    }
+    positions
+        .iter()
+        .map(|position| {
+            format!(
+                "{} {:.4}@{:.4} (value {:.2}, pnl {:+.2})",
+                position.symbol,
+                position.quantity,
+                position.average_price,
+                position.market_value,
+                position.unrealised_pnl,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn drift_lines(report: &ReconciliationReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (label, entries) in [
+        ("new fills", &report.new_fills),
+        ("partial fills", &report.partial_fills),
+        ("status drift", &report.status_drift),
+        ("unknown locally", &report.unknown_remote_orders),
+        ("missing at broker", &report.missing_remote_orders),
+    ] {
+        for entry in entries {
+            lines.push(format!(
+                "{label} {} {}: local {:?} remote {:?} — {}",
+                entry.order_id, entry.symbol, entry.local_state, entry.remote_state, entry.detail
+            ));
+        }
+    }
+    lines
+}
+
+// ---------------------------------------------------------------------------
+// paper-cycle
+// ---------------------------------------------------------------------------
+
+/// Everything `paper-cycle` needs, already parsed from the command line.
+#[derive(Debug, Clone)]
+pub struct PaperCycleRun {
+    pub symbol: String,
+    pub ticker: String,
+    pub policy_path: PathBuf,
+    pub dry_run: bool,
+    /// Operator kill switch: activates the policy's shutdown behaviour.
+    pub halt: bool,
+    pub paths: Paths,
+    pub now: DateTime<Utc>,
+}
+
+/// One audited cycle: read, decide, gate, log, optionally submit, reconcile.
+pub async fn paper_cycle(run: &PaperCycleRun) -> Result<Rendered> {
+    let policy = CapitalPolicy::load(&run.policy_path)
+        .with_context(|| format!("cannot load policy {}", run.policy_path.display()))?;
+    let engine = RiskEngine::new(policy.clone());
+    if let Err(errors) = engine.validate_for_mode(ExecutionMode::Paper) {
+        return Err(anyhow!("policy rejected for PAPER: {}", errors.join("; ")));
+    }
+
+    let book = run.paths.mybook();
+    let health = book.check_health();
+    let bars = book.load_bars(&run.symbol).with_context(|| {
+        format!(
+            "cannot read archived bars for {} from MyBook at {}",
+            run.symbol,
+            health.root.display()
+        )
+    })?;
+    if bars.is_empty() {
+        return Err(anyhow!(
+            "no archived bars for {}; ingest market data first",
+            run.symbol
+        ));
+    }
+
+    let credentials = Trading212Credentials::load(None)
+        .map_err(|error| anyhow!("no demo credentials available: {error}"))?;
+    let base_currency = policy.base_currency().unwrap_or("EUR").to_ascii_uppercase();
+    let client = Trading212Client::paper(credentials).with_account_currency(base_currency.clone());
+
+    let summary = client
+        .account_summary()
+        .await
+        .context("account summary request failed")?;
+    let positions = client
+        .positions()
+        .await
+        .context("positions request failed")?;
+    let held = positions
+        .iter()
+        .find(|position| position.symbol == run.ticker || position.symbol == run.symbol)
+        .cloned();
+
+    let journal_path = run.paths.journal_path();
+    let journal = Journal::open(&journal_path)
+        .with_context(|| format!("cannot open journal {}", journal_path.display()))?;
+    let fills = journal.load_fills()?;
+    let holding = holding_for(run, &bars, held.as_ref(), &fills);
+
+    let index = bars.len() - 1;
+    let strategy = BnfStrategy::baseline();
+    let signal = strategy.signal(&bars, index, holding.as_ref());
+    let latest = &bars[index];
+
+    let observation = MarketObservation {
+        symbol: run.symbol.clone(),
+        observed_at: run.now,
+        last_price: latest.close,
+        bid: None,
+        ask: None,
+        spread_bps: policy.maximum_spread_bps,
+        daily_volume: latest.volume,
+        sma: signal.as_ref().and_then(|entry| entry.sma),
+        divergence: signal.as_ref().and_then(|entry| entry.divergence),
+        mode: ExecutionMode::Paper,
+    };
+    journal.record_observation(&observation)?;
+
+    let mut out = Rendered::new(
+        "paper-cycle",
+        json!({
+            "symbol": run.symbol,
+            "ticker": run.ticker,
+            "policy": run.policy_path,
+            "dry_run": run.dry_run,
+            "halt": run.halt,
+            "bars": bars.len(),
+            "last_bar": {
+                "timestamp": latest.timestamp.to_rfc3339(),
+                "close": latest.close,
+                "volume": latest.volume,
+            },
+            "gpu_window_open": is_gpu_window_open(run.now),
+            "eu_market_open": is_eu_market_hours(run.now),
+            "mybook": health,
+            "holding": holding,
+            "signal": signal,
+            "account": summary,
+            "positions": positions,
+        }),
+    );
+    out.line(format!(
+        "last bar       {} close {:.4} volume {:.0}",
+        latest.timestamp.format("%Y-%m-%dT%H:%M:%SZ"),
+        latest.close,
+        latest.volume
+    ));
+    out.line(format!(
+        "window         gpu {} · eu market {} ({} Copenhagen)",
+        if is_gpu_window_open(run.now) {
+            "open"
+        } else {
+            "closed"
+        },
+        if is_eu_market_hours(run.now) {
+            "open"
+        } else {
+            "closed"
+        },
+        run.now
+            .with_timezone(&copenhagen())
+            .format("%Y-%m-%d %H:%M"),
+    ));
+    out.line(format!(
+        "holding        {}",
+        match &holding {
+            None => "flat".to_string(),
+            Some(entry) => format!(
+                "{:.4} units @ {:.4} since bar {}",
+                entry.quantity, entry.average_price, entry.opened_at_index
+            ),
+        }
+    ));
+    out.line(format!(
+        "signal         {}",
+        match signal.as_ref() {
+            None => format!(
+                "none: {} bars is shorter than the {} bar average window",
+                bars.len(),
+                strategy.params().sma_window
+            ),
+            Some(entry) => format!(
+                "{} (sma {:.4}, divergence {:+.4}%): {}",
+                action_name(&entry.action),
+                entry.sma.unwrap_or(0.0),
+                entry.divergence.unwrap_or(0.0) * 100.0,
+                entry.rationale
+            ),
+        }
+    ));
+    if !health.available {
+        out.line(format!(
+            "mybook         UNAVAILABLE — new orders pause while durable audit storage is missing"
+        ));
+    }
+    if run.halt {
+        out.line(format!(
+            "shutdown       HALTED by operator switch; policy says {}",
+            policy.shutdown_policy
+        ));
+    }
+
+    let action = match signal.clone() {
+        Some(entry) if entry.action.is_actionable() => entry.action,
+        _ => {
+            let remote = client
+                .open_orders()
+                .await
+                .context("open orders request failed")?;
+            reconcile(&journal, &remote, run, &mut out)?;
+            close_cycle(
+                &mut out,
+                &journal,
+                &journal_path,
+                &book,
+                &health,
+                run,
+                &policy,
+                &summary,
+                &positions,
+                &fills,
+            )?;
+            return Ok(out);
+        }
+    };
+
+    let (side, limit_price) = match action {
+        Action::Enter { limit_price } => (Side::Buy, limit_price),
+        Action::Exit { limit_price, .. } => (Side::Sell, limit_price),
+        Action::Nothing => unreachable!("non-actionable signals return above"),
+    };
+
+    let committed: f64 = positions
+        .iter()
+        .filter(|position| position.symbol == run.ticker || position.symbol == run.symbol)
+        .map(|position| position.market_value)
+        .sum();
+    let budget = policy
+        .maximum_position_size
+        .unwrap_or(capital_of(&policy, &summary))
+        .min(capital_of(&policy, &summary));
+    let quantity = match side {
+        Side::Buy => ((budget - committed).max(0.0) / limit_price).floor(),
+        Side::Sell => held.map(|position| position.quantity).unwrap_or(0.0),
+    };
+
+    if quantity <= 0.0 {
+        let reason = RejectionReason::new(
+            RejectionCode::PositionSizeLimit,
+            format!(
+                "{budget:.2} budget less {committed:.2} already committed buys nothing at {limit_price:.4}"
+            ),
+        );
+        let candidate = build_candidate(run, side, 0.0, limit_price, &signal, 0.0, &base_currency);
+        journal.record_rejected_candidate(&candidate, &[reason.clone()])?;
+        out.line(format!("order          not built — {reason}"));
+        out.set(
+            "decision",
+            json!({ "approved": false, "reasons": [reason] }),
+        );
+    } else {
+        let request = OrderRequest::limit(
+            format!(
+                "lucina-{}-{}-{}",
+                run.ticker.to_ascii_lowercase(),
+                side.as_str(),
+                copenhagen_day(run.now).format("%Y%m%d")
+            ),
+            run.ticker.clone(),
+            side,
+            quantity,
+            limit_price,
+            TimeValidity::Day,
+            base_currency.clone(),
+            run.now,
+        );
+        let state = portfolio_state(run, &policy, &positions, &fills, health.available, &journal)?;
+        let ctx = MarketContext {
+            symbol: run.ticker.clone(),
+            currency: base_currency.clone(),
+            fx_rate_to_base: None,
+            daily_volume: latest.volume,
+            spread_bps: policy.maximum_spread_bps,
+            reference_price: Some(latest.close),
+            as_of: run.now,
+        };
+        let decision = engine.evaluate_order(ExecutionMode::Paper, &request, &state, &ctx);
+        let candidate = build_candidate(
+            run,
+            side,
+            quantity,
+            limit_price,
+            &signal,
+            request.gross_value().unwrap_or(0.0),
+            &base_currency,
+        );
+        out.set(
+            "decision",
+            json!({
+                "approved": decision.is_approved(),
+                "reasons": decision.rejections(),
+                "candidate": candidate,
+                "request": request,
+                "portfolio_state": state,
+            }),
+        );
+
+        match &decision {
+            RiskDecision::Approved => {
+                out.line(format!(
+                    "risk           APPROVED {side} {quantity:.4} @ {limit_price:.4} (gross {:.2})",
+                    candidate.expected_notional
+                ));
+            }
+            RiskDecision::Rejected(reasons) => {
+                journal.record_rejected_candidate(&candidate, reasons)?;
+                out.line(format!(
+                    "risk           REJECTED {side} {quantity:.4} @ {limit_price:.4}"
+                ));
+                for reason in reasons {
+                    out.line(format!("  {reason}"));
+                }
+            }
+        }
+
+        if decision.is_approved() && !run.dry_run {
+            match client.place_limit_order(&request).await {
+                Ok(status) => {
+                    journal.record_order(ExecutionMode::Paper, &status)?;
+                    let refreshed = match client.get_order(&status.order_id).await {
+                        Ok(fresh) => {
+                            journal.record_order(ExecutionMode::Paper, &fresh)?;
+                            fresh
+                        }
+                        Err(error) => {
+                            out.line(format!("order refresh   FAILED: {error}"));
+                            status
+                        }
+                    };
+                    out.line(format!(
+                        "submitted      {} {} {:.4} @ {:.4} -> {} filled {:.4}",
+                        refreshed.order_id,
+                        refreshed.side,
+                        refreshed.requested_quantity,
+                        refreshed.limit_price.unwrap_or(0.0),
+                        refreshed.state,
+                        refreshed.filled_quantity,
+                    ));
+                    out.set("submitted", serde_json::to_value(&refreshed)?);
+                }
+                Err(error) => {
+                    out.line(format!("submission     FAILED — {error}"));
+                    out.set("submission_error", json!(error.to_string()));
+                }
+            }
+        } else if decision.is_approved() {
+            out.line(format!(
+                "submission     skipped (--dry-run): would place {side} {quantity:.4} @ {limit_price:.4}"
+            ));
+        } else {
+            out.line("submission     skipped (risk engine refused)");
+        }
+    }
+
+    let remote = client
+        .open_orders()
+        .await
+        .context("open orders request failed")?;
+    reconcile(&journal, &remote, run, &mut out)?;
+    close_cycle(
+        &mut out,
+        &journal,
+        &journal_path,
+        &book,
+        &health,
+        run,
+        &policy,
+        &summary,
+        &positions,
+        &fills,
+    )?;
+    Ok(out)
+}
+
+fn capital_of(policy: &CapitalPolicy, summary: &AccountSummary) -> f64 {
+    policy
+        .experimental_capital
+        .unwrap_or(summary.total)
+        .min(summary.total)
+}
+
+fn holding_for(
+    run: &PaperCycleRun,
+    bars: &[Bar],
+    held: Option<&Position>,
+    fills: &[Fill],
+) -> Option<Holding> {
+    let position = held?;
+    if position.quantity <= 0.0 {
+        return None;
+    }
+    let opened_at = fills
+        .iter()
+        .filter(|fill| fill.symbol == run.symbol || fill.symbol == run.ticker)
+        .filter(|fill| matches!(fill.side, Side::Buy))
+        .map(|fill| fill.timestamp)
+        .min();
+    let opened_at_index = match opened_at {
+        Some(moment) => bars.iter().take_while(|bar| bar.timestamp < moment).count(),
+        None => bars.len().saturating_sub(1),
+    };
+    Some(Holding {
+        quantity: position.quantity,
+        average_price: position.average_price,
+        opened_at_index,
+    })
+}
+
+fn action_name(action: &Action) -> &'static str {
+    match action {
+        Action::Nothing => "nothing",
+        Action::Enter { .. } => "enter",
+        Action::Exit { reason, .. } => reason.as_str(),
+    }
+}
+
+fn build_candidate(
+    run: &PaperCycleRun,
+    side: Side,
+    quantity: f64,
+    limit_price: f64,
+    signal: &Option<Signal>,
+    expected_notional: f64,
+    currency: &str,
+) -> TradeCandidate {
+    TradeCandidate {
+        candidate_id: format!(
+            "pc-{}-{}",
+            copenhagen_day(run.now).format("%Y%m%d"),
+            side.as_str()
+        ),
+        symbol: run.symbol.clone(),
+        side,
+        quantity,
+        limit_price,
+        expected_notional,
+        currency: currency.to_string(),
+        sma: signal
+            .as_ref()
+            .and_then(|entry| entry.sma)
+            .unwrap_or(limit_price),
+        divergence: signal
+            .as_ref()
+            .and_then(|entry| entry.divergence)
+            .unwrap_or(0.0),
+        rationale: signal
+            .as_ref()
+            .map(|entry| entry.rationale.clone())
+            .unwrap_or_else(|| "no signal".to_string()),
+        created_at: run.now,
+        mode: ExecutionMode::Paper,
+    }
+}
+
+fn portfolio_state(
+    run: &PaperCycleRun,
+    policy: &CapitalPolicy,
+    positions: &[Position],
+    fills: &[Fill],
+    mybook_available: bool,
+    journal: &Journal,
+) -> Result<PortfolioState> {
+    let day = copenhagen_day(run.now);
+    let orders_today = orders_on(journal, ExecutionMode::Paper, day);
+    let realised_total = pnl::realised_pnl(fills);
+    let realised_today = pnl::realised_on(fills, day);
+    let breached = |ceiling: Option<f64>, realised: f64| {
+        ceiling.map(|ceiling| -realised >= ceiling).unwrap_or(false)
+    };
+    Ok(PortfolioState {
+        mybook_durable_available: mybook_available,
+        total_loss_breached: breached(policy.maximum_total_loss, realised_total),
+        daily_loss_breached: breached(policy.maximum_daily_loss, realised_today),
+        shutdown_active: run.halt,
+        orders_today,
+        realised_pnl: realised_total,
+        realised_pnl_today: realised_today,
+        positions: positions.to_vec(),
+    })
+}
+
+fn orders_on(journal: &Journal, mode: ExecutionMode, day: NaiveDate) -> u32 {
+    journal
+        .load_orders()
+        .map(|orders| {
+            orders
+                .into_iter()
+                .filter(|entry| entry.mode == mode)
+                .filter(|entry| copenhagen_day(entry.status.created_at) == day)
+                .count() as u32
+        })
+        .unwrap_or(0)
+}
+
+fn reconcile(
+    journal: &Journal,
+    remote: &[OrderStatus],
+    run: &PaperCycleRun,
+    out: &mut Rendered,
+) -> Result<()> {
+    let local: Vec<OrderStatus> = journal
+        .load_orders()?
+        .into_iter()
+        .filter(|entry| entry.mode == ExecutionMode::Paper)
+        .map(|entry| entry.status)
+        .collect();
+    let report = reconcile_orders(&local, remote);
+    journal.record_reconciliation(
+        ExecutionMode::Paper,
+        run.now,
+        local.len(),
+        remote.len(),
+        &serde_json::to_value(&report)?,
+    )?;
+    out.line(format!(
+        "reconciliation {} ({} local, {} remote)",
+        if report.is_consistent() {
+            "consistent".to_string()
+        } else {
+            format!("{} difference(s)", report.drift_count())
+        },
+        local.len(),
+        remote.len()
+    ));
+    for drift in drift_lines(&report) {
+        out.line(format!("  {drift}"));
+    }
+    out.set("reconciliation", serde_json::to_value(&report)?);
+    Ok(())
+}
+
+/// Write the day row, mirror the journal to MyBook and finish the output.
+#[allow(clippy::too_many_arguments)]
+fn close_cycle(
+    out: &mut Rendered,
+    journal: &Journal,
+    journal_path: &Path,
+    book: &MyBook,
+    health: &MyBookHealth,
+    run: &PaperCycleRun,
+    policy: &CapitalPolicy,
+    summary: &AccountSummary,
+    positions: &[Position],
+    fills: &[Fill],
+) -> Result<()> {
+    let day = copenhagen_day(run.now);
+    let (commission, fx) = journal.fee_totals()?;
+    let rejected_today = journal
+        .load_rejected_candidates(usize::MAX)?
+        .into_iter()
+        .filter(|entry| entry.candidate.mode == ExecutionMode::Paper)
+        .filter(|entry| copenhagen_day(entry.candidate.created_at) == day)
+        .count() as u32;
+    let fills_today = fills
+        .iter()
+        .filter(|fill| copenhagen_day(fill.timestamp) == day)
+        .count() as u32;
+    let entry = DailyLogEntry {
+        day,
+        mode: ExecutionMode::Paper,
+        starting_capital: summary.total,
+        ending_capital: summary.total,
+        realised_pnl: pnl::realised_on(fills, day),
+        unrealised_pnl: positions
+            .iter()
+            .map(|position| position.unrealised_pnl)
+            .sum(),
+        commission_total: commission,
+        fx_fee_total: fx,
+        orders_submitted: orders_on(journal, ExecutionMode::Paper, day),
+        orders_filled: fills_today,
+        candidates_rejected: rejected_today,
+        gpu_window_open_at_log: is_gpu_window_open(run.now),
+        notes: format!(
+            "paper cycle {} via {} ({}{})",
+            run.symbol,
+            run.ticker,
+            policy.shutdown_policy,
+            if run.halt { ", halted" } else { "" }
+        ),
+    };
+    journal.record_daily_log(&entry, run.now)?;
+    for position in positions {
+        journal.upsert_position(position, run.now)?;
+    }
+    journal.checkpoint()?;
+
+    if health.available {
+        match book.replicate_journal_snapshot(journal_path) {
+            Ok(snapshot) => {
+                out.line(format!(
+                    "audit          snapshot {}",
+                    snapshot.snapshot.display()
+                ));
+                out.set("replication", serde_json::to_value(&snapshot)?);
+            }
+            Err(error) => {
+                out.line(format!("audit          replication FAILED — {error}"));
+                out.set("replication_error", json!(error.to_string()));
+            }
+        }
+    } else {
+        out.line("audit          replication skipped (MyBook unavailable)");
+    }
+
+    out.line(format!(
+        "day log        {} orders={} fills={} rejected={} realised {:+.2} unrealised {:+.2}",
+        day.format("%Y-%m-%d"),
+        entry.orders_submitted,
+        entry.orders_filled,
+        entry.candidates_rejected,
+        entry.realised_pnl,
+        entry.unrealised_pnl,
+    ));
+    out.line(format!("journal        {}", journal_path.display()));
+    out.set("daily_log", serde_json::to_value(&entry)?);
+    Ok(())
+}
+
+/// A fixed clock for tests that must not depend on the wall clock.
+#[cfg(test)]
+pub fn fixed_now() -> DateTime<Utc> {
+    use chrono::TimeZone;
+    Utc.with_ymd_and_hms(2026, 12, 7, 9, 0, 0).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+    use lucina_trading_core::{Fill, OrderState};
+
+    /// A policy with every number the commands need. Test data, not a default.
+    fn funded_policy(path: &Path) {
+        std::fs::write(
+            path,
+            r#"
+base_currency = "EUR"
+experimental_capital = 5000.0
+maximum_position_size = 1000.0
+maximum_daily_loss = 100.0
+maximum_total_loss = 400.0
+maximum_portfolio_exposure = 3000.0
+maximum_order_frequency_per_day = 20
+minimum_liquidity_daily_volume = 1000.0
+maximum_spread_bps = 50.0
+allow_leverage = false
+live_authorized = false
+authorized_instruments = ["VWCEd_EQ", "SAPd_EQ"]
+shutdown_policy = "hold-existing"
+
+[sector_map]
+VWCEd_EQ = "global-equities"
+"#,
+        )
+        .unwrap();
+    }
+
+    fn csv(days: usize, start_close: f64) -> String {
+        let mut text = "date,open,high,low,close,volume\n".to_string();
+        let first = Utc.with_ymd_and_hms(2026, 3, 2, 8, 0, 0).unwrap();
+        for day in 0..days {
+            let close = start_close + day as f64 * 0.25;
+            text.push_str(&format!(
+                "{date},{c:.2},{:.2},{:.2},{c:.2},250000\n",
+                close + 0.6,
+                (close - 0.6).max(0.01),
+                date = (first + chrono::Duration::days(day as i64)).format("%Y-%m-%d"),
+                c = close,
+            ));
+        }
+        text
+    }
+
+    #[test]
+    fn journal_path_prefers_the_flag_then_the_environment() {
+        let explicit = Paths {
+            mybook: None,
+            journal: Some(PathBuf::from("/somewhere/else.db")),
+        };
+        assert_eq!(explicit.journal_path(), PathBuf::from("/somewhere/else.db"));
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let local = dir.path().join("local.db");
+        let previous = std::env::var(JOURNAL_PATH_ENV).ok();
+        std::env::set_var(JOURNAL_PATH_ENV, &local);
+        let from_env = Paths::default().journal_path();
+        match previous {
+            Some(value) => std::env::set_var(JOURNAL_PATH_ENV, value),
+            None => std::env::remove_var(JOURNAL_PATH_ENV),
+        }
+        assert_eq!(from_env, local);
+        assert_eq!(
+            Paths::default().journal_path(),
+            PathBuf::from(DEFAULT_JOURNAL_FILE)
+        );
+    }
+
+    #[test]
+    fn status_reports_every_section_and_keeps_live_refused() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let policy = dir.path().join("policy.toml");
+        funded_policy(&policy);
+        let paths = Paths {
+            mybook: Some(dir.path().join("absent-mybook")),
+            journal: Some(dir.path().join("journal.db")),
+        };
+
+        let out = status(Some(&policy), &paths, fixed_now()).unwrap();
+        let text = out.render(false);
+        for section in [
+            "clock",
+            "gpu window",
+            "eu market",
+            "mybook",
+            "journal",
+            "policy",
+        ] {
+            assert!(text.contains(section), "missing {section} in\n{text}");
+        }
+        assert!(text.contains("UNAVAILABLE"), "{text}");
+        assert!(text.contains("live     refused"), "{text}");
+        assert!(text.contains("backtest accepted"), "{text}");
+        assert_eq!(
+            out.value["policy"]["modes"]["live"]["accepted"],
+            json!(false)
+        );
+        assert_eq!(
+            out.value["policy"]["modes"]["backtest"]["accepted"],
+            json!(true)
+        );
+        assert!(out.value["mybook"]["available"] == json!(false));
+        assert!(out.value["gpu_window"]["open"] == json!(true));
+        assert!(out.render(true).starts_with('{'));
+        assert_eq!(out.value["command"], json!("status"));
+    }
+
+    #[test]
+    fn status_without_a_policy_is_not_an_error() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let paths = Paths {
+            mybook: Some(dir.path().to_path_buf()),
+            journal: Some(dir.path().join("journal.db")),
+        };
+        let out = status(None, &paths, fixed_now()).unwrap();
+        assert!(out.render(false).contains("none supplied"));
+        assert_eq!(out.value["policy"]["supplied"], json!(false));
+    }
+
+    #[test]
+    fn ingest_needs_a_writable_archive() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let input = dir.path().join("bars.csv");
+        std::fs::write(&input, csv(20, 100.0)).unwrap();
+        let paths = Paths {
+            mybook: Some(dir.path().join("not-mounted")),
+            journal: None,
+        };
+        let error = ingest_csv("VWCEd_EQ", &input, None, &paths).unwrap_err();
+        assert!(error.to_string().contains("MyBook"), "{error}");
+        assert!(error.to_string().contains("nothing was written"), "{error}");
+    }
+
+    #[test]
+    fn ingest_archives_and_reingests_without_duplicates() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let input = dir.path().join("bars.csv");
+        std::fs::write(&input, csv(30, 100.0)).unwrap();
+        let paths = Paths {
+            mybook: Some(dir.path().join("mybook")),
+            journal: None,
+        };
+        std::fs::create_dir_all(dir.path().join("mybook")).unwrap();
+
+        let first = ingest_csv("VWCEd_EQ", &input, Some("EUR"), &paths).unwrap();
+        assert_eq!(first.value["rows_parsed"], json!(30));
+        assert_eq!(first.value["bars_now_stored"], json!(30));
+        assert_eq!(first.value["currency"], json!("EUR"));
+        assert!(first.render(false).contains("VWCEd_EQ"));
+
+        let second = ingest_csv("VWCEd_EQ", &input, Some("EUR"), &paths).unwrap();
+        assert_eq!(
+            second.value["bars_added"],
+            json!(0),
+            "identical rows add nothing"
+        );
+        assert_eq!(second.value["bars_now_stored"], json!(30));
+
+        let longer = dir.path().join("more.csv");
+        std::fs::write(&longer, csv(35, 100.0)).unwrap();
+        let third = ingest_csv("VWCEd_EQ", &longer, Some("EUR"), &paths).unwrap();
+        assert_eq!(third.value["bars_now_stored"], json!(35));
+
+        let book = paths.mybook();
+        assert_eq!(book.bar_count("VWCEd_EQ").unwrap(), 35);
+        let bars = book.load_bars("VWCEd_EQ").unwrap();
+        assert_eq!(bars[0].currency.as_deref(), Some("EUR"));
+        assert!(bars
+            .windows(2)
+            .all(|pair| pair[0].timestamp <= pair[1].timestamp));
+    }
+
+    #[test]
+    fn a_backtest_policy_must_name_its_capital() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let policy = dir.path().join("template.toml");
+        std::fs::write(
+            &policy,
+            "base_currency = \"EUR\"\nallow_leverage = false\nauthorized_instruments = [\"VWCEd_EQ\"]\n",
+        )
+        .unwrap();
+        let paths = Paths {
+            mybook: Some(dir.path().join("mybook")),
+            journal: Some(dir.path().join("journal.db")),
+        };
+        let run = BacktestRun {
+            symbol: "VWCEd_EQ".to_string(),
+            benchmark: None,
+            policy_path: policy.clone(),
+            synthetic_demo: true,
+            bars: 120,
+            seed: 7,
+            costs: CostModel::default(),
+            paths: paths.clone(),
+            now: fixed_now(),
+        };
+        let error = backtest(&run).unwrap_err();
+        assert!(
+            error.to_string().contains("experimental_capital"),
+            "{error}"
+        );
+        assert!(
+            !paths.journal_path().exists(),
+            "no journal for a refused run"
+        );
+    }
+
+    #[test]
+    fn a_levered_policy_is_refused_before_any_work() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let policy = dir.path().join("levered.toml");
+        std::fs::write(
+            &policy,
+            "base_currency = \"EUR\"\nexperimental_capital = 500.0\nallow_leverage = true\n",
+        )
+        .unwrap();
+        let paths = Paths {
+            mybook: Some(dir.path().join("mybook")),
+            journal: Some(dir.path().join("journal.db")),
+        };
+        let run = BacktestRun {
+            symbol: "VWCEd_EQ".to_string(),
+            benchmark: None,
+            policy_path: policy.clone(),
+            synthetic_demo: true,
+            bars: 60,
+            seed: 7,
+            costs: CostModel::default(),
+            paths: paths.clone(),
+            now: fixed_now(),
+        };
+        let error = backtest(&run).unwrap_err();
+        assert!(error.to_string().contains("allow_leverage"), "{error}");
+    }
+
+    #[test]
+    fn a_synthetic_backtest_journals_and_repeats_exactly() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let policy = dir.path().join("policy.toml");
+        funded_policy(&policy);
+        let journal_path = dir.path().join("journal.db");
+        let paths = Paths {
+            mybook: Some(dir.path().join("mybook")),
+            journal: Some(journal_path.clone()),
+        };
+        std::fs::create_dir_all(dir.path().join("mybook")).unwrap();
+        let run = BacktestRun {
+            symbol: "VWCEd_EQ".to_string(),
+            benchmark: None,
+            policy_path: policy.clone(),
+            synthetic_demo: true,
+            bars: 200,
+            seed: 11,
+            costs: CostModel {
+                commission_per_order: 1.0,
+                spread_bps: 10.0,
+                slippage_bps: 5.0,
+                fx_fee_bps: 0.0,
+            },
+            paths: paths.clone(),
+            now: fixed_now(),
+        };
+
+        let out = backtest(&run).unwrap();
+        let text = out.render(false);
+        assert!(text.contains("backtest VWCEd_EQ over 200 bars"), "{text}");
+        assert!(
+            out.value["report"]["costs"]["commission"].as_f64() == Some(12.0),
+            "{}",
+            out.value["report"]["costs"]
+        );
+        assert!(!text.contains("modelled costs are zero"), "{text}");
+        assert_eq!(out.value["bars_available"], json!(200));
+        assert_eq!(
+            out.value["data_source"],
+            json!("synthetic-demo(days=200, seed=11)")
+        );
+
+        let journal = Journal::open(&journal_path).unwrap();
+        let health = journal.health();
+        assert!(health.orders > 0, "orders must be journaled");
+        assert!(health.fills > 0, "fills must be journaled");
+        assert!(health.observations > 0);
+        assert!(health.daily_logbook > 0);
+        assert_eq!(health.journal_mode.to_ascii_lowercase(), "wal");
+        assert_eq!(health.synchronous, 2, "synchronous = FULL");
+
+        let report = &out.value["report"];
+        assert_eq!(report["mode"], json!("backtest"));
+        assert_eq!(report["starting_capital"], json!(5000.0));
+        assert!(report["ending_capital"].as_f64().unwrap().is_finite());
+        assert!(report["total_costs"].as_f64().unwrap() > 0.0);
+
+        let replay = backtest(&run).unwrap();
+        assert_eq!(replay.value["report"], out.value["report"]);
+    }
+
+    #[test]
+    fn a_disconnected_archive_pauses_every_order() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let policy = dir.path().join("policy.toml");
+        funded_policy(&policy);
+        let paths = Paths {
+            mybook: Some(dir.path().join("unmounted")),
+            journal: Some(dir.path().join("journal.db")),
+        };
+        let run = BacktestRun {
+            symbol: "VWCEd_EQ".to_string(),
+            benchmark: None,
+            policy_path: policy.clone(),
+            synthetic_demo: true,
+            bars: 200,
+            seed: 11,
+            costs: CostModel::default(),
+            paths,
+            now: fixed_now(),
+        };
+        let out = backtest(&run).unwrap();
+        let report = &out.value["report"];
+        assert_eq!(report["orders_submitted"], json!(0));
+        assert!(report["rejected_candidates"].as_u64().unwrap() > 0);
+        assert_eq!(
+            report["ending_capital"],
+            json!(5000.0),
+            "nothing was traded"
+        );
+        assert!(out.render(false).contains("pausing all new orders"));
+        assert!(
+            out.render(false).contains("audit          skipped"),
+            "{}",
+            out.render(false)
+        );
+    }
+
+    #[test]
+    fn backtest_prefers_archived_bars_and_warns_when_there_are_none() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let policy = dir.path().join("policy.toml");
+        funded_policy(&policy);
+        let paths = Paths {
+            mybook: Some(dir.path().join("mybook")),
+            journal: Some(dir.path().join("journal.db")),
+        };
+        std::fs::create_dir_all(dir.path().join("mybook")).unwrap();
+        let run = BacktestRun {
+            symbol: "SAPd_EQ".to_string(),
+            benchmark: Some("VWCEd_EQ".to_string()),
+            policy_path: policy.clone(),
+            synthetic_demo: false,
+            bars: DEFAULT_SYNTHETIC_BARS,
+            seed: DEFAULT_SYNTHETIC_SEED,
+            costs: CostModel::default(),
+            paths: paths.clone(),
+            now: fixed_now(),
+        };
+        let error = backtest(&run).unwrap_err();
+        assert!(error.to_string().contains("no archived bars"), "{error}");
+
+        let input = dir.path().join("sap.csv");
+        std::fs::write(&input, csv(120, 200.0)).unwrap();
+        ingest_csv("SAPd_EQ", &input, Some("EUR"), &paths).unwrap();
+        let error = backtest(&run).unwrap_err();
+        assert!(
+            error.to_string().contains("benchmark VWCEd_EQ"),
+            "{error} — the benchmark must be reported as missing"
+        );
+    }
+
+    #[test]
+    fn costs_default_to_zero_and_say_so() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let policy = dir.path().join("policy.toml");
+        funded_policy(&policy);
+        let paths = Paths {
+            mybook: Some(dir.path().join("mybook")),
+            journal: Some(dir.path().join("journal.db")),
+        };
+        let run = BacktestRun {
+            symbol: "VWCEd_EQ".to_string(),
+            benchmark: None,
+            policy_path: policy.clone(),
+            synthetic_demo: true,
+            bars: 80,
+            seed: 3,
+            costs: CostModel::default(),
+            paths: paths.clone(),
+            now: fixed_now(),
+        };
+        let out = backtest(&run).unwrap();
+        assert!(out.render(false).contains("modelled costs are zero"));
+        assert_eq!(out.value["cost_model"]["commission_per_order"], json!(0.0));
+    }
+
+    #[test]
+    fn cphagen_is_used_for_the_logbook_day() {
+        let late = Utc.with_ymd_and_hms(2026, 3, 30, 22, 0, 0).unwrap();
+        assert_eq!(
+            copenhagen_day(late),
+            NaiveDate::from_ymd_opt(2026, 3, 31).unwrap(),
+            "22:00 UTC is already midnight in Copenhagen"
+        );
+        let morning = Utc.with_ymd_and_hms(2026, 12, 7, 8, 30, 0).unwrap();
+        assert_eq!(
+            copenhagen_day(morning),
+            NaiveDate::from_ymd_opt(2026, 12, 7).unwrap()
+        );
+    }
+
+    fn position(quantity: f64) -> Position {
+        Position {
+            symbol: "SAPd_EQ".to_string(),
+            quantity,
+            average_price: 210.0,
+            current_price: Some(200.0),
+            market_value: quantity * 200.0,
+            unrealised_pnl: -10.0 * quantity,
+            currency: "EUR".to_string(),
+        }
+    }
+
+    fn cycle_run(dir: &Path, dry_run: bool, halt: bool) -> PaperCycleRun {
+        PaperCycleRun {
+            symbol: "SAPd_EQ".to_string(),
+            ticker: "SAPd_EQ".to_string(),
+            policy_path: dir.join("policy.toml"),
+            dry_run,
+            halt,
+            paths: Paths {
+                mybook: Some(dir.join("mybook")),
+                journal: Some(dir.join("journal.db")),
+            },
+            now: fixed_now(),
+        }
+    }
+
+    #[test]
+    fn holding_follows_the_earliest_buy_when_the_journal_knows_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let run = cycle_run(dir.path(), true, false);
+        let first = Utc.with_ymd_and_hms(2026, 3, 2, 8, 0, 0).unwrap();
+        let bars: Vec<Bar> = (0..40)
+            .map(|index| Bar {
+                symbol: "SAPd_EQ".to_string(),
+                timestamp: first + chrono::Duration::days(index as i64),
+                open: 200.0,
+                high: 201.0,
+                low: 199.0,
+                close: 200.0,
+                volume: 250_000.0,
+                currency: Some("EUR".to_string()),
+            })
+            .collect();
+        let fill = Fill {
+            fill_id: "f-1".to_string(),
+            order_id: "o-1".to_string(),
+            symbol: "SAPd_EQ".to_string(),
+            side: Side::Buy,
+            quantity: 3.0,
+            price: 210.0,
+            commission: 1.0,
+            fx_fee: 0.0,
+            currency: "EUR".to_string(),
+            timestamp: bars[4].timestamp,
+        };
+
+        let holding = holding_for(&run, &bars, Some(&position(3.0)), &[fill.clone()]).unwrap();
+        assert_eq!(holding.opened_at_index, 4);
+        assert_eq!(holding.quantity, 3.0);
+        assert_eq!(holding.average_price, 210.0);
+
+        let unknown = holding_for(&run, &bars, Some(&position(3.0)), &[]).unwrap();
+        assert_eq!(unknown.opened_at_index, bars.len() - 1);
+        assert!(holding_for(&run, &bars, None, &[fill]).is_none());
+        assert!(holding_for(&run, &bars, Some(&position(0.0)), &[]).is_none());
+    }
+
+    #[test]
+    fn portfolio_state_uses_the_journal_for_loss_breaches() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let policy_path = dir.path().join("policy.toml");
+        funded_policy(&policy_path);
+        let policy = CapitalPolicy::load(&policy_path).unwrap();
+        let journal = Journal::open(dir.path().join("journal.db")).unwrap();
+        let run = cycle_run(dir.path(), false, true);
+
+        let buy = Fill {
+            fill_id: "f-1".to_string(),
+            order_id: "o-1".to_string(),
+            symbol: "SAPd_EQ".to_string(),
+            side: Side::Buy,
+            quantity: 10.0,
+            price: 210.0,
+            commission: 0.0,
+            fx_fee: 0.0,
+            currency: "EUR".to_string(),
+            timestamp: run.now - chrono::Duration::days(3),
+        };
+        let mut sell = buy.clone();
+        sell.fill_id = "f-2".to_string();
+        sell.side = Side::Sell;
+        sell.price = 150.0;
+        sell.timestamp = run.now - chrono::Duration::days(2);
+        let fills = vec![buy, sell];
+
+        let state =
+            portfolio_state(&run, &policy, &[position(0.0)], &fills, true, &journal).unwrap();
+        assert!(state.shutdown_active, "--halt arms the shutdown rule");
+        assert!(state.total_loss_breached, "600 lost against a 400 ceiling");
+        assert!(
+            !state.daily_loss_breached,
+            "the loss landed on an earlier day"
+        );
+        assert_eq!(state.realised_pnl, -600.0);
+        assert_eq!(state.orders_today, 0);
+
+        let paused = portfolio_state(&run, &policy, &[], &[], false, &journal).unwrap();
+        assert!(!paused.mybook_durable_available);
+    }
+
+    #[test]
+    fn capital_of_never_exceeds_the_account_or_the_policy() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let policy_path = dir.path().join("policy.toml");
+        funded_policy(&policy_path);
+        let policy = CapitalPolicy::load(&policy_path).unwrap();
+        let summary = AccountSummary {
+            currency: "EUR".to_string(),
+            cash: 400.0,
+            equities: 0.0,
+            total: 400.0,
+            available_cash_to_trade: 400.0,
+            margin_exposure: 0.0,
+        };
+        assert_eq!(capital_of(&policy, &summary), 400.0);
+
+        let rich = AccountSummary {
+            total: 50_000.0,
+            cash: 50_000.0,
+            available_cash_to_trade: 50_000.0,
+            ..summary
+        };
+        assert_eq!(capital_of(&policy, &rich), 5_000.0);
+    }
+
+    #[test]
+    fn a_candidate_carries_the_signal_rationale() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let run = cycle_run(dir.path(), false, false);
+        let signal = Signal {
+            action: Action::Enter { limit_price: 190.0 },
+            close: 190.0,
+            sma: Some(210.0),
+            divergence: Some(-0.0952),
+            rationale: "buying the dip".to_string(),
+        };
+        let candidate = build_candidate(&run, Side::Buy, 2.0, 190.0, &Some(signal), 380.0, "EUR");
+        assert_eq!(candidate.candidate_id, "pc-20261207-buy");
+        assert_eq!(candidate.symbol, "SAPd_EQ");
+        assert_eq!(candidate.rationale, "buying the dip");
+        assert_eq!(candidate.currency, "EUR");
+        assert_eq!(candidate.mode, ExecutionMode::Paper);
+        assert!((candidate.sma - 210.0).abs() < 1e-9);
+
+        let blank = build_candidate(&run, Side::Sell, 1.0, 200.0, &None, 200.0, "eur");
+        assert_eq!(blank.rationale, "no signal");
+        assert_eq!(blank.sma, 200.0);
+        assert!(blank.candidate_id.ends_with("-sell"));
+    }
+    fn order_status(id: &str, symbol: &str, state: OrderState, filled: f64) -> OrderStatus {
+        OrderStatus {
+            order_id: id.to_string(),
+            client_order_id: Some(format!("lucina-{id}")),
+            symbol: symbol.to_string(),
+            side: Side::Buy,
+            order_type: lucina_trading_core::OrderType::Limit,
+            time_validity: TimeValidity::Day,
+            currency: "EUR".to_string(),
+            requested_quantity: 5.0,
+            filled_quantity: filled,
+            limit_price: Some(100.0),
+            average_fill_price: (filled > 0.0).then_some(99.5),
+            state,
+            status_message: None,
+            created_at: fixed_now(),
+            updated_at: fixed_now(),
+        }
+    }
+
+    #[test]
+    fn reconciliation_is_journaled_and_described() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("mybook")).unwrap();
+        let journal = Journal::open(dir.path().join("journal.db")).unwrap();
+        let run = cycle_run(dir.path(), false, false);
+        let mut out = Rendered::new("paper-cycle", json!({}));
+
+        let local = order_status("o-1", "SAPd_EQ", OrderState::Pending, 0.0);
+        journal.record_order(ExecutionMode::Paper, &local).unwrap();
+        let remote = vec![order_status("o-1", "SAPd_EQ", OrderState::Filled, 5.0)];
+        reconcile(&journal, &remote, &run, &mut out).unwrap();
+
+        let text = out.render(false);
+        assert!(text.contains("reconciliation"), "{text}");
+        assert!(
+            out.value["reconciliation"]["new_fills"]
+                .as_array()
+                .unwrap()
+                .len()
+                == 1
+        );
+        assert_eq!(journal.health().reconciliations, 1);
+
+        let lines = drift_lines(&reconcile_orders(&[local.clone()], &remote));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("new fills o-1 SAPd_EQ"), "{}", lines[0]);
+    }
+
+    #[test]
+    fn a_cycle_writes_the_day_row_and_replicates_the_journal() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mybook = dir.path().join("mybook");
+        std::fs::create_dir_all(&mybook).unwrap();
+        let journal_path = dir.path().join("journal.db");
+        let journal = Journal::open(&journal_path).unwrap();
+        let book = MyBook::new(&mybook);
+        let health = book.check_health();
+        let run = cycle_run(dir.path(), true, false);
+        let policy_path = dir.path().join("policy.toml");
+        funded_policy(&policy_path);
+        let policy = CapitalPolicy::load(&policy_path).unwrap();
+        let mut out = Rendered::new("paper-cycle", json!({}));
+
+        journal
+            .record_order(
+                ExecutionMode::Paper,
+                &order_status("o-9", "SAPd_EQ", OrderState::Filled, 5.0),
+            )
+            .unwrap();
+        let summary = AccountSummary {
+            currency: "EUR".to_string(),
+            cash: 1_000.0,
+            equities: 500.0,
+            total: 1_500.0,
+            available_cash_to_trade: 1_000.0,
+            margin_exposure: 0.0,
+        };
+        let positions = vec![position(5.0)];
+        close_cycle(
+            &mut out,
+            &journal,
+            &journal_path,
+            &book,
+            &health,
+            &run,
+            &policy,
+            &summary,
+            &positions,
+            &[],
+        )
+        .unwrap();
+
+        let text = out.render(false);
+        assert!(text.contains("audit          snapshot"), "{text}");
+        assert!(
+            text.contains("day log        2026-12-07 orders=1"),
+            "{text}"
+        );
+        assert!(text.contains("unrealised -50.00"), "{text}");
+        let days = journal.load_daily_log().unwrap();
+        assert_eq!(days.len(), 1);
+        assert_eq!(days[0].mode, ExecutionMode::Paper);
+        assert_eq!(days[0].orders_submitted, 1);
+        assert_eq!(days[0].starting_capital, 1_500.0);
+        assert!(days[0].gpu_window_open_at_log);
+        assert_eq!(journal.health().positions, 1);
+
+        assert!(
+            mybook.join("backups").read_dir().unwrap().count() >= 1,
+            "the snapshot must land on the archive"
+        );
+    }
+
+    #[test]
+    fn a_degraded_archive_reports_no_snapshot() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let journal_path = dir.path().join("journal.db");
+        let journal = Journal::open(&journal_path).unwrap();
+        let book = MyBook::new(dir.path().join("unmounted"));
+        let health = book.check_health();
+        let run = cycle_run(dir.path(), true, false);
+        let policy_path = dir.path().join("policy.toml");
+        funded_policy(&policy_path);
+        let policy = CapitalPolicy::load(&policy_path).unwrap();
+        let mut out = Rendered::new("paper-cycle", json!({}));
+        close_cycle(
+            &mut out,
+            &journal,
+            &journal_path,
+            &book,
+            &health,
+            &run,
+            &policy,
+            &AccountSummary {
+                currency: "EUR".to_string(),
+                cash: 10.0,
+                equities: 0.0,
+                total: 10.0,
+                available_cash_to_trade: 10.0,
+                margin_exposure: 0.0,
+            },
+            &[],
+            &[],
+        )
+        .unwrap();
+        let text = out.render(false);
+        assert!(text.contains("replication skipped"), "{text}");
+        assert!(journal.load_daily_log().unwrap().len() == 1);
+    }
+
+    #[test]
+    fn positions_and_actions_render_compactly() {
+        assert_eq!(describe_positions(&[]), "flat");
+        let text = describe_positions(&[position(4.0)]);
+        assert!(text.contains("SAPd_EQ 4.0000@210.0000"), "{text}");
+        assert!(text.contains("value 800.00"), "{text}");
+        assert_eq!(action_name(&Action::Nothing), "nothing");
+        assert_eq!(action_name(&Action::Enter { limit_price: 1.0 }), "enter");
+        assert_eq!(
+            action_name(&Action::Exit {
+                reason: lucina_trading_strategy::ExitReason::StopLoss,
+                limit_price: 1.0,
+            }),
+            "stop-loss"
+        );
+    }
+
+    #[test]
+    fn a_non_object_result_still_renders_as_json() {
+        let out = Rendered::new("x", json!("plain string"));
+        assert_eq!(out.value["result"], json!("plain string"));
+        assert_eq!(out.value["command"], json!("x"));
+        let mut with_lines = out.clone();
+        with_lines.line("hello");
+        assert_eq!(with_lines.render(false), "hello");
+        assert!(with_lines.render(true).contains("\"result\""));
+    }
+}

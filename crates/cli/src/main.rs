@@ -1,1 +1,276 @@
-fn main() {}
+//! `lucina-trading` — the operator's entrypoint into the experiment.
+//!
+//! Subcommands map one-to-one onto the Phase 1 pipeline: check the machine
+//! (`status`), archive market data (`ingest-csv`), judge a rule before risking
+//! anything (`backtest`), look at the demo account (`paper-check`), and run one
+//! fully audited decision cycle against it (`paper-cycle`). There is no live
+//! subcommand in Phase 1 by design.
+
+mod commands;
+mod csv;
+mod pnl;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anyhow::{Context, Result};
+use chrono::Utc;
+use clap::{Parser, Subcommand};
+
+use commands::{
+    BacktestRun, CostModel, PaperCycleRun, Paths, DEFAULT_SYNTHETIC_BARS, DEFAULT_SYNTHETIC_SEED,
+};
+
+/// LucinaTrading: the reckless experiment, run with a seatbelt.
+#[derive(Debug, Parser)]
+#[command(name = "lucina-trading", version, about, long_about = None)]
+struct Cli {
+    /// Emit machine-readable JSON instead of the human report.
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Report the GPU window, MyBook health, journal health and policy verdicts.
+    Status {
+        /// Policy file to validate. Omit to skip the policy section.
+        #[arg(long, value_name = "PATH")]
+        policy: Option<PathBuf>,
+        /// MyBook archive root. Defaults to $LUCINA_MYBOOK_ROOT or the host mount.
+        #[arg(long, value_name = "PATH")]
+        mybook: Option<PathBuf>,
+        /// Local SQLite journal. Defaults to $LUCINA_JOURNAL_PATH or ./lucina-journal.db.
+        #[arg(long, value_name = "PATH")]
+        journal: Option<PathBuf>,
+    },
+    /// Parse an OHLCV CSV and upsert it into the MyBook Parquet archive.
+    IngestCsv {
+        /// Instrument key used for the archive file, e.g. VWCEd_EQ.
+        #[arg(long)]
+        symbol: String,
+        /// CSV to read: date,open,high,low,close,volume (a header row is accepted).
+        #[arg(long)]
+        input: PathBuf,
+        /// Listing currency for rows the file does not label. Without it and without
+        /// a `currency` column, the archive records no currency and FX fees cannot be
+        /// priced later.
+        #[arg(long, value_name = "CODE")]
+        currency: Option<String>,
+        #[arg(long, value_name = "PATH")]
+        mybook: Option<PathBuf>,
+    },
+    /// Run the BNF baseline over archived or synthetic bars and journal the audit trail.
+    Backtest {
+        #[arg(long)]
+        symbol: String,
+        #[arg(long, value_name = "PATH")]
+        policy: PathBuf,
+        /// Benchmark instrument to buy-and-hold against, read from MyBook.
+        #[arg(long)]
+        benchmark: Option<String>,
+        #[arg(long, value_name = "PATH")]
+        mybook: Option<PathBuf>,
+        #[arg(long, value_name = "PATH")]
+        journal: Option<PathBuf>,
+        /// Use the deterministic synthetic fixture instead of archived bars.
+        #[arg(long)]
+        synthetic_demo: bool,
+        /// Number of synthetic bars to generate (with --synthetic-demo).
+        #[arg(long, default_value_t = DEFAULT_SYNTHETIC_BARS)]
+        bars: usize,
+        /// Seed for the synthetic fixture (with --synthetic-demo).
+        #[arg(long, default_value_t = DEFAULT_SYNTHETIC_SEED)]
+        seed: u64,
+        /// Fixed commission charged per simulated fill.
+        #[arg(long, value_name = "AMOUNT", default_value_t = 0.0)]
+        commission_per_order: f64,
+        /// Assumed full quoted spread in basis points.
+        #[arg(long, value_name = "BPS", default_value_t = 0.0)]
+        spread_bps: f64,
+        /// Adverse selection applied to every fill, in basis points.
+        #[arg(long, value_name = "BPS", default_value_t = 0.0)]
+        slippage_bps: f64,
+        /// Currency conversion fee, in basis points, for foreign listings.
+        #[arg(long, value_name = "BPS", default_value_t = 0.0)]
+        fx_fee_bps: f64,
+    },
+    /// Read the Trading 212 demo account and reconcile it against the journal.
+    PaperCheck {
+        #[arg(long, value_name = "PATH")]
+        policy: Option<PathBuf>,
+        /// Directory holding the API key and secret files.
+        #[arg(long, value_name = "PATH")]
+        secrets_dir: Option<PathBuf>,
+        #[arg(long, value_name = "PATH")]
+        journal: Option<PathBuf>,
+    },
+    /// One audited paper cycle: signal, risk gate, journal, optional demo order.
+    PaperCycle {
+        #[arg(long)]
+        symbol: String,
+        /// Trading 212 ticker used when placing the order.
+        #[arg(long)]
+        ticker: String,
+        #[arg(long, value_name = "PATH")]
+        policy: PathBuf,
+        #[arg(long, value_name = "PATH")]
+        mybook: Option<PathBuf>,
+        #[arg(long, value_name = "PATH")]
+        journal: Option<PathBuf>,
+        /// Decide and log, but never submit an order.
+        #[arg(long)]
+        dry_run: bool,
+        /// Activate the shutdown policy for this cycle (operator kill switch).
+        #[arg(long)]
+        halt: bool,
+    },
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("error: cannot start the async runtime: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(dispatch(&cli)) {
+        Ok(rendered) => {
+            println!("{}", rendered.render(cli.json));
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            for cause in error.chain().skip(1) {
+                eprintln!("  caused by: {cause}");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn dispatch(cli: &Cli) -> Result<commands::Rendered> {
+    let now = Utc::now();
+    match &cli.command {
+        Command::Status {
+            policy,
+            mybook,
+            journal,
+        } => {
+            let paths = Paths {
+                mybook: mybook.clone(),
+                journal: journal.clone(),
+            };
+            commands::status(policy.as_deref(), &paths, now)
+        }
+        Command::IngestCsv {
+            symbol,
+            input,
+            currency,
+            mybook,
+        } => {
+            let paths = Paths {
+                mybook: mybook.clone(),
+                journal: None,
+            };
+            commands::ingest_csv(symbol, input, currency.as_deref(), &paths)
+        }
+        Command::Backtest {
+            symbol,
+            policy,
+            benchmark,
+            mybook,
+            journal,
+            synthetic_demo,
+            bars,
+            seed,
+            commission_per_order,
+            spread_bps,
+            slippage_bps,
+            fx_fee_bps,
+        } => {
+            let paths = Paths {
+                mybook: mybook.clone(),
+                journal: journal.clone(),
+            };
+            let costs = CostModel {
+                commission_per_order: *commission_per_order,
+                spread_bps: *spread_bps,
+                slippage_bps: *slippage_bps,
+                fx_fee_bps: *fx_fee_bps,
+            };
+            for (name, value) in [
+                ("commission-per-order", *commission_per_order),
+                ("spread-bps", *spread_bps),
+                ("slippage-bps", *slippage_bps),
+                ("fx-fee-bps", *fx_fee_bps),
+                ("bars", *bars as f64),
+            ] {
+                if !value.is_finite() || value < 0.0 {
+                    return Err(anyhow::anyhow!(
+                        "--{name} must be a finite non-negative number"
+                    ));
+                }
+            }
+            let run = BacktestRun {
+                symbol: symbol.clone(),
+                benchmark: benchmark.clone(),
+                policy_path: policy.clone(),
+                synthetic_demo: *synthetic_demo,
+                bars: *bars,
+                seed: *seed,
+                costs,
+                paths,
+                now,
+            };
+            commands::backtest(&run).context("backtest cycle failed")
+        }
+        Command::PaperCheck {
+            policy,
+            secrets_dir,
+            journal,
+        } => {
+            let paths = Paths {
+                mybook: None,
+                journal: journal.clone(),
+            };
+            commands::paper_check(policy.as_deref(), secrets_dir.as_deref(), &paths, now)
+                .await
+                .context("paper check failed")
+        }
+        Command::PaperCycle {
+            symbol,
+            ticker,
+            policy,
+            mybook,
+            journal,
+            dry_run,
+            halt,
+        } => {
+            let paths = Paths {
+                mybook: mybook.clone(),
+                journal: journal.clone(),
+            };
+            let run = PaperCycleRun {
+                symbol: symbol.clone(),
+                ticker: ticker.clone(),
+                policy_path: policy.clone(),
+                dry_run: *dry_run,
+                halt: *halt,
+                paths,
+                now,
+            };
+            commands::paper_cycle(&run)
+                .await
+                .context("paper cycle failed")
+        }
+    }
+}
