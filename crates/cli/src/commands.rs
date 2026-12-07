@@ -10,7 +10,8 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
+use serde::Serialize;
 use serde_json::{json, Value};
 
 use lucina_trading_broker::{
@@ -23,13 +24,14 @@ use lucina_trading_core::{
     OrderRequest, OrderState, OrderStatus, PortfolioState, Position, RejectionCode,
     RejectionReason, RiskDecision, RiskEngine, Side, TimeValidity, TradeCandidate,
 };
-use lucina_trading_storage::{Journal, JournalHealth, MyBook, MyBookHealth};
+use lucina_trading_storage::{Journal, JournalHealth, MyBook, MyBookHealth, MARKET_DATA_SUBDIR};
 use lucina_trading_strategy::{
     synthetic_bars, Action, BacktestOutcome, BacktestSetup, BnfStrategy, Holding, Signal,
 };
 
 use crate::csv::read_bars;
 use crate::pnl;
+use crate::yahoo;
 
 /// Journal file used when neither `--journal` nor `$LUCINA_JOURNAL_PATH` is set.
 pub const DEFAULT_JOURNAL_FILE: &str = "lucina-journal.db";
@@ -380,6 +382,200 @@ pub fn ingest_csv(
     out.line(format!("parquet        {}", target.display()));
     out.line(format!("range          {first} .. {last}"));
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// ingest-eu
+// ---------------------------------------------------------------------------
+
+/// What one chart fetch contributed to the archive, kept so the daemon can
+/// report the same numbers the `ingest-eu` command prints.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct IngestSummary {
+    pub ticker: String,
+    pub yahoo_symbol: String,
+    pub currency: String,
+    pub venue: String,
+    pub bars_fetched: usize,
+    pub bars_skipped: usize,
+    pub bars_added: usize,
+    pub bars_stored: usize,
+    pub first_bar: Option<String>,
+    pub last_bar: Option<String>,
+    /// Set when this instrument could not be refreshed; the others still land.
+    pub error: Option<String>,
+}
+
+/// Refresh every named instrument's daily bars into MyBook.
+///
+/// One failing symbol never stops the rest: a rate limit on one listing should
+/// not cost the archive a whole session of the other three. Returns the per
+/// symbol rows plus the failures, in that order, and never touches the journal.
+pub async fn refresh_eu_bars(
+    client: &yahoo::YahooClient,
+    book: &MyBook,
+    instruments: &[yahoo::EuInstrument],
+    range: &str,
+) -> Result<(Vec<IngestSummary>, Vec<String>)> {
+    let mut summaries = Vec::with_capacity(instruments.len());
+    let mut failures = Vec::new();
+    for instrument in instruments {
+        let base = yahoo::EuInstrument::clone(instrument);
+        let mut summary = IngestSummary {
+            ticker: base.ticker,
+            yahoo_symbol: base.yahoo_symbol,
+            currency: base.currency,
+            venue: base.venue,
+            bars_fetched: 0,
+            bars_skipped: 0,
+            bars_added: 0,
+            bars_stored: book.bar_count(&instrument.ticker).unwrap_or(0),
+            first_bar: None,
+            last_bar: None,
+            error: None,
+        };
+        match client.fetch(instrument, range).await {
+            Ok(payload) => {
+                let before = book.bar_count(&instrument.ticker).unwrap_or(0);
+                match book.upsert_bars(&instrument.ticker, &payload.bars) {
+                    Ok(stored) => {
+                        let span = payload.span();
+                        summary.bars_fetched = payload.bars.len();
+                        summary.bars_skipped = payload.skipped;
+                        summary.bars_added = stored.saturating_sub(before);
+                        summary.bars_stored = stored;
+                        summary.first_bar =
+                            span.map(|(first, _)| first.to_rfc3339_opts(SecondsFormat::Secs, true));
+                        summary.last_bar =
+                            span.map(|(_, last)| last.to_rfc3339_opts(SecondsFormat::Secs, true));
+                    }
+                    Err(error) => {
+                        summary.error = Some(error.to_string());
+                        failures.push(format!("{}: {error}", instrument.ticker));
+                    }
+                }
+            }
+            Err(error) => {
+                summary.error = Some(error.to_string());
+                failures.push(format!("{}: {error}", instrument.ticker));
+            }
+        }
+        summaries.push(summary);
+    }
+    Ok((summaries, failures))
+}
+
+/// Fetch EU daily bars from the chart host and merge them into MyBook.
+pub async fn ingest_eu(run: &IngestEuRun) -> Result<Rendered> {
+    let book = run.paths.mybook();
+    let health = book.check_health();
+    if !health.available {
+        return Err(anyhow!(
+            "MyBook at {} is unavailable ({}); nothing was fetched",
+            health.root.display(),
+            health
+                .message
+                .clone()
+                .unwrap_or_else(|| "not writable".to_string())
+        ));
+    }
+    let range = run.range.trim().to_ascii_lowercase();
+    if !yahoo::RANGES.contains(&range.as_str()) {
+        return Err(anyhow!(
+            "--range {range} is not supported; use one of {}",
+            yahoo::RANGES.join(", ")
+        ));
+    }
+
+    let (summaries, failures) =
+        refresh_eu_bars(&run.client, &book, &run.instruments, &range).await?;
+    let mut out = Rendered::new(
+        "ingest-eu",
+        json!({
+            "source": run.client.base_url(),
+            "range": range,
+            "interval": yahoo::INTERVAL,
+            "mybook": health,
+            "symbols": summaries,
+            "errors": failures,
+        }),
+    );
+    out.line(format!(
+        "source         {} range={range} interval={}",
+        run.client.base_url(),
+        yahoo::INTERVAL
+    ));
+    for summary in &summaries {
+        match &summary.error {
+            Some(error) => out.line(format!("{:<14} FAILED — {error}", summary.ticker)),
+            None => out.line(format!(
+                "{:<14} {} bars ({} new, {} stored), {} skipped, {} .. {}",
+                summary.ticker,
+                summary.bars_fetched,
+                summary.bars_added,
+                summary.bars_stored,
+                summary.bars_skipped,
+                summary
+                    .first_bar
+                    .as_deref()
+                    .unwrap_or("no bars")
+                    .get(..10)
+                    .unwrap_or("no bars"),
+                summary
+                    .last_bar
+                    .as_deref()
+                    .unwrap_or("no bars")
+                    .get(..10)
+                    .unwrap_or("no bars"),
+            )),
+        }
+    }
+    out.line(format!(
+        "archive        {}/{}",
+        health.root.display(),
+        MARKET_DATA_SUBDIR
+    ));
+    out.set(
+        "bars_fetched",
+        json!(summaries.iter().map(|s| s.bars_fetched).sum::<usize>()),
+    );
+    out.set(
+        "bars_added",
+        json!(summaries.iter().map(|s| s.bars_added).sum::<usize>()),
+    );
+    out.set(
+        "bars_skipped",
+        json!(summaries.iter().map(|s| s.bars_skipped).sum::<usize>()),
+    );
+    out.set("failures", json!(failures.len()));
+
+    let usable = summaries
+        .iter()
+        .filter(|summary| summary.error.is_none())
+        .count();
+    if usable == 0 {
+        return Err(anyhow!(
+            "no instrument could be refreshed: {}",
+            failures.join("; ")
+        ));
+    }
+    if !failures.is_empty() {
+        out.line(format!(
+            "partial        {usable}/{} instruments refreshed",
+            summaries.len()
+        ));
+    }
+    Ok(out)
+}
+
+/// Everything `ingest-eu` needs, assembled by `main` so the fetcher can be
+/// pointed at a mock host in tests.
+#[derive(Debug, Clone)]
+pub struct IngestEuRun {
+    pub instruments: Vec<yahoo::EuInstrument>,
+    pub range: String,
+    pub client: yahoo::YahooClient,
+    pub paths: Paths,
 }
 
 // ---------------------------------------------------------------------------
@@ -991,9 +1187,10 @@ pub async fn paper_cycle(run: &PaperCycleRun) -> Result<Rendered> {
         }
     ));
     if !health.available {
-        out.line(format!(
+        out.line(
             "mybook         UNAVAILABLE — new orders pause while durable audit storage is missing"
-        ));
+                .to_string(),
+        );
     }
     if run.halt {
         out.line(format!(
@@ -1062,7 +1259,7 @@ pub async fn paper_cycle(run: &PaperCycleRun) -> Result<Rendered> {
             ),
         );
         let candidate = build_candidate(run, side, 0.0, limit_price, &signal, 0.0, &base_currency);
-        journal.record_rejected_candidate(&candidate, &[reason.clone()])?;
+        journal.record_rejected_candidate(&candidate, std::slice::from_ref(&reason))?;
         out.line(format!("order          not built — {reason}"));
         out.set(
             "decision",
@@ -2158,7 +2355,13 @@ VWCEd_EQ = "global-equities"
             timestamp: bars[4].timestamp,
         };
 
-        let holding = holding_for(&run, &bars, Some(&position(3.0)), &[fill.clone()]).unwrap();
+        let holding = holding_for(
+            &run,
+            &bars,
+            Some(&position(3.0)),
+            std::slice::from_ref(&fill),
+        )
+        .unwrap();
         assert_eq!(holding.opened_at_index, 4);
         assert_eq!(holding.quantity, 3.0);
         assert_eq!(holding.average_price, 210.0);
@@ -2305,7 +2508,7 @@ VWCEd_EQ = "global-equities"
         );
         assert_eq!(journal.health().reconciliations, 1);
 
-        let lines = drift_lines(&reconcile_orders(&[local.clone()], &remote));
+        let lines = drift_lines(&reconcile_orders(std::slice::from_ref(&local), &remote));
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains("new fills o-1 SAPd_EQ"), "{}", lines[0]);
     }

@@ -9,6 +9,7 @@
 mod commands;
 mod csv;
 mod pnl;
+mod yahoo;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -18,7 +19,8 @@ use chrono::Utc;
 use clap::{Parser, Subcommand};
 
 use commands::{
-    BacktestRun, CostModel, PaperCycleRun, Paths, DEFAULT_SYNTHETIC_BARS, DEFAULT_SYNTHETIC_SEED,
+    BacktestRun, CostModel, IngestEuRun, PaperCycleRun, Paths, DEFAULT_SYNTHETIC_BARS,
+    DEFAULT_SYNTHETIC_SEED,
 };
 
 /// LucinaTrading: the reckless experiment, run with a seatbelt.
@@ -60,6 +62,25 @@ enum Command {
         /// priced later.
         #[arg(long, value_name = "CODE")]
         currency: Option<String>,
+        #[arg(long, value_name = "PATH")]
+        mybook: Option<PathBuf>,
+    },
+    /// Fetch European daily bars from Yahoo Finance and merge them into MyBook.
+    IngestEu {
+        /// Comma-separated tickers, e.g. `VWCEd_EQ,SAPd_EQ`. Defaults to every
+        /// row of the EU mapping table.
+        #[arg(long, value_delimiter = ',', value_name = "TICKERS")]
+        symbols: Vec<String>,
+        /// Chart window to request: 1d, 5d, 1mo, 3mo, 6mo, 1y, 2y, 5y, 10y, ytd, max.
+        #[arg(long, default_value = yahoo::DEFAULT_RANGE, value_name = "RANGE")]
+        range: String,
+        /// Replace or add a mapping as `TICKER:YAHOO_SYMBOL:CURRENCY[:VENUE]`.
+        /// Repeatable, e.g. `--map ASMLa_EQ:ASML.AS:EUR`.
+        #[arg(long = "map", value_name = "SPEC")]
+        map: Vec<String>,
+        /// Chart host override, for a mirror. Never a trading endpoint.
+        #[arg(long, value_name = "URL")]
+        base_url: Option<String>,
         #[arg(long, value_name = "PATH")]
         mybook: Option<PathBuf>,
     },
@@ -183,6 +204,30 @@ async fn dispatch(cli: &Cli) -> Result<commands::Rendered> {
                 journal: None,
             };
             commands::ingest_csv(symbol, input, currency.as_deref(), &paths)
+        }
+        Command::IngestEu {
+            symbols,
+            range,
+            map,
+            base_url,
+            mybook,
+        } => {
+            let instruments = yahoo::resolve_universe(symbols, map)
+                .context("cannot resolve the EU instrument table")?;
+            let client = match base_url {
+                Some(url) => yahoo::YahooClient::with_base_url(url),
+                None => yahoo::YahooClient::new(),
+            };
+            let run = IngestEuRun {
+                instruments,
+                range: range.clone(),
+                client,
+                paths: Paths {
+                    mybook: mybook.clone(),
+                    journal: None,
+                },
+            };
+            commands::ingest_eu(&run).await.context("eu ingest failed")
         }
         Command::Backtest {
             symbol,

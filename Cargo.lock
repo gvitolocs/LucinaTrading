@@ -1030,11 +1030,13 @@ dependencies = [
  "lucina-trading-core",
  "lucina-trading-storage",
  "lucina-trading-strategy",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
  "tokio",
+ "wiremock",
 ]
 
 [[package]]

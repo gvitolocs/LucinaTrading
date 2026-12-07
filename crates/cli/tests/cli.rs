@@ -70,6 +70,7 @@ fn help_lists_the_phase_one_surface_and_no_live_command() {
     for command in [
         "status",
         "ingest-csv",
+        "ingest-eu",
         "backtest",
         "paper-check",
         "paper-cycle",
@@ -94,9 +95,13 @@ fn help_lists_the_phase_one_surface_and_no_live_command() {
 #[test]
 fn every_subcommand_documents_its_flags() {
     let dir = tempfile::TempDir::new().unwrap();
-    let cases: [(&str, &[&str]); 5] = [
+    let cases: [(&str, &[&str]); 6] = [
         ("status", &["--policy", "--mybook", "--journal"]),
         ("ingest-csv", &["--symbol", "--input", "--mybook"]),
+        (
+            "ingest-eu",
+            &["--symbols", "--range", "--map", "--base-url", "--mybook"],
+        ),
         (
             "backtest",
             &[
@@ -442,5 +447,204 @@ fn the_journal_path_honours_the_environment() {
     assert!(
         !dir.path().join("lucina-journal.db").exists(),
         "the default must not be written when the environment names a path"
+    );
+}
+
+/// Six months of daily candles would be 126 rows; three is enough to prove the
+/// shape, and one null candle proves the fetcher does not archive garbage.
+fn chart_document() -> serde_json::Value {
+    serde_json::json!({
+        "chart": {
+            "result": [{
+                "timestamp": [1750032000, 1750118400, 1750204800],
+                "indicators": { "quote": [{
+                    "open":  [112.0, 113.0, null],
+                    "high":  [113.5, 114.5, 115.5],
+                    "low":   [111.0, 112.0, 113.0],
+                    "close": [112.4, 113.4, 114.4],
+                    "volume": [1200000.0, 1400000.0, 900000.0]
+                }] },
+                "meta": { "currency": "USD", "symbol": "VWCE.DE" }
+            }],
+            "error": null
+        }
+    })
+}
+
+#[tokio::test]
+async fn ingest_eu_archives_chart_bars_incrementally() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mybook = dir.path().join("mybook");
+    std::fs::create_dir_all(&mybook).unwrap();
+
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/v8/finance/chart/VWCE.DE"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(chart_document()))
+        // Fetched twice on purpose: the second, machine-readable run must add
+        // nothing to an archive that already holds the same window.
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let base = server.uri();
+    let mybook_arg = mybook.to_string_lossy().into_owned();
+    let (out, err, ok) = stdout(
+        dir.path(),
+        &[
+            "ingest-eu",
+            "--symbols",
+            "VWCEd_EQ",
+            "--range",
+            "6mo",
+            "--base-url",
+            &base,
+            "--mybook",
+            &mybook_arg,
+        ],
+    );
+    assert!(ok, "{err}");
+    // The null-open candle never reaches the archive; two of three do.
+    assert!(out.contains("2 bars"), "{out}");
+    assert!(out.contains("2 new"), "{out}");
+    assert!(out.contains("1 skipped"), "{out}");
+    assert!(out.contains("2025-06-16"), "{out}");
+    let parquet = mybook
+        .join("market-data")
+        .join("equities")
+        .join("VWCEd_EQ.parquet");
+    assert!(parquet.exists(), "{out}");
+
+    let (json_out, err, ok) = stdout(
+        dir.path(),
+        &[
+            "--json",
+            "ingest-eu",
+            "--symbols",
+            "VWCEd_EQ",
+            "--range",
+            "6mo",
+            "--base-url",
+            &base,
+            "--mybook",
+            &mybook_arg,
+        ],
+    );
+    assert!(ok, "{err}");
+    let report: serde_json::Value = serde_json::from_str(&json_out)
+        .unwrap_or_else(|error| panic!("--json must parse ({error}): {json_out}"));
+    assert_eq!(report["command"], "ingest-eu");
+    assert_eq!(report["symbols"][0]["ticker"], "VWCEd_EQ");
+    assert_eq!(report["symbols"][0]["yahoo_symbol"], "VWCE.DE");
+    // Re-running the same window adds nothing: the upsert is incremental.
+    assert_eq!(report["symbols"][0]["bars_added"], 0);
+    assert_eq!(report["symbols"][0]["bars_stored"], 2);
+    assert_eq!(report["bars_added"], 0);
+    // The currency comes from the instrument table (XETRA, EUR), not from the
+    // chart host's `meta.currency`, which said USD here.
+    assert_eq!(report["symbols"][0]["currency"], "EUR");
+    assert_eq!(report["symbols"][0]["bars_skipped"], 1);
+}
+
+#[test]
+fn ingest_eu_refuses_an_unmapped_ticker_and_an_unsupported_range() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mybook = dir.path().join("mybook");
+    std::fs::create_dir_all(&mybook).unwrap();
+    let mybook_arg = mybook.to_string_lossy().into_owned();
+
+    let (out, err, ok) = stdout(
+        dir.path(),
+        &["ingest-eu", "--symbols", "TSLA_US", "--mybook", &mybook_arg],
+    );
+    assert!(!ok, "{out}");
+    assert!(
+        format!("{out}{err}").contains("EU mapping table"),
+        "{out}{err}"
+    );
+
+    let (out, err, ok) = stdout(
+        dir.path(),
+        &[
+            "ingest-eu",
+            "--range",
+            "5min",
+            "--base-url",
+            "http://127.0.0.1:9",
+            "--mybook",
+            &mybook_arg,
+        ],
+    );
+    assert!(!ok, "{out}");
+    assert!(format!("{out}{err}").contains("range"), "{out}{err}");
+}
+
+#[tokio::test]
+async fn ingest_eu_overrides_the_mapping_and_reports_a_partial_run() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mybook = dir.path().join("mybook");
+    std::fs::create_dir_all(&mybook).unwrap();
+
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/v8/finance/chart/SAPX.DE"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(chart_document()))
+        .mount(&server)
+        .await;
+    // The second requested instrument is refused outright, so the run must be
+    // partial rather than a hard failure: one bad listing cannot cost the rest.
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/v8/finance/chart/ASML.AS"))
+        .respond_with(wiremock::ResponseTemplate::new(403).set_body_string("Forbidden"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let base = server.uri();
+    let mybook_arg = mybook.to_string_lossy().into_owned();
+    let (out, err, ok) = stdout(
+        dir.path(),
+        &[
+            "ingest-eu",
+            "--symbols",
+            "SAPd_EQ,ASMLa_EQ",
+            "--map",
+            "SAPd_EQ:SAPX.DE:EUR:XETRA",
+            "--base-url",
+            &base,
+            "--mybook",
+            &mybook_arg,
+        ],
+    );
+    assert!(ok, "{err}");
+    let sap = out
+        .lines()
+        .find(|line| line.starts_with("SAPd_EQ"))
+        .unwrap_or_else(|| panic!("no row for SAPd_EQ in {out}"));
+    assert!(sap.contains("2 bars") && sap.contains("1 skipped"), "{sap}");
+    let asml = out
+        .lines()
+        .find(|line| line.starts_with("ASMLa_EQ"))
+        .unwrap_or_else(|| panic!("no row for ASMLa_EQ in {out}"));
+    assert!(asml.contains("FAILED") && asml.contains("403"), "{asml}");
+    let partial = out
+        .lines()
+        .find(|line| line.starts_with("partial"))
+        .unwrap_or_else(|| panic!("a partial run must say so: {out}"));
+    assert!(partial.contains("1/2"), "{partial}");
+    // The override is what repointed the ticker, and it is the reason the
+    // SAPX.DE route was called instead of SAP.DE.
+    let called: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|request| request.url.path().to_string())
+        .collect();
+    assert!(
+        called
+            .iter()
+            .any(|url| url.starts_with("/v8/finance/chart/SAPX.DE")),
+        "{called:?}"
     );
 }
