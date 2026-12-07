@@ -1,0 +1,6 @@
+# Every gate in CI runs on this exact compiler, so a clippy lint that only exists
+# in a newer toolchain cannot turn a green branch red.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

@@ -1,0 +1,51 @@
+name: ci
+
+# The three gates this repository is judged by. Nothing here is advisory: a formatting
+# drift, a clippy warning or a failing test stops the branch, because the trading
+# surface only means something while the audit trail is provably intact.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  gates:
+    name: fmt · clippy · test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # rust-toolchain.toml pins the compiler; rustup installs it on first use.
+      - name: Toolchain
+        run: |
+          rustup show active-toolchain
+          cargo --version
+          cargo clippy --version
+
+      - name: Cache build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Formatting
+        run: cargo fmt --all -- --check
+
+      - name: Lints
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # Nothing in the suite reaches the internet: the chart host and the demo venue
+      # are stubbed with wiremock, so this passes on a runner with no credentials.
+      - name: Tests
+        run: cargo test --workspace --locked
