@@ -116,7 +116,7 @@ impl GpuJob {
 
     /// Whether the policy window currently permits this job to run.
     pub fn is_ready(&self, now: DateTime<Utc>) -> bool {
-        is_gpu_window_open(now) && self.not_before.map_or(true, |earliest| earliest <= now)
+        is_gpu_window_open(now) && self.not_before.is_none_or(|earliest| earliest <= now)
     }
 }
 
@@ -157,7 +157,7 @@ impl GpuJobQueue {
         let index = self
             .pending
             .iter()
-            .position(|job| job.not_before.map_or(true, |earliest| earliest <= now))?;
+            .position(|job| job.not_before.is_none_or(|earliest| earliest <= now))?;
         self.pending.remove(index)
     }
 

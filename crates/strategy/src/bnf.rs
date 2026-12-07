@@ -607,7 +607,7 @@ mod tests {
         let closes = [104.0, 104.0, 104.0, 94.0, 92.0, 90.0, 88.0];
         let bars = series(&closes);
         let opened_at_index = 3;
-        for index in opened_at_index..closes.len() {
+        for (index, close) in closes.iter().enumerate().skip(opened_at_index) {
             let holding = Holding {
                 quantity: 4.0,
                 average_price: 100.0,
@@ -620,7 +620,7 @@ mod tests {
             } else {
                 Action::Exit {
                     reason: ExitReason::MaxHolding,
-                    limit_price: closes[index],
+                    limit_price: *close,
                 }
             };
             assert_eq!(signal.action, expected, "index {index}");
@@ -693,8 +693,8 @@ mod tests {
 
             // Corrupting every later bar must not change the present either.
             let mut poisoned = closes.clone();
-            for later in (index + 1)..poisoned.len() {
-                poisoned[later] = 10_000.0;
+            for later in poisoned.iter_mut().skip(index + 1) {
+                *later = 10_000.0;
             }
             let poisoned = series(&poisoned);
             assert_eq!(
@@ -716,7 +716,7 @@ mod tests {
             let strategy = BnfStrategy::baseline();
             (0..bars.len())
                 .map(|index| {
-                    let holding = if index >= 30 && index < 32 {
+                    let holding = if (30..32).contains(&index) {
                         Some(Holding {
                             quantity: 4.0,
                             average_price: bars[30].close,
@@ -755,7 +755,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(exit["reason"], "max_holding");
-        assert!(Action::Nothing.is_actionable() == false);
+        assert!(!Action::Nothing.is_actionable());
         assert!(Action::Enter { limit_price: 1.0 }.is_actionable());
         assert_eq!(ExitReason::StopLoss.to_string(), "stop-loss");
     }

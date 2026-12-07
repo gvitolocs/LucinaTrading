@@ -136,6 +136,7 @@ pub struct OrderRequest {
 
 impl OrderRequest {
     /// New limit order request.
+    #[allow(clippy::too_many_arguments)]
     pub fn limit(
         client_order_id: impl Into<String>,
         symbol: impl Into<String>,

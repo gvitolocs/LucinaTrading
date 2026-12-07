@@ -311,8 +311,7 @@ fn bar_from_fields(
 fn parse_price(field: &str, name: &str, line: usize) -> Result<f64, CsvError> {
     let cleaned = field
         .trim()
-        .replace(',', "")
-        .replace(' ', "")
+        .replace([',', ' '], "")
         .trim_start_matches(['$', '€', '£'])
         .to_string();
     if cleaned.is_empty() {

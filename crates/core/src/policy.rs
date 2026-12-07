@@ -570,7 +570,8 @@ mod tests {
 
     #[test]
     fn live_requires_every_risk_parameter() {
-        let clearables: Vec<(&str, fn(&mut CapitalPolicy))> = vec![
+        type Clearable = (&'static str, fn(&mut CapitalPolicy));
+        let clearables: Vec<Clearable> = vec![
             ("experimental_capital", |p| p.experimental_capital = None),
             ("maximum_position_size", |p| p.maximum_position_size = None),
             ("maximum_daily_loss", |p| p.maximum_daily_loss = None),
@@ -1307,7 +1308,7 @@ VWCEd_EQ = "global-equities"
             assert_eq!(parsed.as_str(), text);
         }
         assert!("liquidate-now".parse::<ShutdownPolicy>().is_err());
-        assert!(ShutdownPolicy::HoldExisting.cancels_open_orders() == false);
+        assert!(!ShutdownPolicy::HoldExisting.cancels_open_orders());
         assert!(ShutdownPolicy::CancelOpenOrdersAndHold.cancels_open_orders());
         assert!(ShutdownPolicy::FlattenOnNextSession.cancels_open_orders());
     }
