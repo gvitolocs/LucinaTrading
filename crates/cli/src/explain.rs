@@ -42,7 +42,8 @@ const OBSERVATION_SCAN: usize = 200;
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ReportError {
     pub at: DateTime<Utc>,
-    /// Subsystem that failed: `broker`, `mybook`, `journal`, `policy` or `venue`.
+    /// Subsystem that failed: `broker`, `mybook`, `journal`, `policy`, `venue` or
+    /// `ingest`.
     pub source: String,
     pub detail: String,
 }

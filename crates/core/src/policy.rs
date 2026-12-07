@@ -923,6 +923,46 @@ mod tests {
         );
     }
 
+    /// A Danish listing is quoted in krone, and the ticket a trader would actually
+    /// submit matches it. Without a conversion rate the engine has to refuse, and the
+    /// FX gap must be the only reason it gives.
+    #[test]
+    fn a_dkk_listing_without_a_rate_is_refused_and_says_why() {
+        let decision = engine().evaluate_order(
+            ExecutionMode::Paper,
+            &OrderRequest {
+                currency: "DKK".to_string(),
+                ..buy("VWCEd_EQ", 1.0, 112.0)
+            },
+            &PortfolioState::default(),
+            &MarketContext {
+                currency: "DKK".to_string(),
+                ..context("VWCEd_EQ")
+            },
+        );
+        let reasons = match decision {
+            RiskDecision::Rejected(reasons) => reasons,
+            other => panic!("a DKK listing with no rate must be refused, got {other:?}"),
+        };
+        assert_eq!(
+            reasons[0].code,
+            RejectionCode::FxRateUnavailable,
+            "the FX gap is what stops this order: {reasons:?}"
+        );
+        assert_eq!(
+            reasons.len(),
+            1,
+            "nothing else may fire: context() prices a liquid, tight-spread listing"
+        );
+        assert!(
+            reasons[0]
+                .detail
+                .ends_with("no conversion rate from 'DKK' to 'EUR'"),
+            "{:?}",
+            reasons[0]
+        );
+    }
+
     #[test]
     fn wide_spreads_are_refused_and_unknown_spreads_are_treated_as_risk() {
         let ctx = MarketContext {

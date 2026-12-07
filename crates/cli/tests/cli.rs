@@ -4,8 +4,11 @@
 //! parsing, exit codes, stdout shape and the absence of any live trading surface
 //! are all covered outside the unit tests.
 
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 const BIN: &str = env!("CARGO_BIN_EXE_lucina-trading");
 
@@ -19,6 +22,29 @@ fn invoke(dir: &Path, args: &[&str]) -> Output {
         .env("XDG_RUNTIME_DIR", dir.join("xdg-nonexistent"))
         .output()
         .expect("the binary runs")
+}
+
+/// A free loopback port, released before the daemon is asked to bind it.
+fn free_port() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    addr
+}
+
+/// The daemon binary, with the same scrubbed environment every other test uses.
+fn serve_command(dir: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(BIN);
+    command
+        .args(args)
+        .current_dir(dir)
+        .env_clear()
+        .env("HOME", dir)
+        .env("TMPDIR", dir)
+        .env("XDG_RUNTIME_DIR", dir.join("xdg-nonexistent"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
 }
 
 fn stdout(dir: &Path, args: &[&str]) -> (String, String, bool) {
@@ -75,6 +101,7 @@ fn help_lists_the_phase_one_surface_and_no_live_command() {
         "backtest",
         "paper-check",
         "paper-cycle",
+        "serve",
     ] {
         assert!(text.contains(command), "missing {command} in\n{text}");
     }
@@ -96,7 +123,7 @@ fn help_lists_the_phase_one_surface_and_no_live_command() {
 #[test]
 fn every_subcommand_documents_its_flags() {
     let dir = tempfile::TempDir::new().unwrap();
-    let cases: [(&str, &[&str]); 7] = [
+    let cases: [(&str, &[&str]); 8] = [
         ("status", &["--policy", "--mybook", "--journal"]),
         ("ingest-csv", &["--symbol", "--input", "--mybook"]),
         ("report", &["--policy", "--mybook", "--journal"]),
@@ -118,6 +145,18 @@ fn every_subcommand_documents_its_flags() {
         (
             "paper-cycle",
             &["--symbol", "--ticker", "--policy", "--dry-run"],
+        ),
+        (
+            "serve",
+            &[
+                "--policy",
+                "--bind",
+                "--interval-secs",
+                "--mybook",
+                "--journal",
+                "--dry-run",
+                "--allow-non-loopback",
+            ],
         ),
     ];
     for (command, flags) in cases {
@@ -1064,4 +1103,288 @@ fn report_without_a_policy_falls_back_to_the_first_logged_day() {
         "{out}"
     );
     assert!(out.contains("VWCEd_EQ unpriced"), "{out}");
+}
+
+// ---------------------------------------------------------------------------
+// serve
+// ---------------------------------------------------------------------------
+
+/// Exchange one request with the daemon, retrying until its socket is open.
+fn serve_raw(addr: SocketAddr, request: &str) -> String {
+    let mut last = "never reached the daemon".to_string();
+    for _ in 0..400 {
+        match TcpStream::connect(addr).and_then(|mut socket| {
+            socket.write_all(request.as_bytes())?;
+            socket.flush()?;
+            let mut raw = Vec::new();
+            socket.read_to_end(&mut raw)?;
+            Ok(String::from_utf8_lossy(&raw).into_owned())
+        }) {
+            Ok(response) if !response.is_empty() => return response,
+            Ok(_) => last = "the connection closed without a response".to_string(),
+            Err(error) => last = error.to_string(),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("serve never answered on {addr}: {last}")
+}
+
+/// `(status, headers, body)` from a raw response.
+fn serve_response(addr: SocketAddr, request: &str) -> (u16, String, String) {
+    let raw = serve_raw(addr, request);
+    let Some((head, body)) = raw.split_once("\r\n\r\n") else {
+        panic!("no framed response: {raw}");
+    };
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("no status line: {raw}"));
+    (status, head.to_string(), body.to_string())
+}
+
+#[test]
+fn serve_answers_state_observe_and_explain_over_loopback() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let journal = seed_paper_journal(dir.path());
+    let policy = funded_policy(dir.path());
+    let addr = free_port();
+    let mut child = serve_command(
+        dir.path(),
+        &[
+            "serve",
+            "--policy",
+            &policy,
+            "--bind",
+            &addr.to_string(),
+            "--interval-secs",
+            "900",
+            "--journal",
+            &journal,
+            // An archive that is not mounted: the daemon must serve the book it can
+            // read instead of failing, and must not reach the network for bars.
+            "--mybook",
+            &dir.path().join("unmounted").to_string_lossy(),
+        ],
+    )
+    .spawn()
+    .expect("serve starts");
+
+    let mut problems: Vec<String> = Vec::new();
+    let mut check = |condition: bool, message: String| {
+        if !condition {
+            problems.push(message);
+        }
+    };
+
+    let (status, _, body) = serve_response(addr, "GET /health HTTP/1.1\r\nhost: x\r\n\r\n");
+    check(status == 200, format!("/health status {status}"));
+    let health: serde_json::Value = serde_json::from_str(&body).expect("/health is valid JSON");
+    check(
+        health == serde_json::json!({ "status": "ok", "mode": "paper" }),
+        format!("/health body: {body}"),
+    );
+
+    let (status, head, body) = serve_response(addr, "GET /state HTTP/1.1\r\n\r\n");
+    check(status == 200, format!("/state status {status}"));
+    check(
+        head.contains("content-type: application/json"),
+        format!("/state headers: {head}"),
+    );
+    check(
+        head.contains("connection: close"),
+        format!("/state must not keep sessions: {head}"),
+    );
+    let state: serde_json::Value = serde_json::from_str(&body).expect("/state is valid JSON");
+    check(
+        state["running"] == serde_json::json!(true),
+        format!("{state}"),
+    );
+    check(state["mode"] == "paper", format!("{state}"));
+    check(
+        state["mybook_healthy"] == serde_json::json!(false),
+        "the unmounted archive must be admitted".to_string(),
+    );
+    check(
+        state["journal_healthy"] == serde_json::json!(true),
+        "the journal is readable".to_string(),
+    );
+    check(
+        state["positions_source"] == "journal",
+        format!("positions came from {}", state["positions_source"]),
+    );
+    check(
+        state["positions"][0]["symbol"] == "VWCEd_EQ",
+        format!("{state}"),
+    );
+    check(
+        state["account"]["starting_capital"] == serde_json::json!(2000.0),
+        format!("capital basis {}", state["account"]["capital_basis"]),
+    );
+    check(
+        state["account"]["total"] == serde_json::Value::Null,
+        "no venue, so no account total".to_string(),
+    );
+    check(
+        state["recent_decisions"].as_array().map(Vec::len) == Some(4),
+        format!(
+            "{} decisions",
+            state["recent_decisions"].as_array().map_or(0, Vec::len)
+        ),
+    );
+
+    let (status, head, observe) = serve_response(addr, "GET /observe HTTP/1.1\r\n\r\n");
+    check(status == 200, format!("/observe status {status}"));
+    check(
+        head.contains("content-type: text/plain; charset=utf-8"),
+        format!("/observe headers: {head}"),
+    );
+    check(
+        observe.contains("VWCEd_EQ 2.0000 @ 112.4000"),
+        format!("/observe must price the holding: {observe}"),
+    );
+    check(
+        observe.contains("divergence -8.42%"),
+        format!("/observe must justify the holding: {observe}"),
+    );
+    check(
+        observe.contains("no demo credentials"),
+        format!("/observe must admit the missing venue: {observe}"),
+    );
+    check(
+        observe.lines().count() <= 40,
+        format!("{} /observe lines", observe.lines().count()),
+    );
+
+    let (_, _, explained) = serve_response(addr, "GET /explain HTTP/1.1\r\n\r\n");
+    let explained: serde_json::Value =
+        serde_json::from_str(&explained).expect("/explain is valid JSON");
+    check(
+        explained["count"] == serde_json::json!(4),
+        format!("{explained}"),
+    );
+    check(
+        explained["symbol"] == serde_json::Value::Null,
+        format!("{explained}"),
+    );
+
+    let (_, _, filtered) = serve_response(addr, "GET /explain?symbol=SAPd_EQ HTTP/1.1\r\n\r\n");
+    let filtered: serde_json::Value =
+        serde_json::from_str(&filtered).expect("/explain is valid JSON");
+    check(
+        filtered["count"] == serde_json::json!(2),
+        format!("filtered: {filtered}"),
+    );
+    check(
+        filtered["decisions"]
+            .as_array()
+            .map(|rows| rows.iter().all(|row| row["symbol"] == "SAPd_EQ"))
+            == Some(true),
+        format!("the filter leaked other symbols: {filtered}"),
+    );
+    check(
+        filtered["decisions"]
+            .as_array()
+            .map(|rows| rows.iter().any(|row| row["action"] == "REJECTED"))
+            == Some(true),
+        format!("the refusal must be there: {filtered}"),
+    );
+
+    let (_, _, quiet) = serve_response(addr, "GET /explain?symbol=NOVOb_EQ HTTP/1.1\r\n\r\n");
+    let quiet: serde_json::Value = serde_json::from_str(&quiet).unwrap();
+    check(quiet["count"] == serde_json::json!(0), format!("{quiet}"));
+    check(
+        quiet["note"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("most recent"),
+        format!("{quiet}"),
+    );
+
+    let (status, _, body) = serve_response(addr, "POST /state HTTP/1.1\r\n\r\n");
+    check(status == 405, format!("POST must be refused, got {status}"));
+    check(
+        body.contains("only GET is served"),
+        format!("405 body: {body}"),
+    );
+    let (status, _, body) = serve_response(addr, "GET /place HTTP/1.1\r\n\r\n");
+    check(
+        status == 404,
+        format!("no trading endpoint exists, got {status}"),
+    );
+    check(
+        !body.contains("order") || body.contains("endpoints"),
+        format!("404 body: {body}"),
+    );
+
+    child.kill().expect("the daemon is killed");
+    child.wait().expect("the daemon is reaped");
+    assert!(
+        problems.is_empty(),
+        "serve surface:\n{}",
+        problems.join("\n")
+    );
+}
+
+#[test]
+fn serve_refuses_a_public_bind_a_live_policy_and_an_unusable_interval() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let policy = funded_policy(dir.path());
+
+    let (out, err, ok) = stdout(
+        dir.path(),
+        &["serve", "--policy", &policy, "--bind", "0.0.0.0:18768"],
+    );
+    assert!(!ok, "a public bind must be refused: {out}");
+    assert!(err.contains("loopback-only"), "{err}");
+    assert!(err.contains("--allow-non-loopback"), "{err}");
+
+    let live = std::fs::read_to_string(&policy)
+        .unwrap()
+        .replace("live_authorized = false", "live_authorized = true");
+    let live = write(dir.path(), "live.toml", &live);
+    let (out, err, ok) = stdout(dir.path(), &["serve", "--policy", &live]);
+    assert!(!ok, "a LIVE policy must be refused: {out}");
+    assert!(err.contains("live_authorized"), "{err}");
+    assert!(err.contains("PAPER-only"), "{err}");
+
+    // Widening the bind never unlocks live trading.
+    let (_, err, ok) = stdout(
+        dir.path(),
+        &[
+            "serve",
+            "--policy",
+            &live,
+            "--bind",
+            "0.0.0.0:18769",
+            "--allow-non-loopback",
+        ],
+    );
+    assert!(!ok, "--allow-non-loopback must not enable a LIVE policy");
+    assert!(err.contains("live_authorized"), "{err}");
+
+    let (_, err, ok) = stdout(
+        dir.path(),
+        &["serve", "--policy", &policy, "--interval-secs", "0"],
+    );
+    assert!(!ok, "a zero interval would spin");
+    assert!(err.contains("interval-secs"), "{err}");
+
+    let (_, err, ok) = stdout(
+        dir.path(),
+        &[
+            "serve",
+            "--policy",
+            &policy,
+            "--bind",
+            "127.0.0.1:not-a-port",
+        ],
+    );
+    assert!(!ok, "an unresolvable bind must be refused");
+    assert!(err.contains("bind address"), "{err}");
+
+    let (_, err, ok) = stdout(dir.path(), &["serve"]);
+    assert!(!ok, "serve needs a policy");
+    assert!(err.contains("--policy"), "{err}");
 }

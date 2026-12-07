@@ -1,15 +1,18 @@
 //! `lucina-trading` — the operator's entrypoint into the experiment.
 //!
-//! Subcommands map one-to-one onto the Phase 1 pipeline: check the machine
-//! (`status`), archive market data (`ingest-csv`), judge a rule before risking
-//! anything (`backtest`), look at the demo account (`paper-check`), and run one
-//! fully audited decision cycle against it (`paper-cycle`). There is no live
-//! subcommand in Phase 1 by design.
+//! Subcommands map one-to-one onto the pipeline: check the machine (`status`),
+//! archive market data (`ingest-csv`, `ingest-eu`), judge a rule before risking
+//! anything (`backtest`), read the book (`report`), look at the demo account
+//! (`paper-check`), run one fully audited decision cycle against it
+//! (`paper-cycle`), or leave the cycles to a timer and watch them over a read-only
+//! local interface (`serve`). There is no live trading subcommand by design, and
+//! `serve` refuses a policy that asks for one.
 
 mod commands;
 mod csv;
 mod explain;
 mod pnl;
+mod serve;
 mod yahoo;
 
 use std::path::PathBuf;
@@ -160,6 +163,28 @@ enum Command {
         /// new entries, and a cancel-and-hold policy pulls every working order.
         #[arg(long)]
         halt: bool,
+    },
+    /// Run paper cycles on a timer and serve read-only status over loopback HTTP.
+    Serve {
+        /// Policy file, for the authorized instruments, the limits and the capital.
+        #[arg(long, value_name = "PATH")]
+        policy: PathBuf,
+        /// Address to serve on. Outside the loopback range it needs --allow-non-loopback.
+        #[arg(long, default_value = serve::DEFAULT_BIND, value_name = "ADDR:PORT")]
+        bind: String,
+        /// Seconds between cycles.
+        #[arg(long, default_value_t = serve::DEFAULT_INTERVAL_SECS, value_name = "SECS")]
+        interval_secs: u64,
+        #[arg(long, value_name = "PATH")]
+        mybook: Option<PathBuf>,
+        #[arg(long, value_name = "PATH")]
+        journal: Option<PathBuf>,
+        /// Decide and journal every cycle, but never submit an order.
+        #[arg(long)]
+        dry_run: bool,
+        /// Allow a bind address other than 127.0.0.1 or ::1.
+        #[arg(long)]
+        allow_non_loopback: bool,
     },
 }
 
@@ -341,6 +366,29 @@ async fn dispatch(cli: &Cli) -> Result<commands::Rendered> {
             commands::paper_cycle(&run)
                 .await
                 .context("paper cycle failed")
+        }
+        Command::Serve {
+            policy,
+            bind,
+            interval_secs,
+            mybook,
+            journal,
+            dry_run,
+            allow_non_loopback,
+        } => {
+            let config = serve::ServeConfig {
+                policy_path: policy.clone(),
+                bind: bind.clone(),
+                interval_secs: *interval_secs,
+                paths: Paths {
+                    mybook: mybook.clone(),
+                    journal: journal.clone(),
+                },
+                dry_run: *dry_run,
+                allow_non_loopback: *allow_non_loopback,
+                json: cli.json,
+            };
+            serve::run(config).await.context("serve failed")
         }
     }
 }
