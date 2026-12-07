@@ -253,6 +253,9 @@ pub struct OrderStatus {
     pub symbol: String,
     pub side: Side,
     pub order_type: OrderType,
+    pub time_validity: TimeValidity,
+    /// Instrument listing currency.
+    pub currency: String,
     pub requested_quantity: f64,
     pub filled_quantity: f64,
     pub limit_price: Option<f64>,
@@ -260,6 +263,7 @@ pub struct OrderStatus {
     pub average_fill_price: Option<f64>,
     pub state: OrderState,
     pub status_message: Option<String>,
+    pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -823,12 +827,15 @@ mod tests {
             symbol: "VWCEd_EQ".to_string(),
             side: Side::Buy,
             order_type: OrderType::Limit,
+            time_validity: TimeValidity::Day,
+            currency: "EUR".to_string(),
             requested_quantity: 4.0,
             filled_quantity: 1.0,
             limit_price: Some(10.0),
             average_fill_price: Some(9.9),
             state: OrderState::PartiallyFilled,
             status_message: None,
+            created_at: ts(),
             updated_at: ts(),
         };
         assert!((status.fill_ratio() - 0.25).abs() < 1e-12);
