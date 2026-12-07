@@ -2612,6 +2612,23 @@ shutdown_policy = "hold-existing"
             quiet[quiet.len() - 2],
             "audit          journal snapshot + experience jsonl on the archive (7 rows)"
         );
+
+        // The same cycle under --json is one machine-readable line, which is what a
+        // log shipper on the host reads.
+        let encoded: Value =
+            serde_json::from_str(&serde_json::to_string(&outcome).expect("the cycle is encodable"))
+                .expect("the json log line parses");
+        assert_eq!(encoded["dry_run"], serde_json::json!(true));
+        assert_eq!(encoded["submitted"], serde_json::json!(0));
+        assert_eq!(
+            encoded["instruments"].as_array().map(Vec::len),
+            Some(2),
+            "{encoded}"
+        );
+        assert_eq!(
+            encoded["reconciliation"]["report"]["new_fills"][0]["order_id"],
+            "o-7"
+        );
     }
 
     #[tokio::test]
