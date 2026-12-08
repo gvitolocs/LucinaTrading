@@ -20,6 +20,11 @@ base_currency = "EUR"
 # ---------------------------------------------------------------------------
 
 # Total capital the experiment may ever have at risk, in `base_currency`.
+# `lucina-trading serve` also opens its local paper book (`--venue paper-sim`,
+# `bitvavo-paper`, or `auto` with no demo credentials) with this balance, and
+# refuses to start a paper venue without it: with no figure here there is no
+# cash to fill orders against, so the book would report an account out of
+# nothing.
 # experimental_capital = 500.0
 
 # Largest single position that may be opened, in `base_currency`.

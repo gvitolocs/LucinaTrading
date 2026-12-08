@@ -67,6 +67,9 @@ pub struct ReportRequest {
     pub policy_path: Option<PathBuf>,
     /// True when a daemon loop is driving this state, false for a one-shot read.
     pub running: bool,
+    /// Which venue the daemon picked, so a reader can tell a live demo account
+    /// from a local book. `None` for a one-shot read, which has no venue at all.
+    pub venue: Option<&'static str>,
     /// Broker account read; `None` when credentials are missing or the call failed.
     pub account: Option<AccountSummary>,
     pub positions: Vec<Position>,
@@ -86,6 +89,7 @@ impl ReportRequest {
             paths,
             policy_path: None,
             running: false,
+            venue: None,
             account: None,
             positions: Vec::new(),
             positions_source: "none",
@@ -191,6 +195,10 @@ impl DecisionReport {
 pub struct TradingStateReport {
     pub running: bool,
     pub mode: ExecutionMode,
+    /// Which venue the daemon is trading against: `t212-demo`, `bitvavo-paper`,
+    /// `paper-sim`. Absent when nothing is connected or this was a one-shot read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub venue: Option<String>,
     pub as_of: DateTime<Utc>,
     pub gpu_window_open: bool,
     pub eu_market_open: bool,
@@ -345,6 +353,7 @@ pub fn build(request: &ReportRequest) -> TradingStateReport {
     TradingStateReport {
         running: request.running,
         mode: ExecutionMode::Paper,
+        venue: request.venue.map(str::to_string),
         as_of: request.now,
         gpu_window_open: is_gpu_window_open(request.now),
         eu_market_open: is_eu_market_hours(request.now),
@@ -721,13 +730,18 @@ pub fn observe_text(report: &TradingStateReport) -> String {
     let unit = report.account.currency.as_deref().unwrap_or("base");
     let mut lines = Vec::new();
 
+    let venue = match &report.venue {
+        Some(venue) => format!(" · venue {venue}"),
+        None => String::new(),
+    };
     lines.push(format!(
-        "LucinaTrading {} — {} ({} Copenhagen)",
+        "LucinaTrading {}{} — {} ({} Copenhagen)",
         if report.running {
             "PAPER RUNNING"
         } else {
             "PAPER idle"
         },
+        venue,
         report.as_of.format("%Y-%m-%d %H:%M UTC"),
         report.as_of.with_timezone(&copenhagen()).format("%H:%M"),
     ));

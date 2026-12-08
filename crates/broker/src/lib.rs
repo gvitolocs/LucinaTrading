@@ -17,10 +17,12 @@ use lucina_trading_core::{
 };
 
 pub mod bitvavo;
+pub mod paper_book;
 pub mod sim;
 pub mod trading212;
 
 pub use bitvavo::{BitvavoClient, BitvavoCredentials, BITVAVO_BASE_URL};
+pub use paper_book::{PaperBook, PaperBookState, PaperQuote};
 pub use sim::{SimBroker, SimConfig, SimCosts};
 pub use trading212::{Trading212Client, Trading212Credentials, LIVE_BASE_URL, PAPER_BASE_URL};
 
