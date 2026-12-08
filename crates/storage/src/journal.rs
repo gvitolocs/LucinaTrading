@@ -559,12 +559,29 @@ impl Journal {
     }
 
     pub fn load_fills(&self) -> Result<Vec<Fill>> {
-        let mut statement = self.connection.prepare(
-            "SELECT fill_id, order_id, symbol, side, quantity, price, commission, fx_fee,
-                    currency, traded_at
-             FROM fills ORDER BY traded_at, fill_id",
-        )?;
-        let rows = statement.query_map([], |row| {
+        self.read_fills(None)
+    }
+
+    /// The fills taken under one execution mode, oldest first.
+    ///
+    /// The paper venue rebuilds its book by replaying exactly these rows, so a
+    /// backtest that shares the journal cannot move a live paper balance.
+    pub fn load_fills_for_mode(&self, mode: ExecutionMode) -> Result<Vec<Fill>> {
+        self.read_fills(Some(mode))
+    }
+
+    fn read_fills(&self, mode: Option<ExecutionMode>) -> Result<Vec<Fill>> {
+        const ALL: &str = "SELECT fill_id, order_id, symbol, side, quantity, price, commission,
+                                  fx_fee, currency, traded_at
+                           FROM fills ORDER BY traded_at, fill_id";
+        const ONE_MODE: &str = "SELECT fill_id, order_id, symbol, side, quantity, price,
+                                       commission, fx_fee, currency, traded_at
+                                FROM fills WHERE mode = ?1 ORDER BY traded_at, fill_id";
+        let mut statement = self.connection.prepare(match mode {
+            None => ALL,
+            Some(_) => ONE_MODE,
+        })?;
+        let map = |row: &rusqlite::Row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -577,7 +594,11 @@ impl Journal {
                 row.get::<_, String>(8)?,
                 row.get::<_, String>(9)?,
             ))
-        })?;
+        };
+        let rows = match mode {
+            Some(mode) => statement.query_map([mode.as_str()], map)?,
+            None => statement.query_map([], map)?,
+        };
         let mut fills = Vec::new();
         for row in rows {
             let (

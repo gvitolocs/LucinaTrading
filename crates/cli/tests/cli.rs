@@ -155,6 +155,7 @@ fn every_subcommand_documents_its_flags() {
                 "--mybook",
                 "--journal",
                 "--dry-run",
+                "--venue",
                 "--allow-non-loopback",
             ],
         ),
@@ -696,13 +697,26 @@ async fn ingest_eu_overrides_the_mapping_and_reports_a_partial_run() {
 
 use chrono::{TimeZone, Utc};
 use lucina_trading_core::{
-    DailyLogEntry, ExecutionMode, Fill, MarketObservation, OrderState, OrderStatus, OrderType,
-    Position, RejectionCode, RejectionReason, Side, TimeValidity, TradeCandidate,
+    copenhagen, DailyLogEntry, ExecutionMode, Fill, MarketObservation, OrderState, OrderStatus,
+    OrderType, Position, RejectionCode, RejectionReason, Side, TimeValidity, TradeCandidate,
 };
 use lucina_trading_storage::Journal;
 
+/// One instant `days_ago` Copenhagen days before the day being read.
+fn observed_on(days_ago: i64, hour: u32) -> chrono::DateTime<Utc> {
+    let day = Utc::now().with_timezone(&copenhagen()).naive_local().date()
+        - chrono::Duration::days(days_ago);
+    copenhagen()
+        .from_local_datetime(&day.and_hms_opt(hour, 0, 0).unwrap())
+        .unwrap()
+        .with_timezone(&Utc)
+}
+
+/// Seeded decisions are dated today on purpose: `report` splits realised P&L into
+/// "so far" and "today", so a fixed calendar date starts reporting nothing for
+/// today the moment that date is behind us.
 fn observed(hour: u32) -> chrono::DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 12, 7, hour, 0, 0).unwrap()
+    observed_on(0, hour)
 }
 
 /// A paper journal that already traded: a held position with its rationale, an
@@ -773,9 +787,9 @@ fn seed_paper_journal(dir: &Path) -> String {
             Some("stop 7% breached at 96.0000 against a 103.0000 average cost; exit"),
         )
         .expect("exit journaled");
-    for (id, symbol, side, quantity, price, commission, day) in [
-        ("f-2", "SAPd_EQ", Side::Buy, 1.0, 100.0, 0.5, 4),
-        ("f-3", "SAPd_EQ", Side::Sell, 1.0, 96.0, 0.5, 7),
+    for (id, symbol, side, quantity, price, commission, days_ago) in [
+        ("f-2", "SAPd_EQ", Side::Buy, 1.0, 100.0, 0.5, 3),
+        ("f-3", "SAPd_EQ", Side::Sell, 1.0, 96.0, 0.5, 0),
     ] {
         journal
             .record_fill(
@@ -790,7 +804,7 @@ fn seed_paper_journal(dir: &Path) -> String {
                     commission,
                     fx_fee: 0.0,
                     currency: "EUR".to_string(),
-                    timestamp: Utc.with_ymd_and_hms(2026, 12, day, 9, 0, 0).unwrap(),
+                    timestamp: observed_on(days_ago, 9),
                 },
             )
             .expect("exit fills journaled");
@@ -1144,6 +1158,24 @@ fn serve_response(addr: SocketAddr, request: &str) -> (u16, String, String) {
     (status, head.to_string(), body.to_string())
 }
 
+/// `/state` from a daemon that has finished a cycle. The first cycle starts as
+/// soon as the port opens, and a read that lands before it answers from the book
+/// as it stood at startup, where no venue has priced the account yet.
+fn served_state(addr: SocketAddr) -> (u16, String, serde_json::Value) {
+    let mut last = String::new();
+    for _ in 0..200 {
+        let (status, head, body) = serve_response(addr, "GET /state HTTP/1.1\r\n\r\n");
+        let state: serde_json::Value =
+            serde_json::from_str(&body).unwrap_or_else(|_| panic!("/state is not JSON: {body}"));
+        if state["account"]["total"] != serde_json::Value::Null {
+            return (status, head, state);
+        }
+        last = body;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("the daemon published no cycle: {last}")
+}
+
 #[test]
 fn serve_answers_state_observe_and_explain_over_loopback() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -1182,11 +1214,13 @@ fn serve_answers_state_observe_and_explain_over_loopback() {
     check(status == 200, format!("/health status {status}"));
     let health: serde_json::Value = serde_json::from_str(&body).expect("/health is valid JSON");
     check(
-        health == serde_json::json!({ "status": "ok", "mode": "paper" }),
+        health["status"] == serde_json::json!("ok")
+            && health["mode"] == serde_json::json!("paper")
+            && health["venue"] == serde_json::json!("paper-sim"),
         format!("/health body: {body}"),
     );
 
-    let (status, head, body) = serve_response(addr, "GET /state HTTP/1.1\r\n\r\n");
+    let (status, head, state) = served_state(addr);
     check(status == 200, format!("/state status {status}"));
     check(
         head.contains("content-type: application/json"),
@@ -1196,7 +1230,6 @@ fn serve_answers_state_observe_and_explain_over_loopback() {
         head.contains("connection: close"),
         format!("/state must not keep sessions: {head}"),
     );
-    let state: serde_json::Value = serde_json::from_str(&body).expect("/state is valid JSON");
     check(
         state["running"] == serde_json::json!(true),
         format!("{state}"),
@@ -1211,8 +1244,11 @@ fn serve_answers_state_observe_and_explain_over_loopback() {
         "the journal is readable".to_string(),
     );
     check(
-        state["positions_source"] == "journal",
-        format!("positions came from {}", state["positions_source"]),
+        state["positions_source"] == "broker",
+        format!(
+            "the venue answers for the book, positions came from {}",
+            state["positions_source"]
+        ),
     );
     check(
         state["positions"][0]["symbol"] == "VWCEd_EQ",
@@ -1223,8 +1259,16 @@ fn serve_answers_state_observe_and_explain_over_loopback() {
         format!("capital basis {}", state["account"]["capital_basis"]),
     );
     check(
-        state["account"]["total"] == serde_json::Value::Null,
-        "no venue, so no account total".to_string(),
+        state["account"]["total"]
+            .as_f64()
+            .is_some_and(|total| (total - 1_995.0).abs() < 0.01),
+        format!("account total {}", state["account"]["total"]),
+    );
+    check(
+        state["account"]["realised_pnl_today"]
+            .as_f64()
+            .is_some_and(|pnl| (pnl + 5.0).abs() < 0.01),
+        format!("closed today {}", state["account"]["realised_pnl_today"]),
     );
     check(
         state["recent_decisions"].as_array().map(Vec::len) == Some(4),
@@ -1241,8 +1285,10 @@ fn serve_answers_state_observe_and_explain_over_loopback() {
         format!("/observe headers: {head}"),
     );
     check(
-        observe.contains("VWCEd_EQ 2.0000 @ 112.4000"),
-        format!("/observe must price the holding: {observe}"),
+        observe.contains("VWCEd_EQ 2.0000 @ 112.9000"),
+        format!(
+            "/observe must price the holding on its cost basis, commission included: {observe}"
+        ),
     );
     check(
         observe.contains("divergence -8.42%"),
@@ -1250,7 +1296,7 @@ fn serve_answers_state_observe_and_explain_over_loopback() {
     );
     check(
         observe.contains("no demo credentials"),
-        format!("/observe must admit the missing venue: {observe}"),
+        format!("/observe must admit there are no demo credentials: {observe}"),
     );
     check(
         observe.lines().count() <= 40,

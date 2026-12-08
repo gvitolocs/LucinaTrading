@@ -182,6 +182,11 @@ enum Command {
         /// Decide and journal every cycle, but never submit an order.
         #[arg(long)]
         dry_run: bool,
+        /// Where orders go: the Trading 212 demo account, or a local book priced
+        /// from live data. `auto` takes the demo account when its credentials are
+        /// present and the local book otherwise.
+        #[arg(long, value_enum, default_value_t = serve::Venue::Auto)]
+        venue: serve::Venue,
         /// Allow a bind address other than 127.0.0.1 or ::1.
         #[arg(long)]
         allow_non_loopback: bool,
@@ -374,6 +379,7 @@ async fn dispatch(cli: &Cli) -> Result<commands::Rendered> {
             mybook,
             journal,
             dry_run,
+            venue,
             allow_non_loopback,
         } => {
             let config = serve::ServeConfig {
@@ -385,6 +391,7 @@ async fn dispatch(cli: &Cli) -> Result<commands::Rendered> {
                     journal: journal.clone(),
                 },
                 dry_run: *dry_run,
+                venue: *venue,
                 allow_non_loopback: *allow_non_loopback,
                 json: cli.json,
             };

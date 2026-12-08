@@ -2,16 +2,30 @@
 //!
 //! The daemon runs the same audited cycle as `paper-cycle`, on a timer, across
 //! every instrument the owner authorized: refresh the archive, reconcile the
-//! journal against the demo account, ask the baseline what it thinks, put the
-//! answer through the risk engine and journal the decision either way. Orders go
-//! to the Trading 212 **demo** account and nowhere else — `Trading212Client::paper`
-//! is the only client this module builds, and a policy that sets
-//! `live_authorized = true` is refused at startup rather than half-run.
+//! journal against the venue, ask the baseline what it thinks, put the answer
+//! through the risk engine and journal the decision either way.
+//!
+//! `--venue` says where the orders go, and every venue is paper:
+//!
+//! - `t212-demo` — the Trading 212 **demo** account (`Trading212Client::paper`).
+//! - `bitvavo-paper` — Bitvavo's live EUR prices (`/v2/ticker/book`, `/v2/candles`)
+//!   driving the local book. Bitvavo is read for market data only; this module
+//!   never builds an order path to it.
+//! - `paper-sim` — the local book priced from the EU daily bars alone.
+//! - `auto` (default) — the demo account when its credentials are installed, the
+//!   local book otherwise, and the report keeps saying which one it picked.
+//!
+//! The local book is journal-backed: cash, positions, resting orders and fills
+//! live in the same SQLite journal as everything else, so a restart continues the
+//! account instead of starting a fresh one. It refuses to start when the policy
+//! has no `experimental_capital`, because there would be no balance to trade. A
+//! policy that sets `live_authorized = true` is refused at startup rather than
+//! half-run, in every venue.
 //!
 //! Alongside the loop it serves a read-only HTTP surface on a loopback port:
 //!
 //! ```text
-//! GET /health    {"status":"ok","mode":"paper"}
+//! GET /health    {"status":"ok","mode":"paper","venue":"bitvavo-paper"}
 //! GET /state     the full TradingStateReport, as JSON
 //! GET /observe   the same state as short plain text, for Lucina to read out
 //! GET /explain   recent decisions with their rationales; ?symbol= filters one
@@ -41,7 +55,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
 
 use lucina_trading_broker::{
-    reconcile_orders, Broker, ReconciliationReport, Trading212Client, Trading212Credentials,
+    reconcile_orders, BitvavoClient, BitvavoCredentials, Broker, PaperBook, PaperQuote,
+    ReconciliationReport, SimConfig, Trading212Client, Trading212Credentials,
 };
 use lucina_trading_core::{
     copenhagen, is_eu_market_hours, is_gpu_window_open, AccountSummary, Bar, CapitalPolicy,
@@ -79,6 +94,103 @@ pub struct ServeConfig {
     /// The only way to serve outside the loopback range.
     pub allow_non_loopback: bool,
     pub json: bool,
+    /// Where orders and prices come from.
+    pub venue: Venue,
+}
+
+/// Which execution surface `serve` runs its paper cycles against.
+///
+/// Every one of these is paper-only: the difference is where the prices come
+/// from and whether an order leaves this machine at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Venue {
+    /// The demo account when its credentials work, the local book otherwise.
+    Auto,
+    /// Trading 212 Demo: orders go to the demo endpoint and nowhere else.
+    T212Demo,
+    /// Bitvavo's public EUR prices, executed in the local book.
+    BitvavoPaper,
+    /// EU daily bars, executed in the local book.
+    PaperSim,
+}
+
+impl Venue {
+    /// The name the surface, the log and the JSON use for this venue.
+    pub fn label(self) -> &'static str {
+        match self {
+            Venue::Auto => "auto",
+            Venue::T212Demo => "t212-demo",
+            Venue::BitvavoPaper => "bitvavo-paper",
+            Venue::PaperSim => "paper-sim",
+        }
+    }
+
+    /// What `auto` settled on, given whether the demo credentials loaded.
+    fn resolved(self, demo_available: bool) -> &'static str {
+        match self {
+            Venue::Auto if demo_available => Venue::T212Demo.label(),
+            Venue::Auto => Venue::PaperSim.label(),
+            other => other.label(),
+        }
+    }
+}
+
+/// The label for a daemon that connected to nothing, so a report can leave the
+/// venue out instead of claiming a name that trades.
+const NO_VENUE: &str = "none";
+
+fn venue_in_report(label: &'static str) -> Option<&'static str> {
+    (label != NO_VENUE).then_some(label)
+}
+
+/// The venue a daemon was handed, already resolved into its parts.
+struct VenueParts {
+    broker: Option<Arc<dyn Broker>>,
+    paper: Option<Arc<PaperBook>>,
+    bitvavo: Option<Arc<BitvavoClient>>,
+    absent: Option<String>,
+    note: Option<String>,
+    label: &'static str,
+}
+
+/// The fee model the local book charges, from the policy the cycle is running.
+///
+/// Spread and slippage stay at zero because the venue prices from a real order
+/// book or from a real bar: the difference between the two is already in the
+/// price. What is left to charge is the fee a broker takes and the cost of
+/// converting a currency the account is not denominated in.
+fn paper_costs(policy: &CapitalPolicy) -> SimConfig {
+    let bitvavo = policy
+        .authorized_instruments
+        .iter()
+        .any(|symbol| symbol.to_ascii_uppercase().ends_with("-EUR"));
+    SimConfig {
+        commission_per_order: if bitvavo { 0.15 } else { 0.0 },
+        spread_bps: 0.0,
+        slippage_bps: 0.0,
+        fx_fee_bps: 0.0,
+        base_currency: Some(
+            policy
+                .base_currency
+                .clone()
+                .unwrap_or_else(|| "EUR".to_string()),
+        ),
+    }
+}
+
+/// The Bitvavo market for a policy symbol: EUR pairs only, in the `BTC-EUR` shape
+/// the adapter expects. Anything else — a Yahoo ticker, a US dollar pair — is not
+/// a Bitvavo market and comes back as `None`.
+fn bitvavo_market(symbol: &str) -> Option<String> {
+    let upper = symbol.trim().to_ascii_uppercase();
+    let (base, quote) = upper.split_once('-')?;
+    if base.is_empty() || !quote.eq_ignore_ascii_case("EUR") {
+        return None;
+    }
+    if !base.chars().all(|ch| ch.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(upper)
 }
 
 /// Resolve `--bind` and apply the loopback rule.
@@ -182,6 +294,10 @@ pub struct Reconciliation {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CycleOutcome {
     pub at: DateTime<Utc>,
+    /// `t212-demo`, `bitvavo-paper` or `paper-sim`.
+    pub venue: String,
+    /// What the venue choice decided, when `auto` had to settle for something.
+    pub venue_note: Option<String>,
     pub eu_market_open: bool,
     pub gpu_window_open: bool,
     pub dry_run: bool,
@@ -190,9 +306,25 @@ pub struct CycleOutcome {
     pub reconciliation: Option<Reconciliation>,
     pub bars: Vec<IngestSummary>,
     pub instruments: Vec<InstrumentCycle>,
+    /// The local book's own figures, when this cycle ran on one.
+    pub paper: Option<PaperSummary>,
     pub replication: Option<ReplicationOutcome>,
     pub errors: Vec<ReportError>,
     pub submitted: usize,
+}
+
+/// What the local book did in one cycle.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PaperSummary {
+    pub capital: f64,
+    pub cash: f64,
+    pub equity: f64,
+    /// Executions taken this cycle.
+    pub fills: usize,
+    /// Orders whose state moved this cycle, fills included.
+    pub orders_updated: usize,
+    /// The prices the book was judged against, in symbol order.
+    pub prices: Vec<PaperQuote>,
 }
 
 impl CycleOutcome {
@@ -211,17 +343,29 @@ impl CycleOutcome {
             } else {
                 "closed"
             },
-            if self.account.is_some() {
-                "read"
-            } else {
-                "unavailable"
-            },
+            self.venue,
             if self.dry_run { " (dry run)" } else { "" },
         )];
+        if let Some(note) = &self.venue_note {
+            lines.push(format!("venue          {note}"));
+        }
         if let Some(summary) = &self.account {
             lines.push(format!(
                 "account        {:.2} {} total, {:.2} cash, {} positions",
                 summary.total, summary.currency, summary.cash, self.positions
+            ));
+        }
+        if let Some(book) = &self.paper {
+            lines.push(format!(
+                "book           {:.2} cash + {:.2} held · {} fill(s) this cycle, priced from {}",
+                book.cash,
+                book.equity - book.cash,
+                book.fills,
+                book.prices
+                    .iter()
+                    .map(|quote| quote.source.clone())
+                    .collect::<Vec<String>>()
+                    .join(", ")
             ));
         }
         if let Some(reconciliation) = &self.reconciliation {
@@ -317,8 +461,18 @@ pub struct Daemon {
     /// Where the read-only surface is bound.
     bind_addr: SocketAddr,
     broker: Option<Arc<dyn Broker>>,
+    /// The local book, when the venue takes orders itself. Held as a concrete
+    /// type because quoting it is not part of the venue interface.
+    paper: Option<Arc<PaperBook>>,
+    /// Bitvavo market data for `--venue bitvavo-paper`. Read-only: no order this
+    /// process makes goes through it.
+    bitvavo: Option<Arc<BitvavoClient>>,
+    /// `t212-demo`, `bitvavo-paper` or `paper-sim`, as the surface says it.
+    venue_label: &'static str,
     /// Why there is no venue, kept so every cycle can say it in `recent_errors`.
     venue_absent: Option<String>,
+    /// What the venue choice decided, when `auto` had to pick something else.
+    venue_note: Option<String>,
     chart: yahoo::YahooClient,
     universe: Vec<yahoo::EuInstrument>,
     range: String,
@@ -333,40 +487,114 @@ impl std::fmt::Debug for Daemon {
             .field("bind", &self.bind_addr)
             .field("interval_secs", &self.config.interval_secs)
             .field("dry_run", &self.config.dry_run)
-            .field(
-                "venue",
-                if self.broker.is_some() {
-                    &"demo"
-                } else {
-                    &"absent"
-                },
-            )
+            .field("venue", &self.venue_label)
             .field("universe", &self.universe.len())
             .finish()
     }
 }
 
 impl Daemon {
-    /// Build the daemon the command line asked for: the demo venue when secrets are
-    /// installed, the public chart host and the default EU table.
+    /// Build the daemon the command line asked for.
+    ///
+    /// `auto` is the only venue that decides anything, and it decides from one
+    /// fact: whether demo credentials load. Everything else is named on the
+    /// command line. A paper venue that cannot be funded is a startup failure,
+    /// not a silent fall back to a demo account nobody asked for.
     pub fn new(config: &ServeConfig) -> Result<Self> {
-        let (broker, venue_absent) = match Trading212Credentials::load(None) {
-            Ok(credentials) => (
-                Some(Arc::new(Trading212Client::paper(credentials)) as Arc<dyn Broker>),
-                None,
-            ),
-            Err(error) => (
-                None,
-                Some(format!("no demo credentials available: {error}")),
-            ),
+        let chart = yahoo::YahooClient::new();
+        let universe = yahoo::eu_universe();
+        // Loading credentials reads files under `$XDG_RUNTIME_DIR`, so a run that
+        // never names the demo account should not touch them.
+        let demo = || {
+            Trading212Credentials::load(None)
+                .map(|credentials| {
+                    Arc::new(Trading212Client::paper(credentials)) as Arc<dyn Broker>
+                })
+                .map_err(|error| error.to_string())
         };
-        Self::with_venue(
-            config,
-            broker,
-            venue_absent,
-            yahoo::YahooClient::new(),
-            yahoo::eu_universe(),
+        match config.venue {
+            Venue::T212Demo => match demo() {
+                Ok(broker) => Self::with_venue(config, Some(broker), None, chart, universe),
+                Err(reason) => Err(anyhow!(
+                    "--venue t212-demo needs Trading 212 demo credentials: {reason}"
+                )),
+            },
+            Venue::Auto => match demo() {
+                Ok(broker) => Self::with_venue(config, Some(broker), None, chart, universe),
+                Err(reason) => {
+                    let mut daemon =
+                        Self::with_paper(config, Self::paper_book(config)?, None, chart, universe)?;
+                    daemon.venue_label = config.venue.resolved(false);
+                    daemon.venue_note = Some(format!(
+                        "no demo credentials, so the local paper book took the orders: {reason}"
+                    ));
+                    Ok(daemon)
+                }
+            },
+            Venue::PaperSim => {
+                Self::with_paper(config, Self::paper_book(config)?, None, chart, universe)
+            }
+            Venue::BitvavoPaper => {
+                let bitvavo = Arc::new(Self::bitvavo_reader()?);
+                Self::with_paper(
+                    config,
+                    Self::paper_book(config)?,
+                    Some(bitvavo),
+                    chart,
+                    universe,
+                )
+            }
+        }
+    }
+
+    /// The local book, rebuilt from what the journal already holds.
+    ///
+    /// The capital comes from the policy and the fills from the journal, which is
+    /// what makes a restart continue the same paper account. Nothing here opens a
+    /// network connection to any broker.
+    fn paper_book(config: &ServeConfig) -> Result<Arc<PaperBook>> {
+        let policy = CapitalPolicy::load(&config.policy_path)
+            .with_context(|| format!("cannot load policy {}", config.policy_path.display()))?;
+        let store = Journal::open(config.paths.journal_path()).with_context(|| {
+            format!(
+                "cannot open journal {}",
+                config.paths.journal_path().display()
+            )
+        })?;
+        let fills = store
+            .load_fills_for_mode(ExecutionMode::Paper)
+            .context("paper fills unreadable")?;
+        let resting: Vec<OrderStatus> = store
+            .load_orders()?
+            .into_iter()
+            .filter(|row| row.mode == ExecutionMode::Paper && !row.status.state.is_terminal())
+            .map(|row| row.status)
+            .collect();
+        let book = PaperBook::reconstruct(
+            policy.experimental_capital.unwrap_or_default(),
+            paper_costs(&policy),
+            &resting,
+            &fills,
         )
+        .map_err(|error| {
+            anyhow!(
+                "the paper venue cannot start under policy {}: {error}",
+                config.policy_path.display()
+            )
+        })?;
+        Ok(Arc::new(book))
+    }
+
+    /// Bitvavo market data, with keys when they are installed.
+    ///
+    /// Only the read routes are ever called from here: a paper daemon does not
+    /// have an order path to Bitvavo, and `BitvavoClient`'s own order refusal is
+    /// the second thing standing between this process and a real order.
+    fn bitvavo_reader() -> Result<BitvavoClient> {
+        Ok(match BitvavoCredentials::load(None) {
+            Ok(credentials) => BitvavoClient::paper(credentials),
+            Err(_) => BitvavoClient::public(),
+        })
     }
 
     /// Assemble a daemon whose venue, chart host and instrument table are supplied.
@@ -378,6 +606,52 @@ impl Daemon {
         config: &ServeConfig,
         broker: Option<Arc<dyn Broker>>,
         venue_absent: Option<String>,
+        chart: yahoo::YahooClient,
+        universe: Vec<yahoo::EuInstrument>,
+    ) -> Result<Self> {
+        let label = if broker.is_some() {
+            Venue::T212Demo.label()
+        } else {
+            NO_VENUE
+        };
+        let parts = VenueParts {
+            broker,
+            paper: None,
+            bitvavo: None,
+            absent: venue_absent,
+            note: None,
+            label,
+        };
+        Self::with_parts(config, parts, chart, universe)
+    }
+
+    /// Assemble a daemon that trades on the local paper book.
+    pub fn with_paper(
+        config: &ServeConfig,
+        book: Arc<PaperBook>,
+        bitvavo: Option<Arc<BitvavoClient>>,
+        chart: yahoo::YahooClient,
+        universe: Vec<yahoo::EuInstrument>,
+    ) -> Result<Self> {
+        let label = if bitvavo.is_some() {
+            Venue::BitvavoPaper.label()
+        } else {
+            Venue::PaperSim.label()
+        };
+        let parts = VenueParts {
+            paper: Some(book.clone()),
+            broker: Some(book),
+            bitvavo,
+            absent: None,
+            note: None,
+            label,
+        };
+        Self::with_parts(config, parts, chart, universe)
+    }
+
+    fn with_parts(
+        config: &ServeConfig,
+        parts: VenueParts,
         chart: yahoo::YahooClient,
         universe: Vec<yahoo::EuInstrument>,
     ) -> Result<Self> {
@@ -394,12 +668,21 @@ impl Daemon {
             )
         })?;
         let bind_addr = authorize_bind(&config.bind, config.allow_non_loopback)?;
-        let cold = cold_state(config, venue_absent.as_deref(), Utc::now());
+        let cold = cold_state(
+            config,
+            venue_in_report(parts.label),
+            parts.absent.as_deref(),
+            Utc::now(),
+        );
         Ok(Self {
             config: config.clone(),
             bind_addr,
-            broker,
-            venue_absent,
+            broker: parts.broker,
+            paper: parts.paper,
+            bitvavo: parts.bitvavo,
+            venue_label: parts.label,
+            venue_absent: parts.absent,
+            venue_note: parts.note,
             chart,
             universe,
             range: yahoo::DEFAULT_RANGE.to_string(),
@@ -455,12 +738,68 @@ impl Daemon {
         if let Some(message) = &self.venue_absent {
             errors.push(ReportError::new("broker", message.clone(), now));
         }
+        if let Some(message) = &self.venue_note {
+            // Which venue answered is something every report should keep saying:
+            // a fallback at startup is not a condition that repaired itself.
+            errors.push(ReportError::new("venue", message.clone(), now));
+        }
         let engine = self.trading_gate(&mut errors, now);
 
         let book = self.config.paths.mybook();
         let health = book.check_health();
+        let journal_path = self.config.paths.journal_path();
+        let journal = match Journal::open(&journal_path) {
+            Ok(store) => Some(store),
+            Err(error) => {
+                noted(
+                    &mut errors,
+                    now,
+                    "journal",
+                    &format!("cannot open {}", journal_path.display()),
+                    error,
+                );
+                None
+            }
+        };
 
-        // --- the demo account, then the journal it must agree with -----------
+        // --- 1: bars during the european session ----------------------------
+        let bars = if is_eu_market_hours(now) {
+            refresh_archive(
+                &self.chart,
+                &book,
+                &self.universe,
+                &self.range,
+                &health,
+                &mut errors,
+                now,
+            )
+            .await
+        } else {
+            Vec::new()
+        };
+
+        // --- 2: price the local book, and write down what it executed --------
+        // Before the venue is read: on a paper cycle the venue *is* this book, and
+        // an account summary taken before settlement is last cycle's answer.
+        let mut paper = match (journal.as_ref(), self.paper.as_ref()) {
+            (Some(store), Some(venue)) => Some(
+                self.settle_paper(store, venue, &book, &mut errors, now)
+                    .await,
+            ),
+            (None, Some(_)) => {
+                noted(
+                    &mut errors,
+                    now,
+                    "journal",
+                    "paper book not settled",
+                    "the journal it writes to could not be opened",
+                );
+                None
+            }
+            _ => None,
+        };
+
+        // --- the venue, then the journal it must agree with -----------------
         let mut account = None;
         let mut positions: Vec<Position> = Vec::new();
         let mut working: Vec<OrderStatus> = Vec::new();
@@ -487,21 +826,6 @@ impl Daemon {
             }
         }
 
-        let journal_path = self.config.paths.journal_path();
-        let journal = match Journal::open(&journal_path) {
-            Ok(store) => Some(store),
-            Err(error) => {
-                noted(
-                    &mut errors,
-                    now,
-                    "journal",
-                    &format!("cannot open {}", journal_path.display()),
-                    error,
-                );
-                None
-            }
-        };
-
         // Reconciliation needs both sides. Comparing against nothing would report
         // every journaled order as missing, so a failed read is an error, not drift.
         let reconciliation = if orders_read {
@@ -521,7 +845,10 @@ impl Daemon {
             }
             None
         };
-        let fills = match journal.as_ref().map(|store| store.load_fills()) {
+        let fills = match journal
+            .as_ref()
+            .map(|store| store.load_fills_for_mode(ExecutionMode::Paper))
+        {
             Some(Ok(loaded)) => loaded,
             Some(Err(error)) => {
                 noted(&mut errors, now, "journal", "fills unreadable", error);
@@ -530,23 +857,7 @@ impl Daemon {
             None => Vec::new(),
         };
 
-        // --- 1: bars during the european session ----------------------------
-        let bars = if is_eu_market_hours(now) {
-            refresh_archive(
-                &self.chart,
-                &book,
-                &self.universe,
-                &self.range,
-                &health,
-                &mut errors,
-                now,
-            )
-            .await
-        } else {
-            Vec::new()
-        };
-
-        // --- 2 and 3: the baseline, the gate, the order, the audit trail ----
+        // --- 3: the baseline, the gate, the order, the audit trail ----------
         let mut instruments = Vec::new();
         if let (Some(engine), Some(store)) = (engine.as_ref(), journal.as_ref()) {
             let mut context = DecisionContext {
@@ -562,6 +873,27 @@ impl Daemon {
             let (decided, decision_errors) = self.evaluate(&mut context, store, now).await;
             errors.extend(decision_errors);
 
+            // An order the book could fill the moment it arrived executed inside
+            // the submission, so what it took and what the holdings now are have
+            // to be written down before this cycle's audit rows are built.
+            if let Some(venue) = self.paper.as_ref() {
+                let (taken, orders_updated) = self.sync_paper(store, venue, &mut errors, now);
+                if taken > 0 {
+                    positions = venue.positions();
+                    if let Ok(fresh) = venue.account_summary().await {
+                        account = Some(fresh);
+                    }
+                }
+                if let Some(summary) = paper.as_mut() {
+                    // Settlement priced the book and the decision pass may have
+                    // traded it: the cycle reports the account as it now is.
+                    summary.fills += taken;
+                    summary.orders_updated += orders_updated;
+                    summary.cash = venue.cash();
+                    summary.equity = venue.equity();
+                }
+            }
+
             // What the venue reported is the book the journal should mirror.
             let mirrored = positions
                 .iter()
@@ -571,8 +903,17 @@ impl Daemon {
             }
             match account.as_ref() {
                 Some(summary) => {
-                    let entry =
-                        daily_entry(store, summary, &positions, &fills, copenhagen_day(now), now);
+                    let capital = self.paper.as_ref().map(|book| book.capital());
+                    let entry = daily_entry(
+                        store,
+                        summary,
+                        &positions,
+                        &fills,
+                        self.venue_label,
+                        capital,
+                        copenhagen_day(now),
+                        now,
+                    );
                     if let Err(error) = store.record_daily_log(&entry, now) {
                         noted(&mut errors, now, "journal", "day row not written", error);
                     }
@@ -641,6 +982,8 @@ impl Daemon {
         .await;
         CycleOutcome {
             at: now,
+            venue: self.venue_label.to_string(),
+            venue_note: self.venue_note.clone(),
             eu_market_open: is_eu_market_hours(now),
             gpu_window_open: is_gpu_window_open(now),
             dry_run: self.config.dry_run,
@@ -649,10 +992,138 @@ impl Daemon {
             reconciliation,
             bars,
             instruments,
+            paper,
             replication,
             errors,
             submitted,
         }
+    }
+
+    /// Price the local book from what the market is doing now, and write down what
+    /// it executed.
+    ///
+    /// A symbol with a Bitvavo EUR market is judged against its live order book;
+    /// every other symbol against the newest bar the archive holds. Both are prices
+    /// that arrived from outside this process: the book never values a position
+    /// with a number it invented, and a symbol with neither stays unpriced, which
+    /// the decision pass already says instrument by instrument.
+    async fn settle_paper(
+        &self,
+        store: &Journal,
+        venue: &PaperBook,
+        archive: &MyBook,
+        errors: &mut Vec<ReportError>,
+        now: DateTime<Utc>,
+    ) -> PaperSummary {
+        venue.expire_stale_orders(now);
+        let mut prices = Vec::new();
+        let symbols = match CapitalPolicy::load(&self.config.policy_path) {
+            Ok(policy) => policy.authorized_instruments.clone(),
+            Err(error) => {
+                noted(errors, now, "policy", "paper book not priced", error);
+                Vec::new()
+            }
+        };
+        for symbol in &symbols {
+            let mut live = false;
+            if let Some(client) = self.bitvavo.as_ref() {
+                if let Some(market) = bitvavo_market(symbol) {
+                    match client.ticker_book(&market).await {
+                        Ok(book) => {
+                            let quote = PaperQuote {
+                                symbol: symbol.clone(),
+                                bid: book.bid,
+                                ask: book.ask,
+                                as_of: now,
+                                source: "bitvavo-book".to_string(),
+                            };
+                            venue.set_quote(quote.clone());
+                            prices.push(quote);
+                            live = true;
+                        }
+                        Err(error) => noted(
+                            errors,
+                            now,
+                            "bitvavo",
+                            &format!("{symbol} book unreadable"),
+                            error,
+                        ),
+                    }
+                }
+            }
+            if live {
+                continue;
+            }
+            match archive.load_bars(symbol) {
+                Ok(bars) => {
+                    if let Some(bar) = bars.last() {
+                        venue.push_bar(bar);
+                        prices.push(PaperQuote::from_bar(bar));
+                    }
+                }
+                Err(error) => noted(
+                    errors,
+                    now,
+                    "mybook",
+                    &format!("{symbol} bars unreadable"),
+                    error,
+                ),
+            }
+        }
+        let (fills, orders_updated) = self.sync_paper(store, venue, errors, now);
+        PaperSummary {
+            capital: venue.capital(),
+            cash: venue.cash(),
+            equity: venue.equity(),
+            fills,
+            orders_updated,
+            prices,
+        }
+    }
+
+    /// Copy everything the book has taken into the journal, and only then say it
+    /// has been copied. A write that failed is retried next cycle, and
+    /// `record_fill` replaces by id, so a retry cannot double-count.
+    fn sync_paper(
+        &self,
+        store: &Journal,
+        venue: &PaperBook,
+        errors: &mut Vec<ReportError>,
+        now: DateTime<Utc>,
+    ) -> (usize, usize) {
+        let sync = venue.unsynced();
+        if sync.is_empty() {
+            return (0, 0);
+        }
+        let mut complete = true;
+        for fill in &sync.fills {
+            if let Err(error) = store.record_fill(ExecutionMode::Paper, fill) {
+                noted(
+                    errors,
+                    now,
+                    "journal",
+                    &format!("{} fill not written", fill.fill_id),
+                    error,
+                );
+                complete = false;
+            }
+        }
+        for order in &sync.orders {
+            if let Err(error) = store.record_order(ExecutionMode::Paper, order) {
+                noted(
+                    errors,
+                    now,
+                    "journal",
+                    &format!("{} not written", order.order_id),
+                    error,
+                );
+                complete = false;
+            }
+        }
+        if complete {
+            venue.mark_synced();
+        }
+        (sync.fills.len(), sync.orders.len())
     }
 
     /// Fold this cycle's findings into the report the surface answers with.
@@ -675,7 +1146,7 @@ impl Daemon {
         *errors = failures.clone();
         let report = build_state(
             &self.config,
-            self.venue_absent.as_deref(),
+            venue_in_report(self.venue_label),
             now,
             account.clone(),
             positions.clone(),
@@ -987,8 +1458,12 @@ pub async fn run(config: ServeConfig) -> Result<Rendered> {
                 "unavailable"
             },
         );
+        match &daemon.venue_note {
+            Some(note) => println!("venue         {} — {note}", daemon.venue_label),
+            None => println!("venue         {}", daemon.venue_label),
+        }
         if let Some(message) = &daemon.venue_absent {
-            println!("venue         {message} — /state and /observe still answer");
+            println!("              {message} — /state and /observe still answer");
         }
     }
 
@@ -1007,6 +1482,7 @@ pub async fn run(config: ServeConfig) -> Result<Rendered> {
             "interval_secs": config.interval_secs,
             "dry_run": config.dry_run,
             "mode": report.mode.as_str(),
+            "venue": venue_in_report(daemon.venue_label),
             "state": serde_json::to_value(&*report)?,
         }),
         lines: vec![
@@ -1091,6 +1567,7 @@ async fn refresh_archive(
 /// answers immediately instead of waiting on a network call.
 fn cold_state(
     config: &ServeConfig,
+    venue: Option<&'static str>,
     venue_absent: Option<&str>,
     now: DateTime<Utc>,
 ) -> TradingStateReport {
@@ -1101,7 +1578,12 @@ fn cold_state(
     } else {
         "journal"
     };
-    build_state(config, venue_absent, now, None, positions, source, failures)
+    // A cycle says why the venue is dark itself; before the first one finishes,
+    // this is the only place those words come from.
+    if let Some(message) = venue_absent {
+        failures.push(ReportError::new("broker", message.to_string(), now));
+    }
+    build_state(config, venue, now, None, positions, source, failures)
 }
 
 /// The last positions mirrored into the journal, used when the venue is dark.
@@ -1292,11 +1774,14 @@ fn orders_on(store: &Journal, now: DateTime<Utc>) -> u32 {
 }
 
 /// The day row, built only from numbers the cycle already has in hand.
+#[allow(clippy::too_many_arguments)] // one row, every figure it holds
 fn daily_entry(
     store: &Journal,
     summary: &AccountSummary,
     positions: &[Position],
     fills: &[Fill],
+    venue: &str,
+    capital: Option<f64>,
     day: NaiveDate,
     now: DateTime<Utc>,
 ) -> DailyLogEntry {
@@ -1313,7 +1798,7 @@ fn daily_entry(
     DailyLogEntry {
         day,
         mode: ExecutionMode::Paper,
-        starting_capital: summary.total,
+        starting_capital: capital.unwrap_or(summary.total),
         ending_capital: summary.total,
         realised_pnl: pnl::realised_on(fills, day),
         unrealised_pnl: positions
@@ -1330,12 +1815,12 @@ fn daily_entry(
         candidates_rejected,
         gpu_window_open_at_log: is_gpu_window_open(now),
         notes: format!(
-            "paper daemon cycle at {}; {}no live venue exists in this process",
+            "paper daemon cycle at {}; venue {venue}; european session {}",
             now.format("%Y-%m-%dT%H:%M:%SZ"),
             if is_eu_market_hours(now) {
-                "european session open;"
+                "open"
             } else {
-                "market closed;"
+                "closed"
             },
         ),
     }
@@ -1345,7 +1830,7 @@ fn daily_entry(
 /// every gap becomes a `recent_errors` entry instead of a failed request.
 fn build_state(
     config: &ServeConfig,
-    venue_absent: Option<&str>,
+    venue: Option<&'static str>,
     now: DateTime<Utc>,
     account: Option<AccountSummary>,
     positions: Vec<Position>,
@@ -1355,24 +1840,12 @@ fn build_state(
     let mut request = explain::ReportRequest::idle(now, config.paths.clone());
     request.policy_path = Some(config.policy_path.clone());
     request.running = true;
+    request.venue = venue;
     request.account = account;
     request.positions = positions;
     request.positions_source = positions_source;
     request.failures = failures;
-    let mut report = explain::build(&request);
-    if let Some(message) = venue_absent {
-        // A cycle already records the same words; only say it once.
-        if !report
-            .recent_errors
-            .iter()
-            .any(|error| error.detail == message)
-        {
-            report
-                .recent_errors
-                .push(ReportError::new("broker", message.to_string(), now));
-        }
-    }
-    report
+    explain::build(&request)
 }
 
 // ---------------------------------------------------------------------------
@@ -1494,10 +1967,17 @@ fn route(report: &TradingStateReport, request: &Request) -> Response {
         );
     }
     match request.path.as_str() {
-        "/health" => Response::json(json!({
-            "status": "ok",
-            "mode": report.mode.as_str(),
-        })),
+        "/health" => {
+            let mut body = json!({
+                "status": "ok",
+                "mode": report.mode.as_str(),
+            });
+            // Same rule as `/state`: a venue is named only when one is connected.
+            if let Some(venue) = &report.venue {
+                body["venue"] = json!(venue);
+            }
+            Response::json(body)
+        }
         "/state" => Response::json(serde_json::to_value(report).unwrap_or_else(
             |error| json!({ "error": format!("state is not encodable: {error}") }),
         )),
@@ -1667,6 +2147,15 @@ shutdown_policy = "hold-existing"
     }
 
     fn config(dir: &std::path::Path, policy: PathBuf, dry_run: bool) -> ServeConfig {
+        config_venue(dir, policy, dry_run, Venue::T212Demo)
+    }
+
+    fn config_venue(
+        dir: &std::path::Path,
+        policy: PathBuf,
+        dry_run: bool,
+        venue: Venue,
+    ) -> ServeConfig {
         std::fs::create_dir_all(dir.join("mybook")).unwrap();
         ServeConfig {
             policy_path: policy,
@@ -1677,6 +2166,7 @@ shutdown_policy = "hold-existing"
                 journal: Some(dir.join("journal.db")),
             },
             dry_run,
+            venue,
             allow_non_loopback: false,
             json: false,
         }
@@ -2452,6 +2942,8 @@ shutdown_policy = "hold-existing"
         // column that stays lined up.
         let outcome = CycleOutcome {
             at: session(),
+            venue: Venue::T212Demo.label().to_string(),
+            venue_note: None,
             eu_market_open: true,
             gpu_window_open: false,
             dry_run: true,
@@ -2534,6 +3026,7 @@ shutdown_policy = "hold-existing"
                 },
             ],
             replication: None,
+            paper: None,
             errors: vec![ReportError::new(
                 "venue",
                 "the demo venue refused: insufficient funds",
@@ -3048,5 +3541,295 @@ shutdown_policy = "hold-existing"
         let observe = route(&published, &parse_request("GET /observe HTTP/1.1").unwrap()).body;
         assert!(observe.contains("SAPd_EQ"), "{observe}");
         assert!(observe.contains("no demo credentials"), "{observe}");
+    }
+    // -----------------------------------------------------------------------
+    // the paper venue
+    // -----------------------------------------------------------------------
+
+    /// A daemon trading on the local book: the venue it reports to is the book,
+    /// and the only server it can talk to is the bar feed that prices it.
+    async fn wired_book(
+        dir: &std::path::Path,
+        policy: PathBuf,
+        dry_run: bool,
+    ) -> (Daemon, Arc<PaperBook>, wiremock::MockServer) {
+        let host = chart_host(30).await;
+        let settings = config_venue(dir, policy, dry_run, Venue::PaperSim);
+        let book = Daemon::paper_book(&settings)
+            .unwrap_or_else(|error| panic!("the paper venue would not start: {error}"));
+        let daemon = Daemon::with_paper(
+            &settings,
+            book.clone(),
+            None,
+            yahoo::YahooClient::with_base_url(host.uri()),
+            sap(),
+        )
+        .unwrap();
+        (daemon, book, host)
+    }
+
+    #[tokio::test]
+    async fn an_order_the_live_quote_crosses_fills_and_lands_in_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (daemon, book, host) =
+            wired_book(dir.path(), funded(dir.path(), "paper.toml", false), false).await;
+
+        let outcome = daemon.cycle(session()).await;
+
+        // Nothing but the bar feed was asked for anything: this process holds no
+        // broker client, and an order placed here cannot leave the book.
+        assert!(daemon.bitvavo.is_none(), "no bitvavo feed was named");
+        let seen = host.received_requests().await.unwrap();
+        assert!(!seen.is_empty(), "the cycle read the bar feed");
+        assert!(
+            seen.iter()
+                .all(|request| request.url.path().contains("/finance/chart")),
+            "the feed saw only chart calls: {:?}",
+            seen.iter()
+                .map(|request| request.url.path().to_string())
+                .collect::<Vec<_>>()
+        );
+
+        let summary = outcome.paper.expect("the cycle ran on the local book");
+        assert_eq!(summary.capital, 5_000.0);
+        assert_eq!(summary.fills, 1, "the quote crossed the resting limit");
+        assert_eq!(summary.prices[0].source, "eu-bar");
+        assert_eq!(summary.prices[0].symbol, "SAPd_EQ");
+        assert_eq!(outcome.submitted, 1);
+        assert_eq!(outcome.venue, "paper-sim");
+
+        assert_eq!(book.fills().len(), 1);
+        assert_eq!(book.fills()[0].symbol, "SAPd_EQ");
+        assert_eq!(book.fills()[0].price, 88.0, "the live price, not a guess");
+        assert_eq!(book.fills()[0].order_id, "paper-1");
+        assert_eq!(book.cash(), 5_000.0 - 11.0 * 88.0);
+        let held = book.positions();
+        assert_eq!(held.len(), 1, "the holding is in the book");
+        assert_eq!(held[0].quantity, 11.0);
+        assert_eq!(held[0].average_price, 88.0);
+        assert!(
+            book.resting_orders().is_empty(),
+            "a filled order stops resting"
+        );
+
+        let store = Journal::open(dir.path().join("journal.db")).unwrap();
+        let fills = store.load_fills_for_mode(ExecutionMode::Paper).unwrap();
+        assert_eq!(fills.len(), 1, "the journal holds the fill as well");
+        assert_eq!(fills[0].fill_id, "pf-1");
+        assert_eq!(fills[0].price, 88.0);
+        assert!(
+            store
+                .load_fills_for_mode(ExecutionMode::Live)
+                .unwrap()
+                .is_empty(),
+            "nothing here was real money"
+        );
+        let orders = store.load_orders().unwrap();
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].mode, ExecutionMode::Paper);
+        assert_eq!(orders[0].status.order_id, "paper-1");
+        assert_eq!(orders[0].status.state, OrderState::Filled);
+        let days = store.load_daily_log().unwrap();
+        assert_eq!(days.len(), 1);
+        assert_eq!(days[0].starting_capital, 5_000.0);
+        assert!(
+            days[0].notes.contains("venue paper-sim"),
+            "{}",
+            days[0].notes
+        );
+        assert_eq!(store.health().fills, 1);
+        assert_eq!(store.health().orders, 1);
+
+        // Every surface names the venue that decided.
+        let published = daemon.state().await;
+        assert_eq!(published.venue.as_deref(), Some("paper-sim"));
+        assert_eq!(published.account.total, Some(book.equity()));
+        assert_eq!(published.positions[0].symbol, "SAPd_EQ");
+        let health: Value = serde_json::from_str(
+            &route(&published, &parse_request("GET /health HTTP/1.1").unwrap()).body,
+        )
+        .unwrap();
+        assert_eq!(
+            health,
+            json!({"status": "ok", "mode": "paper", "venue": "paper-sim"})
+        );
+        let observe = route(&published, &parse_request("GET /observe HTTP/1.1").unwrap()).body;
+        assert!(observe.contains("venue paper-sim"), "{observe}");
+    }
+
+    #[tokio::test]
+    async fn a_restarted_daemon_continues_the_same_paper_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = funded(dir.path(), "paper.toml", false);
+        let settings = config_venue(dir.path(), policy.clone(), false, Venue::PaperSim);
+        let host = chart_host(30).await;
+
+        let first = Daemon::paper_book(&settings).unwrap();
+        let daemon = Daemon::with_paper(
+            &settings,
+            first.clone(),
+            None,
+            yahoo::YahooClient::with_base_url(host.uri()),
+            sap(),
+        )
+        .unwrap();
+        daemon.cycle(session()).await;
+        assert_eq!(first.fills().len(), 1, "the first life traded");
+        let (cash, capital, equity) = (first.cash(), first.capital(), first.equity());
+
+        // A new process reading the same journal: the book is rebuilt from the
+        // fills it holds, not from a fresh balance.
+        drop(daemon);
+        let second = Daemon::paper_book(&settings).unwrap();
+        assert_eq!(second.capital(), capital);
+        assert_eq!(second.cash(), cash, "the purchase survived the restart");
+        assert_eq!(second.equity(), equity);
+        assert_eq!(second.fills().len(), 1);
+        assert_eq!(second.fills()[0].fill_id, "pf-1", "the ids carried on");
+        let held = second.positions();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].symbol, "SAPd_EQ");
+        assert_eq!(held[0].quantity, 11.0);
+        assert_eq!(held[0].average_price, 88.0);
+
+        // Trading on from there adds rows instead of replacing them.
+        let daemon = Daemon::with_paper(
+            &settings,
+            second.clone(),
+            None,
+            yahoo::YahooClient::with_base_url(host.uri()),
+            sap(),
+        )
+        .unwrap();
+        let outcome = daemon.cycle(later()).await;
+        assert_eq!(
+            outcome.paper.expect("still the local book").cash,
+            second.cash()
+        );
+        assert_eq!(second.fills().len(), 1, "the position cap leaves it alone");
+        let store = Journal::open(dir.path().join("journal.db")).unwrap();
+        assert_eq!(store.health().fills, 1, "one fill, not two");
+        assert_eq!(store.health().orders, 1, "and one order claim");
+        assert_eq!(store.load_daily_log().unwrap().len(), 1, "one row per day");
+    }
+
+    #[test]
+    fn a_paper_venue_that_cannot_be_funded_refuses_to_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = policy_at(
+            dir.path(),
+            "uncapitalised.toml",
+            "base_currency = \"EUR\"\nauthorized_instruments = [\"SAPd_EQ\"]\n\
+             maximum_order_frequency_per_day = 20\nminimum_liquidity_daily_volume = 1000.0\n\
+             maximum_spread_bps = 50.0\nallow_leverage = false\nlive_authorized = false\n\
+             shutdown_policy = \"hold-existing\"\n",
+        );
+        let settings = config_venue(dir.path(), path, false, Venue::PaperSim);
+        let error = Daemon::new(&settings).expect_err("no capital means no book");
+        assert!(
+            error.to_string().contains("experimental_capital"),
+            "the refusal names what is missing: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bitvavo_quote_prices_the_book_and_bitvavo_never_receives_an_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = policy_at(
+            dir.path(),
+            "crypto.toml",
+            r#"
+base_currency = "EUR"
+experimental_capital = 6000.0
+maximum_position_size = 4000.0
+maximum_order_frequency_per_day = 20
+minimum_liquidity_daily_volume = 1000.0
+maximum_spread_bps = 500.0
+allow_leverage = false
+live_authorized = false
+authorized_instruments = ["BTC-EUR"]
+shutdown_policy = "hold-existing"
+"#,
+        );
+        let settings = config_venue(dir.path(), path, false, Venue::BitvavoPaper);
+        let book = Daemon::paper_book(&settings).unwrap();
+
+        // A buy the offer has not crossed yet, resting in the local book.
+        let request = OrderRequest::limit(
+            "lucina-btceur-buy".to_string(),
+            "BTC-EUR".to_string(),
+            Side::Buy,
+            0.05,
+            61_500.0,
+            TimeValidity::Day,
+            "EUR".to_string(),
+            session(),
+        );
+        let (resting, _) = book.submit(&request).unwrap();
+        assert_eq!(resting.state, OrderState::Pending, "unpriced so far");
+
+        let feed = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/ticker/book"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!([
+                {"market": "BTC-EUR", "bid": "60000", "bidSize": "1.5", "ask": "61000", "askSize": "2.0"}
+            ])))
+            .mount(&feed)
+            .await;
+        let daemon = Daemon::with_paper(
+            &settings,
+            book.clone(),
+            Some(Arc::new(BitvavoClient::public().with_base_url(feed.uri()))),
+            yahoo::YahooClient::new(),
+            Vec::new(),
+        )
+        .unwrap();
+
+        let outcome = daemon.cycle(session()).await;
+
+        assert_eq!(outcome.venue, "bitvavo-paper");
+        let summary = outcome.paper.expect("the local book took the order");
+        assert_eq!(summary.fills, 1, "the live offer crossed the limit");
+        assert_eq!(summary.prices[0].source, "bitvavo-book");
+        assert_eq!(book.fills()[0].price, 61_000.0, "paid the offer");
+        assert_eq!(book.cash(), 6_000.0 - 0.05 * 61_000.0 - 0.15);
+
+        let store = Journal::open(dir.path().join("journal.db")).unwrap();
+        assert_eq!(
+            store
+                .load_fills_for_mode(ExecutionMode::Paper)
+                .unwrap()
+                .len(),
+            1,
+            "the fill is in the journal"
+        );
+        assert!(store
+            .load_fills_for_mode(ExecutionMode::Live)
+            .unwrap()
+            .is_empty());
+
+        // Everything this process asked Bitvavo for was a public price read.
+        let seen = feed.received_requests().await.unwrap();
+        assert_eq!(seen.len(), 1, "one book read, nothing else");
+        for request in &seen {
+            assert!(
+                request.method.to_string().starts_with("GET"),
+                "read-only: {} {}",
+                request.method,
+                request.url
+            );
+            assert!(
+                request.url.path().starts_with("/ticker") || request.url.path() == "/time",
+                "no order route: {}",
+                request.url.path()
+            );
+            assert!(
+                request
+                    .headers
+                    .get(lucina_trading_broker::bitvavo::HEADER_SIGNATURE)
+                    .is_none(),
+                "a signed call would have been an order"
+            );
+        }
     }
 }
