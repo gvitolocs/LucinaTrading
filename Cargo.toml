@@ -27,6 +27,9 @@ parquet = { version = "60.2", default-features = false, features = [
 ] }
 arrow-array = "60.2"
 arrow-schema = "60.2"
+# Pure Rust, no OpenSSL: Bitvavo signs its private requests with HMAC-SHA256.
+hmac = "0.13"
+sha2 = "0.11"
 reqwest = { version = "0.12", default-features = false, features = [
     "json",
     "rustls-tls",

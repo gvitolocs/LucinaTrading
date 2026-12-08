@@ -1,9 +1,10 @@
-//! Broker abstraction plus the two implementations Phase 1 needs: the
-//! deterministic backtest simulator and the Trading 212 demo/live adapter.
+//! Broker abstraction plus the implementations the pipeline needs: the
+//! deterministic backtest simulator, the Trading 212 demo/live adapter, the Bitvavo
+//! v2 adapter and the journal-backed paper venue that trades against live quotes.
 //!
 //! There is deliberately no withdrawal, transfer or money-movement operation
-//! anywhere in this crate. A compromised key can place and cancel equity orders,
-//! nothing else.
+//! anywhere in this crate. A compromised key can place and cancel equity or crypto
+//! orders, nothing else.
 
 use std::collections::BTreeMap;
 
@@ -15,9 +16,11 @@ use lucina_trading_core::{
     AccountSummary, ExecutionMode, OrderRequest, OrderState, OrderStatus, Position, RiskEngine,
 };
 
+pub mod bitvavo;
 pub mod sim;
 pub mod trading212;
 
+pub use bitvavo::{BitvavoClient, BitvavoCredentials, BITVAVO_BASE_URL};
 pub use sim::{SimBroker, SimConfig, SimCosts};
 pub use trading212::{Trading212Client, Trading212Credentials, LIVE_BASE_URL, PAPER_BASE_URL};
 
