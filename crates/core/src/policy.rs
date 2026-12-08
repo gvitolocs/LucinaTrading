@@ -352,6 +352,20 @@ impl RiskEngine {
             ));
         }
 
+        // Exposure ceilings are arithmetic comparisons, and a comparison against
+        // NaN is false rather than unknown. Book data that is not finite therefore
+        // has to stop trading instead of quietly reading as "inside the limit".
+        let measurable_book = state
+            .positions
+            .iter()
+            .all(|position| position.quantity.is_finite() && position.market_value.is_finite());
+        if !measurable_book {
+            reasons.push(RejectionReason::new(
+                RejectionCode::PortfolioExposureLimit,
+                "position data is not finite, exposure cannot be verified",
+            ));
+        }
+
         if let Some(frequency) = policy.maximum_order_frequency_per_day {
             if state.orders_today >= frequency {
                 reasons.push(RejectionReason::new(
@@ -382,6 +396,10 @@ impl RiskEngine {
                     RejectionCode::SpreadAboveMaximum,
                     format!("spread is unknown, cannot verify against {maximum} bps limit"),
                 )),
+                Some(spread) if !spread.is_finite() => reasons.push(RejectionReason::new(
+                    RejectionCode::SpreadAboveMaximum,
+                    format!("spread {spread} bps is not a number, cannot verify against {maximum} bps limit"),
+                )),
                 Some(spread) if spread > maximum => reasons.push(RejectionReason::new(
                     RejectionCode::SpreadAboveMaximum,
                     format!("spread {spread} bps exceeds limit {maximum} bps"),
@@ -396,7 +414,7 @@ impl RiskEngine {
                 .position_for(&req.symbol)
                 .map(|position| position.quantity)
                 .unwrap_or(0.0);
-            if req.quantity > held {
+            if !held.is_finite() || req.quantity > held {
                 reasons.push(RejectionReason::new(
                     RejectionCode::LongOnlyViolation,
                     format!(
