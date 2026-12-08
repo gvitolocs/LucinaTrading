@@ -140,6 +140,10 @@ test prop_untrusted_book_data_is_reported_as_an_exposure_or_long_only_refusal ..
 test result: FAILED. 36 passed; 4 failed
 ```
 
+The 58 pre-existing `core` unit tests pass identically on both versions, which is the
+point: nothing in the old suite ever fed the engine a non-finite number, which is exactly
+how the holes stayed open.
+
 ## Property boundaries pinned, not changed
 
 Observed while writing the oracle. Each is now locked by a test so a future refactor
