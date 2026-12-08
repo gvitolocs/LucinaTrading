@@ -133,8 +133,8 @@ fail and nothing else —
 
 ```
 $ git checkout 9148065306 -- crates/core/src/policy.rs && cargo test -p lucina-trading-core --locked prop_
-test prop_maximum_spread_boundary_is_exact_and_unknown_spread_is_risk ... FAILED
 test prop_non_finite_book_data_never_approves ... FAILED
+test prop_maximum_spread_boundary_is_exact_and_unknown_spread_is_risk ... FAILED
 test prop_non_finite_order_or_market_data_never_approves ... FAILED
 test prop_untrusted_book_data_is_reported_as_an_exposure_or_long_only_refusal ... FAILED
 test result: FAILED. 36 passed; 4 failed
@@ -207,9 +207,9 @@ cargo test -p lucina-trading-core --locked -- --nocapture prop_   # sweep tallie
 cargo test -p lucina-trading-broker --locked -- --nocapture prop_ # mint/refuse tally
 ```
 
-To re-derive the fail-open counterexamples, restore only the base version of the engine
-— the property tests are new files, so they survive — and watch the four non-finite tests
-fail:
+To re-derive the fail-open counterexamples, restore only the base version of the engine —
+checking out a single path leaves the property tests in place — and watch the four
+non-finite tests fail:
 
 ```
 git checkout 9148065306 -- crates/core/src/policy.rs
