@@ -168,13 +168,20 @@ impl GpuJobQueue {
             return None;
         }
         let window = next_gpu_window_start(now);
-        let earliest_not_before = self
+        // `dequeue_ready` hands out the first *due* job, so a gated head never blocks a
+        // runnable job behind it. The wake-up has to be the earliest instant any single
+        // job becomes releasable: that job's gate, or the window if the gate falls in the
+        // closed band.
+        let earliest = self
             .pending
             .iter()
-            .filter_map(|job| job.not_before)
+            .map(|job| match job.not_before {
+                Some(gate) => next_gpu_window_start(gate.max(window)),
+                None => window,
+            })
             .min()
             .unwrap_or(window);
-        Some(window.max(earliest_not_before))
+        Some(earliest)
     }
 
     /// Queued jobs, oldest first.
@@ -402,5 +409,34 @@ mod tests {
         queue.enqueue(GpuJob::new("job", "queued while closed", enqueued));
         assert_eq!(queue.dequeue_ready(closed), None);
         assert_eq!(queue.pending().count(), 1);
+    }
+
+    #[test]
+    fn next_release_at_never_promises_a_closed_instant() {
+        let mut queue = GpuJobQueue::new();
+        let now = copenhagen_local_as_utc(2026, 1, 15, 9, 0, 0);
+        let gate = copenhagen_local_as_utc(2026, 1, 15, 23, 30, 0);
+        queue.enqueue(GpuJob::new("night", "gated after close", now).with_earliest_start(gate));
+
+        let when = queue.next_release_at(now).expect("a job is queued");
+        assert!(
+            is_gpu_window_open(when),
+            "a wake-up inside the closed band would wake onto nothing"
+        );
+        assert_eq!(when, copenhagen_local_as_utc(2026, 1, 16, 8, 0, 0));
+        assert!(queue.clone().dequeue_ready(when).is_some());
+    }
+
+    #[test]
+    fn next_release_at_wakes_for_the_earliest_releasable_job() {
+        let mut queue = GpuJobQueue::new();
+        let now = copenhagen_local_as_utc(2026, 1, 15, 9, 0, 0);
+        let gate = copenhagen_local_as_utc(2026, 1, 15, 23, 30, 0);
+        queue.enqueue(GpuJob::new("gated", "waits past close", now).with_earliest_start(gate));
+        queue.enqueue(GpuJob::new("runnable", "due now", now));
+
+        // The gated head cannot run until tomorrow, but dequeue_ready takes the runnable
+        // job behind it today, so the wake-up must not be tomorrow.
+        assert_eq!(queue.next_release_at(now), Some(now));
     }
 }
