@@ -15,8 +15,8 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use lucina_trading_broker::{
-    reconcile_orders, Broker, ReconciliationReport, SimConfig, Trading212Client,
-    Trading212Credentials,
+    reconcile_orders, BitvavoClient, BitvavoCredentials, Broker, ReconciliationReport, SimConfig,
+    Trading212Client, Trading212Credentials,
 };
 use lucina_trading_core::{
     copenhagen, is_eu_market_hours, is_gpu_window_open, next_gpu_window_start, AccountSummary, Bar,
@@ -26,7 +26,8 @@ use lucina_trading_core::{
 };
 use lucina_trading_storage::{Journal, JournalHealth, MyBook, MyBookHealth, MARKET_DATA_SUBDIR};
 use lucina_trading_strategy::{
-    synthetic_bars, Action, BacktestOutcome, BacktestSetup, BnfStrategy, Holding, Signal,
+    synthetic_bars, Action, BacktestOutcome, BacktestSetup, BnfParams, BnfProfile, BnfStrategy,
+    Holding, Signal, ATR_WINDOW,
 };
 
 use crate::csv::read_bars;
@@ -590,6 +591,8 @@ pub struct CostModel {
     pub spread_bps: f64,
     pub slippage_bps: f64,
     pub fx_fee_bps: f64,
+    /// Venue toll on every fill, both directions, in basis points of notional.
+    pub fee_bps: f64,
 }
 
 impl CostModel {
@@ -598,6 +601,7 @@ impl CostModel {
             && self.spread_bps == 0.0
             && self.slippage_bps == 0.0
             && self.fx_fee_bps == 0.0
+            && self.fee_bps == 0.0
     }
 }
 
@@ -611,8 +615,37 @@ pub struct BacktestRun {
     pub bars: usize,
     pub seed: u64,
     pub costs: CostModel,
+    /// Which rule set runs: the published baseline, or the crypto starting values.
+    pub profile: BnfProfile,
     pub paths: Paths,
     pub now: DateTime<Utc>,
+}
+
+/// One line naming the rules a run used, so an operator reading the journal the
+/// next week can tell which profile produced a decision.
+fn bnf_summary(params: &BnfParams) -> String {
+    let entry = match params.entry_sigma {
+        Some(sigma) => format!("{sigma:.1} deviations"),
+        None => format!("{:.2}%", params.entry_divergence * 100.0),
+    };
+    let exit = match params.exit_sigma {
+        Some(sigma) => format!(
+            "{:.2}% or {sigma:.1} deviations",
+            params.exit_divergence * 100.0
+        ),
+        None => format!("{:.2}%", params.exit_divergence * 100.0),
+    };
+    let stop = match params.atr_stop_multiple {
+        Some(multiple) => format!("{multiple:.1} x ATR({ATR_WINDOW})"),
+        None => format!("-{:.2}%", params.stop_loss_pct * 100.0),
+    };
+    let trend = params
+        .trend_sma_window
+        .map_or_else(|| "none".to_string(), |window| format!("{window} bars"));
+    format!(
+        "sma {} bars, entry {entry}, exit {exit}, stop {stop}, trend {trend}, horizon {}",
+        params.sma_window, params.max_holding_days
+    )
 }
 
 /// Run the BNF baseline over archived (or synthetic) bars and journal the result.
@@ -685,7 +718,10 @@ pub fn backtest(run: &BacktestRun) -> Result<Rendered> {
             spread_bps: run.costs.spread_bps,
             slippage_bps: run.costs.slippage_bps,
             fx_fee_bps: run.costs.fx_fee_bps,
+            fee_bps: run.costs.fee_bps,
             base_currency: Some(base_currency.clone()),
+            fractional_instruments: policy.fractional_instruments.clone(),
+            fractional_quantity_step: policy.fractional_quantity_step,
         },
         spread_bps: run.costs.spread_bps,
         fx_rate_to_base: None,
@@ -693,11 +729,12 @@ pub fn backtest(run: &BacktestRun) -> Result<Rendered> {
         data_source: data_source.clone(),
     };
 
+    let strategy = BnfStrategy::for_profile(run.profile);
     let outcome = lucina_trading_strategy::run(
         &setup,
         &policy,
         &engine,
-        &BnfStrategy::baseline(),
+        &strategy,
         &bars,
         benchmark_series.as_deref(),
     )
@@ -730,6 +767,8 @@ pub fn backtest(run: &BacktestRun) -> Result<Rendered> {
         json!({
             "symbol": run.symbol,
             "benchmark": run.benchmark,
+            "profile": run.profile.to_string(),
+            "rules": bnf_summary(strategy.params()),
             "policy": run.policy_path,
             "data_source": data_source,
             "bars_available": bars.len(),
@@ -738,6 +777,7 @@ pub fn backtest(run: &BacktestRun) -> Result<Rendered> {
                 "spread_bps": run.costs.spread_bps,
                 "slippage_bps": run.costs.slippage_bps,
                 "fx_fee_bps": run.costs.fx_fee_bps,
+                "fee_bps": run.costs.fee_bps,
             },
             "journal": journal_path,
             "replication": replication,
@@ -747,13 +787,19 @@ pub fn backtest(run: &BacktestRun) -> Result<Rendered> {
     out.set("journal_health", serde_json::to_value(&journal_health)?);
     out.line(report.headline());
     out.line(format!(
+        "profile        {} ({})",
+        run.profile,
+        bnf_summary(strategy.params())
+    ));
+    out.line(format!(
         "capital        {:.2} -> {:.2} {}",
         report.starting_capital, report.ending_capital, report.base_currency
     ));
     out.line(format!(
-        "costs          {:.4} total (commission {:.4} spread {:.4} slippage {:.4} fx {:.4})",
+        "costs          {:.4} total (commission {:.4} fee {:.4} spread {:.4} slippage {:.4} fx {:.4})",
         report.total_costs,
         report.costs.commission,
+        report.costs.fee,
         report.costs.spread_cost,
         report.costs.slippage_cost,
         report.costs.fx_fee,
@@ -831,8 +877,9 @@ pub fn backtest(run: &BacktestRun) -> Result<Rendered> {
     }
     if run.costs.frictionless() {
         out.line(
-            "warning        modelled costs are zero; pass --commission-per-order, --spread-bps, \
-             --slippage-bps and --fx-fee-bps to charge the strategy the way a real broker would",
+            "warning        modelled costs are zero; pass --commission-per-order, --fee-bps, \
+             --spread-bps, --slippage-bps and --fx-fee-bps to charge the strategy the way a real \
+             broker would",
         );
     }
     Ok(out)
@@ -864,6 +911,333 @@ fn journalise_backtest(
         journal.record_daily_log(entry, logged_at)?;
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// hold-check
+// ---------------------------------------------------------------------------
+
+/// Everything `hold-check` needs, already parsed from the command line.
+#[derive(Debug, Clone)]
+pub struct HoldCheckRun {
+    pub symbol: String,
+    pub policy_path: PathBuf,
+    /// Price the position was opened at, in the instrument's listing currency.
+    pub entry_price: f64,
+    pub quantity: f64,
+    pub entry_date: NaiveDate,
+    pub profile: BnfProfile,
+    pub paths: Paths,
+}
+
+/// Answer the only question an open position poses: do the rules still want it.
+///
+/// Read-only by construction — the archive is the only thing read here, no broker is
+/// built, no candidate is assembled and the journal is never opened.
+pub fn hold_check(run: &HoldCheckRun) -> Result<Rendered> {
+    let policy = CapitalPolicy::load(&run.policy_path)
+        .with_context(|| format!("cannot load policy {}", run.policy_path.display()))?;
+    if !run.entry_price.is_finite() || run.entry_price <= 0.0 {
+        return Err(anyhow!("--entry-price must be a positive finite price"));
+    }
+    if !run.quantity.is_finite() || run.quantity <= 0.0 {
+        return Err(anyhow!(
+            "--quantity must be a positive finite number of units"
+        ));
+    }
+
+    let book = run.paths.mybook();
+    let bars = book
+        .load_bars(&run.symbol)
+        .with_context(|| format!("cannot read archived bars for {} from MyBook", run.symbol))?;
+    if bars.is_empty() {
+        return Err(anyhow!(
+            "no archived bars for {symbol} — run `ingest-csv --symbol {symbol} --input <csv>` first",
+            symbol = run.symbol
+        ));
+    }
+    let index = bars
+        .iter()
+        .position(|bar| bar.timestamp.date_naive() >= run.entry_date)
+        .ok_or_else(|| {
+            anyhow!(
+                "the archive for {} ends {}, before the entry date {}",
+                run.symbol,
+                bars.last()
+                    .map_or(String::new(), |bar| bar.timestamp.date_naive().to_string()),
+                run.entry_date,
+            )
+        })?;
+    let last = bars.len() - 1;
+    let bar = &bars[last];
+    let holding = Holding {
+        quantity: run.quantity,
+        average_price: run.entry_price,
+        opened_at_index: index,
+    };
+
+    let strategy = BnfStrategy::for_profile(run.profile);
+    let params = strategy.params();
+    let signal = strategy
+        .signal(&bars, last, Some(&holding))
+        .ok_or_else(|| {
+            anyhow!(
+                "the {}-bar average needs {} bars and {} has {}",
+                params.sma_window,
+                params.sma_window,
+                run.symbol,
+                bars.len(),
+            )
+        })?;
+    // `signal` only returns once both are measurable.
+    let sma = signal.sma.unwrap_or(bar.close);
+    let divergence = signal.divergence.unwrap_or(0.0);
+
+    let stop = params.protective_stop(&bars[..=last], &holding);
+    let stop_rule = match params.atr_stop_multiple {
+        Some(multiple) => format!("{multiple:.1} x ATR({ATR_WINDOW})"),
+        None => format!("-{:.2}%", params.stop_loss_pct * 100.0),
+    };
+    let closes: Vec<f64> = bars.iter().map(|entry| entry.close).collect();
+    let trend = match params.trend_sma_window {
+        None => "not used by this profile".to_string(),
+        Some(window) => match params.trend_average(&closes, last) {
+            None => format!("the {window}-bar average needs {window} bars"),
+            Some(average) if bar.close > average => {
+                format!("close above the {window}-bar average {average:.4}")
+            }
+            Some(average) => format!("close at or under the {window}-bar average {average:.4}"),
+        },
+    };
+    let currency = bar
+        .currency
+        .as_deref()
+        .or(policy.base_currency())
+        .unwrap_or("EUR");
+    let unrealised = (bar.close - run.entry_price) * run.quantity;
+    let days_held = bar
+        .timestamp
+        .date_naive()
+        .signed_duration_since(run.entry_date)
+        .num_days();
+    let authorized = policy.is_authorized_instrument(&run.symbol);
+    let (verdict, reason, exit_limit) = match signal.action {
+        Action::Exit {
+            reason,
+            limit_price,
+        } => (
+            format!("exit ({reason}) at {limit_price:.4}"),
+            Some(reason.to_string()),
+            Some(limit_price),
+        ),
+        _ => ("hold".to_string(), None, None),
+    };
+
+    let mut out = Rendered::new(
+        "hold-check",
+        json!({
+            "symbol": run.symbol,
+            "policy": run.policy_path,
+            "profile": run.profile.to_string(),
+            "rules": bnf_summary(params),
+            "authorized": authorized,
+            "bars_available": bars.len(),
+            "entry": {
+                "date": run.entry_date.to_string(),
+                "price": run.entry_price,
+                "quantity": run.quantity,
+                "bar_index": index,
+            },
+            "as_of": bar.timestamp,
+            "verdict": verdict,
+            "action": action_name(&signal.action),
+            "exit_reason": reason,
+            "exit_limit_price": exit_limit,
+            "close": bar.close,
+            "currency": currency,
+            "sma": sma,
+            "divergence": divergence,
+            "stop_level": stop,
+            "stop_rule": stop_rule,
+            "stop_breached": bar.close <= stop,
+            "days_held": days_held,
+            "trend_filter": trend,
+            "unrealised_pnl": unrealised,
+            "rationale": signal.rationale,
+        }),
+    );
+    out.line(format!(
+        "{} {} as of {}: {verdict}",
+        run.symbol,
+        currency,
+        bar.timestamp.date_naive()
+    ));
+    out.line(format!(
+        "profile        {} ({})",
+        run.profile,
+        bnf_summary(params)
+    ));
+    out.line(format!("close          {:.4} {}", bar.close, currency));
+    out.line(format!(
+        "average        {:.4} over {} bars, divergence {:.2}%",
+        sma,
+        params.sma_window,
+        divergence * 100.0
+    ));
+    out.line(format!(
+        "stop           {:.4} ({stop_rule}), {}",
+        stop,
+        if bar.close <= stop {
+            "through it"
+        } else {
+            "intact"
+        }
+    ));
+    out.line(format!(
+        "holding        {} since {}, {} days held, entry {:.4}",
+        run.quantity, run.entry_date, days_held, run.entry_price
+    ));
+    out.line(format!(
+        "unrealised     {:+.4} {} at the last close",
+        unrealised, currency
+    ));
+    out.line(format!("trend          {trend}"));
+    out.line(format!("rationale      {}", signal.rationale));
+    if !authorized {
+        out.line(format!(
+            "warning        {} is not in authorized_instruments of {}",
+            run.symbol,
+            run.policy_path.display()
+        ));
+    }
+    out.line("note           read-only: no order placed or prepared, no network, no journal write");
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// bitvavo-balance
+// ---------------------------------------------------------------------------
+
+/// Bitvavo quotes amounts as decimal strings; a row without a usable number is zero
+/// held rather than a guess.
+fn balance_number(row: &Value, key: &str) -> f64 {
+    match row.get(key) {
+        Some(Value::String(text)) => text.trim().parse().unwrap_or(0.0),
+        Some(value) => value.as_f64().unwrap_or(0.0),
+        None => 0.0,
+    }
+}
+
+/// One `{symbol, available, inOrder}` row priced in EUR. EUR itself needs no
+/// ticker: it is the account currency.
+fn balance_line(row: &Value, prices: &[(String, f64)]) -> Option<Value> {
+    let symbol = row
+        .get("symbol")
+        .or_else(|| row.get("currency"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|symbol| !symbol.is_empty())?
+        .to_ascii_uppercase();
+    let available = balance_number(row, "available").max(0.0);
+    let in_order = balance_number(row, "inOrder").max(0.0);
+    let held = available + in_order;
+    let (price, unpriced) = if symbol == "EUR" {
+        (1.0, false)
+    } else {
+        match prices
+            .iter()
+            .find(|(asset, _)| asset == &symbol)
+            .map(|(_, price)| *price)
+        {
+            Some(price) => (price, false),
+            None => (0.0, true),
+        }
+    };
+    Some(json!({
+        "symbol": symbol,
+        "available": available,
+        "in_order": in_order,
+        "held": held,
+        "price_eur": if unpriced { Value::Null } else { json!(price) },
+        "value_eur": held * price,
+    }))
+}
+
+/// Read the Bitvavo account through the adapter and print what it holds.
+///
+/// Paper mode only, so the client cannot place an order even if asked: `paper`
+/// refuses every mutating route. Nothing is written to disk and no credential is
+/// ever formatted into output — `BitvavoCredentials` redacts itself.
+pub async fn bitvavo_balance(secrets_dir: Option<&Path>) -> Result<Rendered> {
+    let credentials = BitvavoCredentials::load(secrets_dir)
+        .map_err(|error| anyhow!("no Bitvavo credentials: {error}"))?;
+    bitvavo_balance_of(&BitvavoClient::paper(credentials)).await
+}
+
+/// The two reads and their rendering, split out so a mock host can answer them.
+pub async fn bitvavo_balance_of(client: &BitvavoClient) -> Result<Rendered> {
+    let rows = client.balances().await.context("bitvavo /balance failed")?;
+    let prices = client.euro_prices().await;
+    let assets: Vec<Value> = rows
+        .iter()
+        .filter_map(|row| balance_line(row, &prices))
+        .collect();
+    let total: f64 = assets
+        .iter()
+        .map(|asset| asset["value_eur"].as_f64().unwrap_or(0.0))
+        .sum();
+    let unpriced: Vec<&str> = assets
+        .iter()
+        .filter(|asset| asset["price_eur"].is_null())
+        .filter_map(|asset| asset["symbol"].as_str())
+        .collect();
+    let base = client.mode().as_str().to_ascii_uppercase();
+
+    let mut out = Rendered::new(
+        "bitvavo-balance",
+        json!({
+            "venue": "bitvavo",
+            "mode": client.mode().as_str(),
+            "base_currency": "EUR",
+            "assets": assets,
+            "total_value_eur": total,
+            "unpriced": unpriced,
+        }),
+    );
+    out.line(format!("bitvavo        {base} account, read-only (EUR)"));
+    if assets.is_empty() {
+        out.line("assets         none reported".to_string());
+    }
+    for asset in &assets {
+        let symbol = asset["symbol"].as_str().unwrap_or("?");
+        let line = match asset["price_eur"].as_f64() {
+            Some(price) => format!(
+                "{symbol:<12} {:>14.8} available, {:>14.8} in order, {:>14.8} @ {price:.4} = {:.4} EUR",
+                asset["available"].as_f64().unwrap_or(0.0),
+                asset["in_order"].as_f64().unwrap_or(0.0),
+                asset["held"].as_f64().unwrap_or(0.0),
+                asset["value_eur"].as_f64().unwrap_or(0.0),
+            ),
+            None => format!(
+                "{symbol:<12} {:>14.8} available, {:>14.8} in order, no EUR price",
+                asset["available"].as_f64().unwrap_or(0.0),
+                asset["in_order"].as_f64().unwrap_or(0.0),
+            ),
+        };
+        out.line(line);
+    }
+    out.line(format!(
+        "total          {total:.4} EUR across {} assets",
+        assets.len()
+    ));
+    if !unpriced.is_empty() {
+        out.line(format!(
+            "warning        no ticker price for {}, valued at 0.0000",
+            unpriced.join(", ")
+        ));
+    }
+    out.line("note           read-only: no order placed or prepared, nothing written");
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1381,7 +1755,9 @@ pub async fn paper_cycle(run: &PaperCycleRun) -> Result<Rendered> {
         .unwrap_or(capital_of(&policy, &summary))
         .min(capital_of(&policy, &summary));
     let quantity = match side {
-        Side::Buy => ((budget - committed).max(0.0) / limit_price).floor(),
+        Side::Buy => {
+            policy.floor_quantity(&run.ticker, (budget - committed).max(0.0) / limit_price)
+        }
         Side::Sell => held.map(|position| position.quantity).unwrap_or(0.0),
     };
 
@@ -2254,6 +2630,7 @@ VWCEd_EQ = "global-equities"
             bars: 120,
             seed: 7,
             costs: CostModel::default(),
+            profile: BnfProfile::Baseline,
             paths: paths.clone(),
             now: fixed_now(),
         };
@@ -2289,6 +2666,7 @@ VWCEd_EQ = "global-equities"
             bars: 60,
             seed: 7,
             costs: CostModel::default(),
+            profile: BnfProfile::Baseline,
             paths: paths.clone(),
             now: fixed_now(),
         };
@@ -2319,7 +2697,9 @@ VWCEd_EQ = "global-equities"
                 spread_bps: 10.0,
                 slippage_bps: 5.0,
                 fx_fee_bps: 0.0,
+                fee_bps: 0.0,
             },
+            profile: BnfProfile::Baseline,
             paths: paths.clone(),
             now: fixed_now(),
         };
@@ -2327,8 +2707,9 @@ VWCEd_EQ = "global-equities"
         let out = backtest(&run).unwrap();
         let text = out.render(false);
         assert!(text.contains("backtest VWCEd_EQ over 200 bars"), "{text}");
+        // 16 = 8 round trips: unreached DAY exits now expire and are re-placed (LTSIM-01)
         assert!(
-            out.value["report"]["costs"]["commission"].as_f64() == Some(12.0),
+            out.value["report"]["costs"]["commission"].as_f64() == Some(16.0),
             "{}",
             out.value["report"]["costs"]
         );
@@ -2359,6 +2740,52 @@ VWCEd_EQ = "global-equities"
     }
 
     #[test]
+    fn a_percentage_fee_is_charged_per_fill_and_itemised() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let policy = dir.path().join("policy.toml");
+        funded_policy(&policy);
+        std::fs::create_dir_all(dir.path().join("mybook")).unwrap();
+        let paths = Paths {
+            mybook: Some(dir.path().join("mybook")),
+            journal: Some(dir.path().join("fee.db")),
+        };
+        let run = BacktestRun {
+            symbol: "VWCEd_EQ".to_string(),
+            benchmark: None,
+            policy_path: policy,
+            synthetic_demo: true,
+            bars: 200,
+            seed: 11,
+            costs: CostModel {
+                commission_per_order: 0.0,
+                spread_bps: 0.0,
+                slippage_bps: 0.0,
+                fx_fee_bps: 0.0,
+                fee_bps: 250.0,
+            },
+            profile: BnfProfile::Baseline,
+            paths,
+            now: fixed_now(),
+        };
+
+        let out = backtest(&run).unwrap();
+        assert_eq!(out.value["cost_model"]["fee_bps"], json!(250.0));
+        let costs = &out.value["report"]["costs"];
+        let fee = costs["fee"].as_f64().unwrap();
+        assert!(fee > 0.0, "2.5% of every fill has to show up: {costs}");
+        assert_eq!(costs["commission"], json!(0.0), "nothing else was charged");
+        assert!(
+            (out.value["report"]["total_costs"].as_f64().unwrap() - fee).abs() < 1e-6,
+            "the toll is the whole cost of this run: {}",
+            out.value["report"]["total_costs"]
+        );
+        assert!(
+            !out.render(false).contains("modelled costs are zero"),
+            "a percentage toll is not frictionless"
+        );
+    }
+
+    #[test]
     fn a_disconnected_archive_pauses_every_order() {
         let dir = tempfile::TempDir::new().unwrap();
         let policy = dir.path().join("policy.toml");
@@ -2375,6 +2802,7 @@ VWCEd_EQ = "global-equities"
             bars: 200,
             seed: 11,
             costs: CostModel::default(),
+            profile: BnfProfile::Baseline,
             paths,
             now: fixed_now(),
         };
@@ -2413,6 +2841,7 @@ VWCEd_EQ = "global-equities"
             bars: DEFAULT_SYNTHETIC_BARS,
             seed: DEFAULT_SYNTHETIC_SEED,
             costs: CostModel::default(),
+            profile: BnfProfile::Baseline,
             paths: paths.clone(),
             now: fixed_now(),
         };
@@ -2446,6 +2875,7 @@ VWCEd_EQ = "global-equities"
             bars: 80,
             seed: 3,
             costs: CostModel::default(),
+            profile: BnfProfile::Baseline,
             paths: paths.clone(),
             now: fixed_now(),
         };
@@ -2829,5 +3259,108 @@ VWCEd_EQ = "global-equities"
         with_lines.line("hello");
         assert_eq!(with_lines.render(false), "hello");
         assert!(with_lines.render(true).contains("\"result\""));
+    }
+
+    async fn bitvavo_feed() -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/balance"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!([
+                {"symbol": "EUR", "available": "1000.25", "inOrder": "99.75"},
+                {"symbol": "BTC", "available": "0.5", "inOrder": "0.5"},
+                {"symbol": "ADA", "available": "10", "inOrder": "0"},
+                {"available": "5"}
+            ])))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/ticker/price"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!([
+                {"market": "BTC-EUR", "price": "46855.68"},
+                {"market": "DOGE-EUR", "price": "0.05"}
+            ])))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn paper_bitvavo(base_url: &str) -> BitvavoClient {
+        BitvavoClient::paper(BitvavoCredentials::new("test-key", "test-secret"))
+            .with_base_url(base_url)
+    }
+
+    #[tokio::test]
+    async fn the_bitvavo_balance_is_read_and_priced_without_touching_the_account() {
+        let server = bitvavo_feed().await;
+        let out = bitvavo_balance_of(&paper_bitvavo(&server.uri()))
+            .await
+            .unwrap();
+
+        assert_eq!(out.value["venue"], json!("bitvavo"));
+        assert_eq!(out.value["mode"], json!("paper"));
+        // The fourth row names no asset, so nothing is invented for it.
+        let assets = out.value["assets"].as_array().unwrap();
+        assert_eq!(assets.len(), 3, "{assets:?}");
+        let eur = &assets[0];
+        assert_eq!(eur["symbol"], json!("EUR"));
+        assert_eq!(eur["available"], json!(1000.25));
+        assert_eq!(eur["in_order"], json!(99.75));
+        assert_eq!(eur["price_eur"], json!(1.0), "EUR is the account currency");
+        assert_eq!(eur["value_eur"], json!(1100.0));
+        let btc = &assets[1];
+        assert_eq!(btc["held"], json!(1.0));
+        assert_eq!(btc["price_eur"], json!(46855.68));
+        assert!(
+            (btc["value_eur"].as_f64().unwrap() - 46855.68).abs() < 1e-6,
+            "{btc}"
+        );
+        // ADA has no ticker row: it is listed, valued at zero and named as unpriced.
+        assert_eq!(assets[2]["price_eur"], serde_json::Value::Null);
+        assert_eq!(assets[2]["value_eur"], json!(0.0));
+        assert_eq!(out.value["unpriced"], json!(["ADA"]));
+        assert!(
+            (out.value["total_value_eur"].as_f64().unwrap() - 47955.68).abs() < 1e-6,
+            "{}",
+            out.value["total_value_eur"]
+        );
+
+        let text = out.render(false);
+        assert!(text.contains("read-only"), "{text}");
+        assert!(text.contains("no ticker price"), "{text}");
+
+        let requests = server.received_requests().await.unwrap();
+        let paths: Vec<String> = requests
+            .iter()
+            .map(|request| request.url.path().to_string())
+            .collect();
+        assert_eq!(paths, vec!["/balance", "/ticker/price"]);
+        let signed = requests
+            .iter()
+            .find(|request| request.url.path() == "/balance")
+            .unwrap();
+        assert_eq!(
+            signed
+                .headers
+                .get("bitvavo-access-key")
+                .expect("the balance read is signed")
+                .to_str()
+                .unwrap(),
+            "test-key"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_balance_output_never_carries_a_credential() {
+        let server = bitvavo_feed().await;
+        let out = bitvavo_balance_of(&paper_bitvavo(&server.uri()))
+            .await
+            .unwrap();
+        assert!(out.render(false).contains("EUR"));
+        for rendered in [out.render(false), out.render(true)] {
+            assert!(!rendered.contains("test-key"), "{rendered}");
+            assert!(!rendered.contains("test-secret"), "{rendered}");
+        }
+        let debug = format!("{:?}", BitvavoCredentials::new("test-key", "test-secret"));
+        assert!(!debug.contains("test-secret"), "{debug}");
     }
 }

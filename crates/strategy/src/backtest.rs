@@ -380,7 +380,10 @@ pub fn run(
         };
 
         let quantity = match side {
-            Side::Buy => (setup.position_budget.min(sim.cash()) / limit_price).floor(),
+            Side::Buy => policy.floor_quantity(
+                &setup.symbol,
+                setup.position_budget.min(sim.cash()) / limit_price,
+            ),
             Side::Sell => open.map_or(0.0, |position| position.quantity),
         };
         if quantity <= 0.0 {
@@ -836,6 +839,8 @@ mod tests {
             minimum_liquidity_daily_volume: Some(100_000.0),
             maximum_spread_bps: Some(200.0),
             authorized_instruments: vec!["VWCEd_EQ".to_string()],
+            fractional_instruments: Vec::new(),
+            fractional_quantity_step: None,
             sector_map: HashMap::from([("VWCEd_EQ".to_string(), "fund".to_string())]),
             allow_leverage: false,
             live_authorized: false,
@@ -1092,7 +1097,10 @@ mod tests {
             spread_bps: 20.0,
             slippage_bps: 10.0,
             fx_fee_bps: 15.0,
+            fee_bps: 0.0,
             base_currency: Some("EUR".into()),
+            fractional_instruments: Vec::new(),
+            fractional_quantity_step: None,
         };
         with_fees.spread_bps = 12.0;
         let series = bars(&closes);
@@ -1649,6 +1657,87 @@ mod tests {
     }
 
     #[test]
+    fn a_fractional_instrument_is_sized_by_the_policy_not_by_whole_units() {
+        // LTSIM-02: the same 100 EUR that buys no fund unit buys a coin fraction.
+        let mut closes = vec![50_000.0; 26];
+        closes.extend([45_000.0, 44_000.0, 46_000.0, 49_000.0, 52_000.0]);
+        let series: Vec<Bar> = closes
+            .iter()
+            .enumerate()
+            .map(|(index, close)| {
+                Bar::new(
+                    "BTCEUR",
+                    at(index as u32 + 1, 8),
+                    close * 0.995,
+                    close * 1.02,
+                    close * 0.9,
+                    *close,
+                    2_000_000.0,
+                    None::<String>,
+                )
+            })
+            .collect();
+        let mut sized = policy(100.0, 100.0);
+        sized.authorized_instruments = vec!["BTCEUR".to_string()];
+        sized.sector_map = HashMap::from([("BTCEUR".to_string(), "crypto".to_string())]);
+        sized.fractional_instruments = vec!["BTCEUR".to_string()];
+        let mut btc = BacktestSetup::new("BTCEUR", 100.0);
+        btc.sim = SimConfig {
+            fractional_instruments: vec!["BTCEUR".to_string()],
+            ..SimConfig::default()
+        };
+
+        let engine = RiskEngine::new(sized.clone());
+        let outcome = run(
+            &btc,
+            &sized,
+            &engine,
+            &BnfStrategy::baseline(),
+            &series,
+            None,
+        )
+        .expect("a fractional run is still a run");
+        assert_eq!(
+            outcome.fills.len(),
+            2,
+            "the round trip is in fractions: {:?}",
+            outcome.orders
+        );
+        let bought = outcome.fills[0].quantity;
+        assert!(bought > 0.0 && bought < 1.0, "a fraction: {bought}");
+        assert_eq!(
+            outcome.fills[1].quantity, bought,
+            "the whole fraction is sold again"
+        );
+        assert!(
+            (bought - 0.00222222).abs() < 1e-11,
+            "100 EUR at 45,000 floors to 0.00222222, not to nothing: {bought}"
+        );
+        assert!(bought * 45_000.0 <= 100.0, "the budget is never exceeded");
+
+        let mut whole = sized.clone();
+        whole.fractional_instruments.clear();
+        let mut unlisted = btc.clone();
+        unlisted.sim = SimConfig::default();
+        let engine = RiskEngine::new(whole.clone());
+        let flat = run(
+            &unlisted,
+            &whole,
+            &engine,
+            &BnfStrategy::baseline(),
+            &series,
+            None,
+        )
+        .expect("run");
+        assert!(flat.fills.is_empty(), "an unlisted coin is unaffordable");
+        assert!(
+            flat.report.rejections[0].reasons[0].contains("buys nothing"),
+            "{:?}",
+            flat.report.rejections
+        );
+    }
+
+    #[test]
     fn only_one_order_rests_at_a_time() {
         // A sustained dip would otherwise queue an order per bar.
         let mut closes = vec![100.0; 26];
@@ -1664,6 +1753,54 @@ mod tests {
             .orders
             .iter()
             .all(|order| order.state.is_terminal() || order.state == OrderState::Cancelled));
+    }
+
+    #[test]
+    fn a_day_entry_order_that_missed_its_session_is_expired_not_filled() {
+        // LTSIM-01, in the shape the archive reported: an entry order whose limit
+        // was never reached during its session, then crossed much later.
+        let mut closes = vec![100.0; 26];
+        closes.push(90.0);
+        closes.extend(vec![115.0; 4]);
+        closes.extend(vec![85.0; 4]);
+        let outcome = run_with(&closes, 10_000.0, 10_000.0);
+
+        let entry = outcome
+            .orders
+            .iter()
+            .find(|order| order.created_at == at(27, 8))
+            .expect("the 90.0 close signals an entry");
+        assert_eq!(entry.side, Side::Buy);
+        assert_eq!(
+            entry.state,
+            OrderState::Cancelled,
+            "its session passed without a fill: {entry:?}"
+        );
+        assert_eq!(
+            entry.status_message.as_deref(),
+            Some("validity day passed"),
+            "{entry:?}"
+        );
+        assert!(
+            outcome
+                .fills
+                .iter()
+                .all(|fill| fill.order_id != entry.order_id),
+            "the 90.0 limit must not be filled by a later day: {:?}",
+            outcome.fills
+        );
+        assert!(
+            outcome
+                .fills
+                .iter()
+                .all(|fill| fill.price < 90.0 || fill.price > 100.0),
+            "no fill may sit at the expired limit: {:?}",
+            outcome.fills
+        );
+        assert!(
+            !outcome.fills.is_empty(),
+            "later sessions still trade on their own orders"
+        );
     }
 
     #[test]
@@ -1697,6 +1834,10 @@ mod tests {
             stop_loss_pct: 0.20,
             max_holding_days: 2,
             min_volume: 100_000.0,
+            entry_sigma: None,
+            exit_sigma: None,
+            atr_stop_multiple: None,
+            trend_sma_window: None,
         });
         let outcome = run(&setup(10_000.0), &policy, &engine, &lazy, &series, None).unwrap();
         assert!(outcome.report.entries_filled >= 1);

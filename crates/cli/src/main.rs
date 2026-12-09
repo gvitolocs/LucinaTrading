@@ -2,10 +2,12 @@
 //!
 //! Subcommands map one-to-one onto the pipeline: check the machine (`status`),
 //! archive market data (`ingest-csv`, `ingest-eu`), judge a rule before risking
-//! anything (`backtest`), read the book (`report`), look at the demo account
+//! anything (`backtest`), ask that rule about a position you already hold
+//! (`hold-check`), read the book (`report`), look at the demo account
 //! (`paper-check`), run one fully audited decision cycle against it
 //! (`paper-cycle`), or leave the cycles to a timer and watch them over a read-only
-//! local interface (`serve`). There is no live trading subcommand by design, and
+//! local interface (`serve`). `bitvavo-balance` reads that exchange's account and
+//! nothing else. There is no live trading subcommand by design, and
 //! `serve` refuses a policy that asks for one.
 
 mod commands;
@@ -19,7 +21,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
-use chrono::Utc;
+use chrono::{NaiveDate, Utc};
 use clap::{Parser, Subcommand};
 
 use commands::{
@@ -122,6 +124,13 @@ enum Command {
         /// Currency conversion fee, in basis points, for foreign listings.
         #[arg(long, value_name = "BPS", default_value_t = 0.0)]
         fx_fee_bps: f64,
+        /// Venue fee on every fill, buy and sell, in basis points of fill notional.
+        #[arg(long, value_name = "BPS", default_value_t = 0.0)]
+        fee_bps: f64,
+        /// Rule set to run: `baseline` is the published reference, `crypto` the
+        /// volatility-scaled starting values documented in the strategy crate.
+        #[arg(long, value_name = "NAME", default_value = "baseline")]
+        profile: String,
     },
     /// Report what the book is worth, up or down by how much, and why.
     Report {
@@ -132,6 +141,35 @@ enum Command {
         mybook: Option<PathBuf>,
         #[arg(long, value_name = "PATH")]
         journal: Option<PathBuf>,
+    },
+    /// Ask the rules about a position you hold: hold or exit, and why. Read-only.
+    HoldCheck {
+        /// Instrument key as archived in MyBook, e.g. BTCEUR.
+        #[arg(long)]
+        symbol: String,
+        /// Policy file, for the base currency and the authorized universe.
+        #[arg(long, value_name = "PATH")]
+        policy: PathBuf,
+        #[arg(long, value_name = "PATH")]
+        mybook: Option<PathBuf>,
+        /// Price the position was opened at, in the listing currency.
+        #[arg(long, value_name = "PRICE")]
+        entry_price: f64,
+        /// Units held.
+        #[arg(long, value_name = "QTY")]
+        quantity: f64,
+        /// Day the position was opened, YYYY-MM-DD.
+        #[arg(long, value_name = "DATE")]
+        entry_date: String,
+        /// Rule set to judge the holding with: `baseline` or the crypto starting values.
+        #[arg(long, value_name = "NAME", default_value = "baseline")]
+        profile: String,
+    },
+    /// Read the Bitvavo account balance. Read-only: prices in, nothing out.
+    BitvavoBalance {
+        /// Directory holding the API key and secret files.
+        #[arg(long, value_name = "PATH")]
+        secrets_dir: Option<PathBuf>,
     },
     /// Read the Trading 212 demo account and reconcile it against the journal.
     PaperCheck {
@@ -283,6 +321,8 @@ async fn dispatch(cli: &Cli) -> Result<commands::Rendered> {
             spread_bps,
             slippage_bps,
             fx_fee_bps,
+            fee_bps,
+            profile,
         } => {
             let paths = Paths {
                 mybook: mybook.clone(),
@@ -293,12 +333,14 @@ async fn dispatch(cli: &Cli) -> Result<commands::Rendered> {
                 spread_bps: *spread_bps,
                 slippage_bps: *slippage_bps,
                 fx_fee_bps: *fx_fee_bps,
+                fee_bps: *fee_bps,
             };
             for (name, value) in [
                 ("commission-per-order", *commission_per_order),
                 ("spread-bps", *spread_bps),
                 ("slippage-bps", *slippage_bps),
                 ("fx-fee-bps", *fx_fee_bps),
+                ("fee-bps", *fee_bps),
                 ("bars", *bars as f64),
             ] {
                 if !value.is_finite() || value < 0.0 {
@@ -315,6 +357,9 @@ async fn dispatch(cli: &Cli) -> Result<commands::Rendered> {
                 bars: *bars,
                 seed: *seed,
                 costs,
+                profile: profile
+                    .parse()
+                    .map_err(|reason: String| anyhow::anyhow!(reason))?,
                 paths,
                 now,
             };
@@ -332,6 +377,38 @@ async fn dispatch(cli: &Cli) -> Result<commands::Rendered> {
             commands::report(policy.as_deref(), &paths, now)
                 .await
                 .context("report failed")
+        }
+        Command::HoldCheck {
+            symbol,
+            policy,
+            mybook,
+            entry_price,
+            quantity,
+            entry_date,
+            profile,
+        } => {
+            let entry_date = NaiveDate::parse_from_str(entry_date, "%Y-%m-%d")
+                .with_context(|| format!("--entry-date must be YYYY-MM-DD, got {entry_date:?}"))?;
+            let run = commands::HoldCheckRun {
+                symbol: symbol.clone(),
+                policy_path: policy.clone(),
+                entry_price: *entry_price,
+                quantity: *quantity,
+                entry_date,
+                profile: profile
+                    .parse()
+                    .map_err(|reason: String| anyhow::anyhow!(reason))?,
+                paths: Paths {
+                    mybook: mybook.clone(),
+                    journal: None,
+                },
+            };
+            commands::hold_check(&run).context("hold check failed")
+        }
+        Command::BitvavoBalance { secrets_dir } => {
+            commands::bitvavo_balance(secrets_dir.as_deref())
+                .await
+                .context("bitvavo balance failed")
         }
         Command::PaperCheck {
             policy,

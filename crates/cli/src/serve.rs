@@ -169,12 +169,17 @@ fn paper_costs(policy: &CapitalPolicy) -> SimConfig {
         spread_bps: 0.0,
         slippage_bps: 0.0,
         fx_fee_bps: 0.0,
+        // The book charges the venue as a flat per-order commission, not a
+        // percentage of notional, so there is no fee to model here.
+        fee_bps: 0.0,
         base_currency: Some(
             policy
                 .base_currency
                 .clone()
                 .unwrap_or_else(|| "EUR".to_string()),
         ),
+        fractional_instruments: policy.fractional_instruments.clone(),
+        fractional_quantity_step: policy.fractional_quantity_step,
     }
 }
 
@@ -1276,7 +1281,9 @@ impl Daemon {
                 .sum();
             let budget = policy.maximum_position_size.unwrap_or(capital).min(capital);
             let quantity = match side {
-                Side::Buy => ((budget - committed).max(0.0) / limit_price).floor(),
+                Side::Buy => {
+                    policy.floor_quantity(symbol, (budget - committed).max(0.0) / limit_price)
+                }
                 Side::Sell => held.map(|position| position.quantity).unwrap_or(0.0),
             };
             let candidate = candidate(
@@ -3730,6 +3737,27 @@ shutdown_policy = "hold-existing"
             error.to_string().contains("experimental_capital"),
             "the refusal names what is missing: {error}"
         );
+    }
+
+    #[test]
+    fn the_paper_book_inherits_the_fractional_universe_from_the_policy() {
+        // LTSIM-02: sizing floors by the policy, so the venue must floor by the
+        // same step or the book would refuse the order the strategy sized.
+        let mut policy = CapitalPolicy {
+            base_currency: Some("EUR".to_string()),
+            authorized_instruments: vec!["BTC-EUR".to_string()],
+            ..CapitalPolicy::default()
+        };
+        assert_eq!(
+            paper_costs(&policy).quantity_step("BTC-EUR"),
+            1.0,
+            "unlisted still means whole units"
+        );
+        policy.fractional_instruments = vec!["BTCEUR".to_string()];
+        policy.fractional_quantity_step = Some(0.001);
+        let costs = paper_costs(&policy);
+        assert_eq!(costs.quantity_step("BTC-EUR"), 0.001);
+        assert_eq!(costs.quantity_step("VWCEd_EQ"), 1.0);
     }
 
     #[tokio::test]

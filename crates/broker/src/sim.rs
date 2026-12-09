@@ -7,17 +7,20 @@
 //! Every amount is expressed in the account base currency. This mirrors how
 //! Trading 212 presents a demo account: quotes are already converted and the
 //! conversion is charged as an explicit FX fee, which `fx_fee_bps` models.
+//! A flat per-order commission and a percentage venue fee (`fee_bps`, charged on
+//! every fill on both sides, as an exchange bills) are itemised separately in
+//! `SimCosts` even though both leave the account as commission on the fill.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 use lucina_trading_core::{
-    AccountSummary, Bar, ExecutionMode, Fill, OrderRequest, OrderState, OrderStatus, Position,
-    Side, TimeValidity,
+    floor_to_step, instrument_quantity_step, AccountSummary, Bar, ExecutionMode, Fill,
+    OrderRequest, OrderState, OrderStatus, Position, Side, TimeValidity,
 };
 
 use crate::{Broker, BrokerError, Result};
@@ -31,11 +34,20 @@ pub struct SimConfig {
     pub spread_bps: f64,
     /// Adverse move applied to every fill, in basis points.
     pub slippage_bps: f64,
-    /// Conversion fee charged when the instrument currency differs from the
+    /// Currency conversion fee charged when the instrument currency differs from the
     /// account base currency, in basis points.
     pub fx_fee_bps: f64,
+    /// Venue fee charged on every fill, buy and sell, in basis points of the fill
+    /// notional. This is the percentage toll a crypto exchange takes, as opposed to
+    /// the fixed per-order commission Trading 212 charges.
+    pub fee_bps: f64,
     /// Account currency. `None` means a single-currency account with no FX fee.
     pub base_currency: Option<String>,
+    /// Instruments this venue trades in fractions, mirroring the policy of the
+    /// same name. Anything else is filled in whole units.
+    pub fractional_instruments: Vec<String>,
+    /// Quantity step for a fractional instrument. Unset means 1e-8.
+    pub fractional_quantity_step: Option<f64>,
 }
 
 impl SimConfig {
@@ -45,6 +57,15 @@ impl SimConfig {
             base_currency,
             ..Self::default()
         }
+    }
+
+    /// Smallest quantity `symbol` can be filled in (LTSIM-02).
+    pub fn quantity_step(&self, symbol: &str) -> f64 {
+        instrument_quantity_step(
+            &self.fractional_instruments,
+            self.fractional_quantity_step,
+            symbol,
+        )
     }
 
     fn fx_fee_applies(&self, currency: &str) -> bool {
@@ -62,11 +83,14 @@ pub struct SimCosts {
     pub spread_cost: f64,
     pub slippage_cost: f64,
     pub fx_fee: f64,
+    /// Percentage venue fee paid on fills, itemised apart from the fixed
+    /// per-order commission even though both leave the account as commission.
+    pub fee: f64,
 }
 
 impl SimCosts {
     pub fn total(&self) -> f64 {
-        self.commission + self.spread_cost + self.slippage_cost + self.fx_fee
+        self.commission + self.spread_cost + self.slippage_cost + self.fx_fee + self.fee
     }
 }
 
@@ -91,6 +115,9 @@ struct SimState {
     positions: BTreeMap<String, SimPosition>,
     last_prices: BTreeMap<String, f64>,
     last_timestamps: BTreeMap<String, DateTime<Utc>>,
+    /// Session day each working order was first exposed to, so `TimeValidity::Day`
+    /// can end with that session instead of resting forever.
+    working_days: BTreeMap<String, NaiveDate>,
     bars_applied: usize,
     realised_pnl: f64,
     costs: SimCosts,
@@ -123,6 +150,7 @@ impl SimBroker {
                 positions: BTreeMap::new(),
                 last_prices: BTreeMap::new(),
                 last_timestamps: BTreeMap::new(),
+                working_days: BTreeMap::new(),
                 bars_applied: 0,
                 realised_pnl: 0.0,
                 costs: SimCosts::default(),
@@ -136,8 +164,8 @@ impl SimBroker {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Advance the simulated market by one bar: record the close, then try to
-    /// fill every resting order inside the bar's range.
+    /// Advance the simulated market by one bar: end the day of every order whose
+    /// session is over, then try to fill the rest inside the bar's range.
     pub fn push_bar(&self, bar: &Bar) -> Vec<Fill> {
         self.apply_bar(bar, true)
     }
@@ -151,6 +179,7 @@ impl SimBroker {
         if counted {
             state.bars_applied += 1;
         }
+        expire_day_orders(&mut state, bar);
 
         let mut produced = Vec::new();
         for index in 0..state.orders.len() {
@@ -373,6 +402,42 @@ impl Default for SimBroker {
     }
 }
 
+/// Enforce `TimeValidity::Day` against the bar stream.
+///
+/// A day order is worked for one session: the first bar it can be challenged on,
+/// which is the bar *after* the one that produced the signal since this venue never
+/// trades the signal bar itself. The next bar ends that session, so an unfilled
+/// remainder is cancelled rather than resting for the rest of the archive.
+fn expire_day_orders(state: &mut SimState, bar: &Bar) {
+    let day = bar.timestamp.date_naive();
+    let mut stale = Vec::new();
+    for (index, order) in state.orders.iter().enumerate() {
+        if order.state.is_terminal()
+            || order.symbol != bar.symbol
+            || !matches!(order.time_validity, TimeValidity::Day)
+        {
+            continue;
+        }
+        if day < order.created_at.date_naive() {
+            // The market clock has not reached this order yet.
+            continue;
+        }
+        match state.working_days.get(&order.order_id).copied() {
+            None => {
+                state.working_days.insert(order.order_id.clone(), day);
+            }
+            Some(session) if session < day => stale.push(index),
+            Some(_) => {}
+        }
+    }
+    for index in stale {
+        let order = &mut state.orders[index];
+        order.state = OrderState::Cancelled;
+        order.status_message = Some("validity day passed".to_string());
+        order.updated_at = bar.timestamp;
+    }
+}
+
 /// Try to fill `order_index` inside `bar`, returning the fill if one happened.
 fn try_fill(state: &mut SimState, order_index: usize, bar: &Bar) -> Option<Fill> {
     let order = state.orders[order_index].clone();
@@ -403,15 +468,19 @@ fn try_fill(state: &mut SimState, order_index: usize, bar: &Bar) -> Option<Fill>
     let price = raw_price.clamp(bar.low, bar.high);
 
     let fx_rate = state.config.fx_fee_bps / 10_000.0;
+    let fee_rate = state.config.fee_bps / 10_000.0;
     let fx_applies = state.config.fx_fee_applies(&order.currency);
-    let unit_cost = price * (1.0 + if fx_applies { fx_rate } else { 0.0 });
+    let unit_cost = price * (1.0 + if fx_applies { fx_rate } else { 0.0 } + fee_rate);
     let commission = state.config.commission_per_order;
 
     let mut quantity = remaining;
     match order.side {
         Side::Buy => {
             let affordable = if unit_cost > 0.0 {
-                ((state.cash - commission) / unit_cost).floor().max(0.0)
+                floor_to_step(
+                    (state.cash - commission) / unit_cost,
+                    state.config.quantity_step(&order.symbol),
+                )
             } else {
                 0.0
             };
@@ -432,12 +501,13 @@ fn try_fill(state: &mut SimState, order_index: usize, bar: &Bar) -> Option<Fill>
 
     let notional = quantity * price;
     let fx_fee = if fx_applies { notional * fx_rate } else { 0.0 };
+    let fee = notional * fee_rate;
     let spread_cost = quantity * half_spread;
     let slippage_cost = quantity * slippage;
 
     match order.side {
         Side::Buy => {
-            state.cash -= notional + commission + fx_fee;
+            state.cash -= notional + commission + fee + fx_fee;
             let entry = state
                 .positions
                 .entry(order.symbol.clone())
@@ -447,7 +517,7 @@ fn try_fill(state: &mut SimState, order_index: usize, bar: &Bar) -> Option<Fill>
                     quantity: 0.0,
                     average_price: 0.0,
                 });
-            let added_cost = notional + commission + fx_fee;
+            let added_cost = notional + commission + fee + fx_fee;
             let new_quantity = entry.quantity + quantity;
             entry.average_price = if new_quantity > 0.0 {
                 (entry.quantity * entry.average_price + added_cost) / new_quantity
@@ -457,7 +527,7 @@ fn try_fill(state: &mut SimState, order_index: usize, bar: &Bar) -> Option<Fill>
             entry.quantity = new_quantity;
         }
         Side::Sell => {
-            let proceeds = notional - commission - fx_fee;
+            let proceeds = notional - commission - fee - fx_fee;
             let entry = state.positions.get_mut(&order.symbol)?;
             state.cash += proceeds;
             let cost_released = quantity.min(entry.quantity) * entry.average_price;
@@ -473,6 +543,7 @@ fn try_fill(state: &mut SimState, order_index: usize, bar: &Bar) -> Option<Fill>
     state.costs.spread_cost += spread_cost;
     state.costs.slippage_cost += slippage_cost;
     state.costs.fx_fee += fx_fee;
+    state.costs.fee += fee;
 
     let fill = Fill {
         fill_id: format!("sf-{}", state.next_fill_number),
@@ -481,7 +552,10 @@ fn try_fill(state: &mut SimState, order_index: usize, bar: &Bar) -> Option<Fill>
         side: order.side,
         quantity,
         price,
-        commission,
+        // The venue takes both charges on the same ticket, and every consumer pays
+        // the fill out of cash through `commission`, so the percentage fee rides
+        // here and stays itemised in `SimCosts::fee`.
+        commission: commission + fee,
         fx_fee,
         currency: order.currency.clone(),
         timestamp: bar.timestamp,
@@ -604,6 +678,21 @@ mod tests {
         )
     }
 
+    /// The same ticket held across sessions instead of dying with its day, for the
+    /// tests that are about something other than validity.
+    fn gtc_order(side: Side, quantity: f64, limit: f64) -> OrderRequest {
+        OrderRequest::limit(
+            "cid-1",
+            "VWCEd_EQ",
+            side,
+            quantity,
+            limit,
+            TimeValidity::Gtc,
+            "EUR",
+            at(2),
+        )
+    }
+
     fn book(config: SimConfig, capital: f64) -> SimBroker {
         SimBroker::new(config, capital).expect("valid capital")
     }
@@ -628,7 +717,7 @@ mod tests {
     #[tokio::test]
     async fn a_limit_never_crossed_stays_resting() {
         let sim = book(SimConfig::frictionless(Some("EUR".into())), 1_000.0);
-        sim.submit(&order(Side::Buy, 2.0, 9.0)).unwrap();
+        sim.submit(&gtc_order(Side::Buy, 2.0, 9.0)).unwrap();
         for day in 1..=3 {
             assert!(sim
                 .push_bar(&bar("VWCEd_EQ", day, 9.6, 9.9, 9.5, 9.7))
@@ -641,13 +730,188 @@ mod tests {
     }
 
     #[test]
+    fn a_day_order_expires_when_its_session_ends() {
+        // LTSIM-01: a limit that was never reached during its day must not fill
+        // on a later one, however far the market moves into it afterwards.
+        let sim = book(SimConfig::frictionless(Some("EUR".into())), 1_000.0);
+        sim.push_bar(&bar("VWCEd_EQ", 2, 10.0, 10.4, 9.8, 10.1));
+        sim.submit(&order(Side::Buy, 2.0, 8.0)).unwrap();
+
+        assert!(
+            sim.push_bar(&bar("VWCEd_EQ", 3, 10.0, 10.4, 9.8, 10.1))
+                .is_empty(),
+            "the session bar never reaches the limit"
+        );
+        assert_eq!(sim.orders()[0].state, OrderState::Pending);
+
+        assert!(
+            sim.push_bar(&bar("VWCEd_EQ", 4, 7.0, 7.4, 6.8, 7.1))
+                .is_empty(),
+            "a new day ends the order instead of filling it"
+        );
+        assert_eq!(sim.orders()[0].state, OrderState::Cancelled);
+        assert_eq!(
+            sim.orders()[0].status_message.as_deref(),
+            Some("validity day passed")
+        );
+        assert_eq!(sim.orders()[0].unfilled_quantity(), 2.0);
+        assert!(sim.fills().is_empty());
+        assert_eq!(sim.cash(), 1_000.0);
+        assert!(
+            sim.orders().iter().all(|order| order.state.is_terminal()),
+            "nothing is left working"
+        );
+    }
+
+    #[test]
+    fn a_partial_day_order_leaves_no_working_remainder() {
+        // LTSIM-01, the shape the backtest hit: one unit filled, the rest left
+        // working for two years.
+        let config = SimConfig {
+            commission_per_order: 1.0,
+            ..SimConfig::frictionless(Some("EUR".into()))
+        };
+        let sim = book(config, 100.0);
+        sim.push_bar(&bar("VWCEd_EQ", 2, 10.0, 10.5, 9.9, 10.2));
+        sim.submit(&order(Side::Buy, 10.0, 10.0)).unwrap();
+
+        let fills = sim.push_bar(&bar("VWCEd_EQ", 3, 10.0, 10.5, 9.9, 10.2));
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].quantity, 9.0, "only nine units are affordable");
+        assert_eq!(sim.orders()[0].state, OrderState::PartiallyFilled);
+
+        assert!(
+            sim.push_bar(&bar("VWCEd_EQ", 4, 9.0, 9.5, 8.9, 9.2))
+                .is_empty(),
+            "the tenth unit is cancelled with its day, not carried into the next"
+        );
+        assert_eq!(sim.orders()[0].state, OrderState::Cancelled);
+        assert_eq!(sim.orders()[0].filled_quantity, 9.0, "the fill is kept");
+        assert_eq!(sim.orders()[0].unfilled_quantity(), 1.0);
+        assert_eq!(sim.fills().len(), 1);
+    }
+
+    #[test]
+    fn a_gtc_order_stays_working_after_its_day() {
+        let sim = book(SimConfig::frictionless(Some("EUR".into())), 1_000.0);
+        let request = OrderRequest {
+            time_validity: TimeValidity::Gtc,
+            ..order(Side::Buy, 2.0, 8.0)
+        };
+        sim.push_bar(&bar("VWCEd_EQ", 2, 10.0, 10.4, 9.8, 10.1));
+        sim.submit(&request).unwrap();
+
+        assert!(sim
+            .push_bar(&bar("VWCEd_EQ", 3, 10.0, 10.4, 9.8, 10.1))
+            .is_empty());
+        assert_eq!(sim.orders()[0].state, OrderState::Pending);
+
+        let fills = sim.push_bar(&bar("VWCEd_EQ", 9, 7.0, 7.4, 6.8, 7.1));
+        assert_eq!(fills.len(), 1, "good until filled or cancelled");
+        assert_eq!(fills[0].quantity, 2.0);
+    }
+
+    #[test]
+    fn a_fractional_instrument_buys_the_coin_it_could_not_buy_before() {
+        // LTSIM-02: 100 EUR against a 46,855.68 bitcoin buys a fraction of one.
+        let config = SimConfig {
+            fractional_instruments: vec!["BTCEUR".to_string()],
+            ..SimConfig::frictionless(Some("EUR".into()))
+        };
+        let sim = book(config, 100.0);
+        sim.submit(&btc(1.0, 46_855.68)).unwrap();
+
+        let fills = sim.push_bar(&bar("BTCEUR", 3, 46_855.68, 47_000.0, 46_800.0, 46_900.0));
+        assert_eq!(fills.len(), 1, "the dip is bought instead of rejected");
+        let bought = fills[0].quantity;
+        assert!((bought - 0.00213421).abs() < 1e-11, "{bought}");
+        assert!(
+            bought * 46_855.68 <= 100.0,
+            "a fill never spends more than the cash: {bought}"
+        );
+        assert!(
+            (bought + 1e-8) * 46_855.68 > 100.0,
+            "one more step would not have fitted: {bought}"
+        );
+        assert!(sim.cash() >= 0.0 && sim.cash() < 1.0, "{}", sim.cash());
+        assert_eq!(sim.orders()[0].state, OrderState::PartiallyFilled);
+        assert!(
+            (sim.orders()[0].unfilled_quantity() - (1.0 - bought)).abs() < 1e-12,
+            "{:?}",
+            sim.orders()[0]
+        );
+    }
+
+    #[test]
+    fn an_unlisted_instrument_still_buys_no_coin() {
+        let sim = book(SimConfig::frictionless(Some("EUR".into())), 100.0);
+        sim.submit(&btc(1.0, 46_855.68)).unwrap();
+        assert!(
+            sim.push_bar(&bar("BTCEUR", 3, 46_855.68, 47_000.0, 46_800.0, 46_900.0))
+                .is_empty(),
+            "whole-unit sizing floors a fraction of a coin to nothing"
+        );
+        assert_eq!(sim.orders()[0].state, OrderState::Pending);
+        assert_eq!(sim.cash(), 100.0);
+    }
+
+    #[test]
+    fn a_coarser_fractional_step_floors_harder_and_never_up() {
+        for (step, expected) in [(1e-8, 0.00213421), (0.001, 0.002), (0.01, 0.0)] {
+            let config = SimConfig {
+                fractional_instruments: vec!["BTCEUR".to_string()],
+                fractional_quantity_step: Some(step),
+                ..SimConfig::frictionless(Some("EUR".into()))
+            };
+            let sim = book(config, 100.0);
+            sim.submit(&btc(5.0, 46_855.68)).unwrap();
+            let fills = sim.push_bar(&bar("BTCEUR", 3, 46_855.68, 47_000.0, 46_800.0, 46_900.0));
+            if expected <= 0.0 {
+                assert!(
+                    fills.is_empty(),
+                    "100 EUR affords no whole {step} block at 46,855.68"
+                );
+                assert_eq!(sim.orders()[0].state, OrderState::Pending);
+                assert_eq!(sim.cash(), 100.0);
+            } else {
+                assert_eq!(fills.len(), 1, "step {step}");
+                assert!(
+                    (fills[0].quantity - expected).abs() < 1e-12,
+                    "step {step} gave {}",
+                    fills[0].quantity
+                );
+                assert!(
+                    fills[0].quantity * 46_855.68 <= 100.0,
+                    "step {step} spent more than the cash"
+                );
+            }
+        }
+    }
+
+    fn btc(quantity: f64, limit: f64) -> OrderRequest {
+        OrderRequest::limit(
+            "cid-btc",
+            "BTCEUR",
+            Side::Buy,
+            quantity,
+            limit,
+            TimeValidity::Day,
+            "EUR",
+            at(2),
+        )
+    }
+
+    #[test]
     fn buy_costs_are_commission_plus_half_spread_plus_slippage() {
         let config = SimConfig {
             commission_per_order: 1.0,
             spread_bps: 100.0,
             slippage_bps: 50.0,
             fx_fee_bps: 0.0,
+            fee_bps: 0.0,
             base_currency: Some("EUR".into()),
+            fractional_instruments: Vec::new(),
+            fractional_quantity_step: None,
         };
         let sim = book(config, 1_000.0);
         sim.submit(&order(Side::Buy, 2.0, 10.0)).unwrap();
@@ -675,6 +939,82 @@ mod tests {
     }
 
     #[test]
+    fn a_percentage_fee_is_taken_on_both_sides_of_a_round_trip() {
+        let config = SimConfig {
+            commission_per_order: 1.0,
+            fee_bps: 100.0,
+            ..SimConfig::frictionless(Some("EUR".into()))
+        };
+        let sim = book(config, 1_000.0);
+        sim.submit(&order(Side::Buy, 10.0, 10.0)).unwrap();
+        let buys = sim.push_bar(&bar("VWCEd_EQ", 2, 10.0, 10.5, 9.9, 10.2));
+        assert_eq!(buys.len(), 1);
+        let buy = &buys[0];
+        assert!((buy.price - 10.0).abs() < 1e-12, "{}", buy.price);
+        // 100 notional at 1%, charged on top of the flat per-order commission.
+        assert!((buy.commission - 2.0).abs() < 1e-9, "{buy:?}");
+        assert!(
+            (sim.cash() - (1_000.0 - 100.0 - 1.0 - 1.0)).abs() < 1e-9,
+            "{}",
+            sim.cash()
+        );
+
+        sim.submit(&OrderRequest::limit(
+            "cid-2",
+            "VWCEd_EQ",
+            Side::Sell,
+            10.0,
+            10.0,
+            TimeValidity::Day,
+            "EUR",
+            at(2),
+        ))
+        .unwrap();
+        let sells = sim.push_bar(&bar("VWCEd_EQ", 3, 10.5, 11.0, 10.2, 10.8));
+        assert_eq!(sells.len(), 1);
+        let sell = &sells[0];
+        assert!((sell.price - 10.5).abs() < 1e-12, "{}", sell.price);
+        assert!((sell.commission - 2.05).abs() < 1e-9, "{sell:?}");
+        assert!(
+            (sim.cash() - (898.0 + 105.0 - 1.0 - 1.05)).abs() < 1e-9,
+            "{}",
+            sim.cash()
+        );
+
+        let costs = sim.costs();
+        assert!((costs.commission - 2.0).abs() < 1e-9, "{costs:?}");
+        assert!((costs.fee - 2.05).abs() < 1e-9, "{costs:?}");
+        assert!((costs.total() - 4.05).abs() < 1e-9, "{costs:?}");
+    }
+
+    #[test]
+    fn a_fee_is_counted_before_the_cash_is_spent() {
+        let config = SimConfig {
+            fee_bps: 200.0,
+            ..SimConfig::frictionless(Some("EUR".into()))
+        };
+        // 101 EUR buys 9 units at 10.0 once the 2% toll is priced in, not 10.
+        let sim = book(config, 101.0);
+        sim.submit(&order(Side::Buy, 10.0, 10.0)).unwrap();
+        let fills = sim.push_bar(&bar("VWCEd_EQ", 2, 10.0, 10.5, 9.9, 10.2));
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].quantity, 9.0, "{:?}", fills[0]);
+        assert!((sim.cash() - 9.2).abs() < 1e-9, "{}", sim.cash());
+        assert_eq!(sim.orders()[0].state, OrderState::PartiallyFilled);
+    }
+
+    #[test]
+    fn the_fee_defaults_to_zero_and_a_zero_fee_changes_nothing() {
+        assert_eq!(SimConfig::default().fee_bps, 0.0, "no invented venue fee");
+        let sim = book(SimConfig::frictionless(Some("EUR".into())), 1_000.0);
+        sim.submit(&order(Side::Buy, 2.0, 10.0)).unwrap();
+        let fills = sim.push_bar(&bar("VWCEd_EQ", 2, 10.0, 10.5, 9.9, 10.2));
+        assert_eq!(fills[0].commission, 0.0);
+        assert_eq!(sim.costs().fee, 0.0);
+        assert_eq!(sim.costs().total(), 0.0);
+    }
+
+    #[test]
     fn a_deeper_open_improves_a_buy_and_a_higher_open_improves_a_sell() {
         let sim = book(SimConfig::frictionless(Some("EUR".into())), 1_000.0);
         sim.submit(&order(Side::Buy, 1.0, 10.0)).unwrap();
@@ -698,7 +1038,7 @@ mod tests {
             ..SimConfig::frictionless(Some("EUR".into()))
         };
         let sim = book(config, 100.0);
-        sim.submit(&order(Side::Buy, 10.0, 10.0)).unwrap();
+        sim.submit(&gtc_order(Side::Buy, 10.0, 10.0)).unwrap();
         let fills = sim.push_bar(&bar("VWCEd_EQ", 2, 10.0, 10.5, 9.9, 10.2));
         assert_eq!(fills.len(), 1);
         assert_eq!(fills[0].quantity, 9.0, "(100 - 1) / 10 = 9 units");
@@ -717,14 +1057,14 @@ mod tests {
     #[tokio::test]
     async fn sells_are_capped_by_the_holding_and_never_go_short() {
         let sim = book(SimConfig::frictionless(Some("EUR".into())), 1_000.0);
-        sim.submit(&order(Side::Sell, 3.0, 12.0)).unwrap();
+        sim.submit(&gtc_order(Side::Sell, 3.0, 12.0)).unwrap();
         assert!(sim
             .push_bar(&bar("VWCEd_EQ", 2, 12.0, 12.5, 11.5, 12.2))
             .is_empty());
         assert_eq!(sim.orders()[0].state, OrderState::Pending);
         assert!(sim.positions().await.unwrap().is_empty());
 
-        sim.submit(&order(Side::Buy, 2.0, 12.0)).unwrap();
+        sim.submit(&gtc_order(Side::Buy, 2.0, 12.0)).unwrap();
         sim.push_bar(&bar("VWCEd_EQ", 3, 12.0, 12.5, 11.5, 12.2));
         assert_eq!(sim.positions().await.unwrap()[0].quantity, 2.0);
 

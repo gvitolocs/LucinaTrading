@@ -83,6 +83,13 @@ pub struct CapitalPolicy {
     /// Separate, deliberate owner decision required before any LIVE order.
     pub live_authorized: bool,
     pub authorized_instruments: Vec<String>,
+    /// Instruments that may be bought in fractions, e.g. `["BTCEUR"]`. A 100 EUR
+    /// budget buys no whole bitcoin, so without an entry here the sizing floors
+    /// to zero and the instrument is untradeable (LTSIM-02). Every instrument
+    /// missing from this list keeps whole-unit sizing.
+    pub fractional_instruments: Vec<String>,
+    /// Quantity step a fractional instrument is rounded down to. Defaults to 1e-8.
+    pub fractional_quantity_step: Option<f64>,
     /// Optional instrument -> sector map backing `maximum_sector_exposure`.
     /// Instruments missing from the map are exempt from the sector limit.
     pub sector_map: std::collections::HashMap<String, String>,
@@ -145,6 +152,22 @@ impl CapitalPolicy {
             .any(|instrument| instrument.trim().eq_ignore_ascii_case(trimmed))
     }
 
+    /// Smallest quantity `symbol` is traded in: the fractional step where the
+    /// owner declared one, one whole unit everywhere else.
+    pub fn quantity_step(&self, symbol: &str) -> f64 {
+        instrument_quantity_step(
+            &self.fractional_instruments,
+            self.fractional_quantity_step,
+            symbol,
+        )
+    }
+
+    /// Round a computed quantity down to `symbol`'s step (LTSIM-02). A 100 EUR
+    /// budget buys a fraction of a bitcoin and no part of a fund unit.
+    pub fn floor_quantity(&self, symbol: &str, raw: f64) -> f64 {
+        floor_to_step(raw, self.quantity_step(symbol))
+    }
+
     /// Sector of an instrument, when the owner mapped it.
     pub fn sector_of(&self, symbol: &str) -> Option<&str> {
         self.sector_map
@@ -157,6 +180,60 @@ impl CapitalPolicy {
             })
             .map(String::as_str)
     }
+}
+
+/// Default quantity step for an instrument the owner declared fractional.
+pub const DEFAULT_FRACTIONAL_QUANTITY_STEP: f64 = 1e-8;
+
+/// The step a policy actually offers: an unusable value never reaches sizing.
+fn sane_step(step: Option<f64>) -> f64 {
+    match step {
+        Some(step) if step.is_finite() && step > 0.0 => step,
+        _ => DEFAULT_FRACTIONAL_QUANTITY_STEP,
+    }
+}
+
+/// Smallest tradable quantity of `symbol`: the configured step for an instrument
+/// the owner declared fractional, one whole unit for anything else.
+///
+/// Keys are matched ignoring case and separator, because the same listing is
+/// `BTCEUR` in a policy and `BTC-EUR` at the venue.
+pub fn instrument_quantity_step(fractional: &[String], step: Option<f64>, symbol: &str) -> f64 {
+    let wanted = instrument_key(symbol);
+    let is_fractional = !wanted.is_empty()
+        && fractional
+            .iter()
+            .map(|instrument| instrument_key(instrument))
+            .any(|listed| listed == wanted);
+    if is_fractional {
+        sane_step(step)
+    } else {
+        1.0
+    }
+}
+
+fn instrument_key(symbol: &str) -> String {
+    symbol
+        .trim()
+        .chars()
+        .filter(|ch| *ch != '-' && *ch != '_')
+        .flat_map(char::to_uppercase)
+        .collect()
+}
+
+/// Round `raw` down to a whole multiple of `step`, never up.
+///
+/// Every sizing site shares this helper, so a budget can never buy a quantity the
+/// venue would reject. `step` 1.0 is whole-unit sizing: the behaviour a fund share
+/// has always had.
+pub fn floor_to_step(raw: f64, step: f64) -> f64 {
+    if !raw.is_finite() || raw <= 0.0 {
+        return 0.0;
+    }
+    if !step.is_finite() || step <= 0.0 {
+        return raw.floor();
+    }
+    (raw / step).floor() * step
 }
 
 /// Outcome of a risk evaluation. Rejections carry every rule that fired, in a
@@ -242,6 +319,13 @@ impl RiskEngine {
         if let Some(frequency) = self.policy.maximum_order_frequency_per_day {
             if frequency == 0 {
                 errors.push("maximum_order_frequency_per_day = 0 blocks every order".to_string());
+            }
+        }
+        if let Some(step) = self.policy.fractional_quantity_step {
+            if !step.is_finite() || step <= 0.0 || step > 1.0 {
+                errors.push(format!(
+                    "fractional_quantity_step = {step} must be a finite positive step no larger than 1"
+                ));
             }
         }
 
@@ -504,6 +588,8 @@ mod tests {
                 "SAPd_EQ".to_string(),
                 "ASMLa_EQ".to_string(),
             ],
+            fractional_instruments: Vec::new(),
+            fractional_quantity_step: None,
             sector_map: HashMap::from([
                 ("VWCEd_EQ".to_string(), "global-equities".to_string()),
                 ("SAPd_EQ".to_string(), "software".to_string()),
@@ -1351,5 +1437,84 @@ VWCEd_EQ = "global-equities"
         assert!(!ShutdownPolicy::HoldExisting.cancels_open_orders());
         assert!(ShutdownPolicy::CancelOpenOrdersAndHold.cancels_open_orders());
         assert!(ShutdownPolicy::FlattenOnNextSession.cancels_open_orders());
+    }
+
+    #[test]
+    fn a_fractional_instrument_is_sized_in_steps_and_everything_else_in_units() {
+        // LTSIM-02: 100 EUR at 46,855.68 buys no whole bitcoin, so the order was
+        // rejected as "buys nothing" instead of buying a fraction of one.
+        let mut policy = base_policy();
+        assert_eq!(policy.quantity_step("VWCEd_EQ"), 1.0, "whole units");
+        assert_eq!(policy.floor_quantity("VWCEd_EQ", 9.99), 9.0);
+        assert_eq!(policy.floor_quantity("VWCEd_EQ", 100.0 / 46_855.68), 0.0);
+
+        policy.fractional_instruments = vec!["BTCEUR".to_string()];
+        assert_eq!(
+            policy.quantity_step("btceur"),
+            DEFAULT_FRACTIONAL_QUANTITY_STEP,
+            "matched ignoring case"
+        );
+        assert_eq!(
+            policy.quantity_step("BTC-EUR"),
+            DEFAULT_FRACTIONAL_QUANTITY_STEP,
+            "matched ignoring the venue separator"
+        );
+        let bought = policy.floor_quantity("BTCEUR", 100.0 / 46_855.68);
+        assert!((bought - 0.00213421).abs() < 1e-11, "{bought}");
+        assert!(
+            bought * 46_855.68 <= 100.0,
+            "rounding down never spends more than the budget"
+        );
+        assert!(
+            (bought + DEFAULT_FRACTIONAL_QUANTITY_STEP) * 46_855.68 > 100.0,
+            "and never leaves a whole step of budget unused"
+        );
+        assert_eq!(policy.floor_quantity("BTCEUR", 0.0), 0.0);
+        assert_eq!(policy.floor_quantity("BTCEUR", -3.0), 0.0);
+        assert_eq!(policy.floor_quantity("BTCEUR", f64::NAN), 0.0);
+        assert_eq!(policy.floor_quantity("BTCEUR", f64::INFINITY), 0.0);
+
+        policy.fractional_quantity_step = Some(0.001);
+        assert!((policy.floor_quantity("BTCEUR", 2.3456) - 2.345).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_policy_written_before_fractional_sizing_still_parses_and_buy_units() {
+        let policy = CapitalPolicy::from_toml(
+            r#"
+base_currency = "EUR"
+experimental_capital = 1000.0
+authorized_instruments = ["BTCEUR"]
+"#,
+        )
+        .expect("the old keys are still a complete policy");
+        assert_eq!(policy.quantity_step("BTCEUR"), 1.0);
+        assert!(policy.fractional_instruments.is_empty());
+        assert_eq!(policy.fractional_quantity_step, None);
+    }
+
+    #[test]
+    fn an_impossible_fractional_step_is_refused() {
+        let mut policy = base_policy();
+        policy.fractional_instruments = vec!["BTCEUR".to_string()];
+        for step in [0.0, -1.0, f64::NAN, f64::INFINITY, 2.0] {
+            policy.fractional_quantity_step = Some(step);
+            let errors = RiskEngine::new(policy.clone())
+                .validate_for_mode(ExecutionMode::Paper)
+                .expect_err("{step} cannot be a quantity step");
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.contains("fractional_quantity_step")),
+                "{errors:?}"
+            );
+        }
+        policy.fractional_quantity_step = Some(DEFAULT_FRACTIONAL_QUANTITY_STEP);
+        assert!(RiskEngine::new(policy.clone())
+            .validate_for_mode(ExecutionMode::Paper)
+            .is_ok());
+        // The step is sizing, not a risk limit: LIVE still asks for the eight
+        // monetary parameters and nothing more.
+        assert_eq!(policy.numeric_limits().len(), 8);
     }
 }
