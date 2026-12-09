@@ -1667,6 +1667,54 @@ mod tests {
     }
 
     #[test]
+    fn a_day_entry_order_that_missed_its_session_is_expired_not_filled() {
+        // LTSIM-01, in the shape the archive reported: an entry order whose limit
+        // was never reached during its session, then crossed much later.
+        let mut closes = vec![100.0; 26];
+        closes.push(90.0);
+        closes.extend(vec![115.0; 4]);
+        closes.extend(vec![85.0; 4]);
+        let outcome = run_with(&closes, 10_000.0, 10_000.0);
+
+        let entry = outcome
+            .orders
+            .iter()
+            .find(|order| order.created_at == at(27, 8))
+            .expect("the 90.0 close signals an entry");
+        assert_eq!(entry.side, Side::Buy);
+        assert_eq!(
+            entry.state,
+            OrderState::Cancelled,
+            "its session passed without a fill: {entry:?}"
+        );
+        assert_eq!(
+            entry.status_message.as_deref(),
+            Some("validity day passed"),
+            "{entry:?}"
+        );
+        assert!(
+            outcome
+                .fills
+                .iter()
+                .all(|fill| fill.order_id != entry.order_id),
+            "the 90.0 limit must not be filled by a later day: {:?}",
+            outcome.fills
+        );
+        assert!(
+            outcome
+                .fills
+                .iter()
+                .all(|fill| fill.price < 90.0 || fill.price > 100.0),
+            "no fill may sit at the expired limit: {:?}",
+            outcome.fills
+        );
+        assert!(
+            !outcome.fills.is_empty(),
+            "later sessions still trade on their own orders"
+        );
+    }
+
+    #[test]
     fn the_stop_loss_exit_is_recorded_as_a_loss() {
         let mut closes = vec![100.0; 26];
         closes.extend([91.0, 80.0, 70.0, 69.0]);

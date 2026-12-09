@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 use lucina_trading_core::{
@@ -91,6 +91,9 @@ struct SimState {
     positions: BTreeMap<String, SimPosition>,
     last_prices: BTreeMap<String, f64>,
     last_timestamps: BTreeMap<String, DateTime<Utc>>,
+    /// Session day each working order was first exposed to, so `TimeValidity::Day`
+    /// can end with that session instead of resting forever.
+    working_days: BTreeMap<String, NaiveDate>,
     bars_applied: usize,
     realised_pnl: f64,
     costs: SimCosts,
@@ -123,6 +126,7 @@ impl SimBroker {
                 positions: BTreeMap::new(),
                 last_prices: BTreeMap::new(),
                 last_timestamps: BTreeMap::new(),
+                working_days: BTreeMap::new(),
                 bars_applied: 0,
                 realised_pnl: 0.0,
                 costs: SimCosts::default(),
@@ -136,8 +140,8 @@ impl SimBroker {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Advance the simulated market by one bar: record the close, then try to
-    /// fill every resting order inside the bar's range.
+    /// Advance the simulated market by one bar: end the day of every order whose
+    /// session is over, then try to fill the rest inside the bar's range.
     pub fn push_bar(&self, bar: &Bar) -> Vec<Fill> {
         self.apply_bar(bar, true)
     }
@@ -151,6 +155,7 @@ impl SimBroker {
         if counted {
             state.bars_applied += 1;
         }
+        expire_day_orders(&mut state, bar);
 
         let mut produced = Vec::new();
         for index in 0..state.orders.len() {
@@ -370,6 +375,42 @@ impl SimBroker {
 impl Default for SimBroker {
     fn default() -> Self {
         Self::new(SimConfig::default(), 1_000.0).expect("1000 is a valid capital")
+    }
+}
+
+/// Enforce `TimeValidity::Day` against the bar stream.
+///
+/// A day order is worked for one session: the first bar it can be challenged on,
+/// which is the bar *after* the one that produced the signal since this venue never
+/// trades the signal bar itself. The next bar ends that session, so an unfilled
+/// remainder is cancelled rather than resting for the rest of the archive.
+fn expire_day_orders(state: &mut SimState, bar: &Bar) {
+    let day = bar.timestamp.date_naive();
+    let mut stale = Vec::new();
+    for (index, order) in state.orders.iter().enumerate() {
+        if order.state.is_terminal()
+            || order.symbol != bar.symbol
+            || !matches!(order.time_validity, TimeValidity::Day)
+        {
+            continue;
+        }
+        if day < order.created_at.date_naive() {
+            // The market clock has not reached this order yet.
+            continue;
+        }
+        match state.working_days.get(&order.order_id).copied() {
+            None => {
+                state.working_days.insert(order.order_id.clone(), day);
+            }
+            Some(session) if session < day => stale.push(index),
+            Some(_) => {}
+        }
+    }
+    for index in stale {
+        let order = &mut state.orders[index];
+        order.state = OrderState::Cancelled;
+        order.status_message = Some("validity day passed".to_string());
+        order.updated_at = bar.timestamp;
     }
 }
 
@@ -638,6 +679,88 @@ mod tests {
         assert!(sim.fills().is_empty());
         assert_eq!(sim.orders()[0].state, OrderState::Pending);
         assert_eq!(sim.open_orders().await.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_day_order_expires_when_its_session_ends() {
+        // LTSIM-01: a limit that was never reached during its day must not fill
+        // on a later one, however far the market moves into it afterwards.
+        let sim = book(SimConfig::frictionless(Some("EUR".into())), 1_000.0);
+        sim.push_bar(&bar("VWCEd_EQ", 2, 10.0, 10.4, 9.8, 10.1));
+        sim.submit(&order(Side::Buy, 2.0, 8.0)).unwrap();
+
+        assert!(
+            sim.push_bar(&bar("VWCEd_EQ", 3, 10.0, 10.4, 9.8, 10.1))
+                .is_empty(),
+            "the session bar never reaches the limit"
+        );
+        assert_eq!(sim.orders()[0].state, OrderState::Pending);
+
+        assert!(
+            sim.push_bar(&bar("VWCEd_EQ", 4, 7.0, 7.4, 6.8, 7.1))
+                .is_empty(),
+            "a new day ends the order instead of filling it"
+        );
+        assert_eq!(sim.orders()[0].state, OrderState::Cancelled);
+        assert_eq!(
+            sim.orders()[0].status_message.as_deref(),
+            Some("validity day passed")
+        );
+        assert_eq!(sim.orders()[0].unfilled_quantity(), 2.0);
+        assert!(sim.fills().is_empty());
+        assert_eq!(sim.cash(), 1_000.0);
+        assert!(
+            sim.orders().iter().all(|order| order.state.is_terminal()),
+            "nothing is left working"
+        );
+    }
+
+    #[test]
+    fn a_partial_day_order_leaves_no_working_remainder() {
+        // LTSIM-01, the shape the backtest hit: one unit filled, the rest left
+        // working for two years.
+        let config = SimConfig {
+            commission_per_order: 1.0,
+            ..SimConfig::frictionless(Some("EUR".into()))
+        };
+        let sim = book(config, 100.0);
+        sim.push_bar(&bar("VWCEd_EQ", 2, 10.0, 10.5, 9.9, 10.2));
+        sim.submit(&order(Side::Buy, 10.0, 10.0)).unwrap();
+
+        let fills = sim.push_bar(&bar("VWCEd_EQ", 3, 10.0, 10.5, 9.9, 10.2));
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].quantity, 9.0, "only nine units are affordable");
+        assert_eq!(sim.orders()[0].state, OrderState::PartiallyFilled);
+
+        assert!(
+            sim.push_bar(&bar("VWCEd_EQ", 4, 9.0, 9.5, 8.9, 9.2))
+                .is_empty(),
+            "the tenth unit is cancelled with its day, not carried into the next"
+        );
+        assert_eq!(sim.orders()[0].state, OrderState::Cancelled);
+        assert_eq!(sim.orders()[0].filled_quantity, 9.0, "the fill is kept");
+        assert_eq!(sim.orders()[0].unfilled_quantity(), 1.0);
+        assert_eq!(sim.fills().len(), 1);
+    }
+
+    #[test]
+    fn a_gtc_order_stays_working_after_its_day() {
+        let sim = book(SimConfig::frictionless(Some("EUR".into())), 1_000.0);
+        let request = OrderRequest {
+            time_validity: TimeValidity::Gtc,
+            ..order(Side::Buy, 2.0, 8.0)
+        };
+        sim.push_bar(&bar("VWCEd_EQ", 2, 10.0, 10.4, 9.8, 10.1));
+        sim.submit(&request).unwrap();
+
+        assert!(sim
+            .push_bar(&bar("VWCEd_EQ", 3, 10.0, 10.4, 9.8, 10.1))
+            .is_empty());
+        assert_eq!(sim.orders()[0].state, OrderState::Pending);
+
+        let fills = sim.push_bar(&bar("VWCEd_EQ", 9, 7.0, 7.4, 6.8, 7.1));
+        assert_eq!(fills.len(), 1, "good until filled or cancelled");
+        assert_eq!(fills[0].quantity, 2.0);
     }
 
     #[test]
