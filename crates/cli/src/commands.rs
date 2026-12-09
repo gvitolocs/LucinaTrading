@@ -914,6 +914,207 @@ fn journalise_backtest(
 }
 
 // ---------------------------------------------------------------------------
+// hold-check
+// ---------------------------------------------------------------------------
+
+/// Everything `hold-check` needs, already parsed from the command line.
+#[derive(Debug, Clone)]
+pub struct HoldCheckRun {
+    pub symbol: String,
+    pub policy_path: PathBuf,
+    /// Price the position was opened at, in the instrument's listing currency.
+    pub entry_price: f64,
+    pub quantity: f64,
+    pub entry_date: NaiveDate,
+    pub profile: BnfProfile,
+    pub paths: Paths,
+}
+
+/// Answer the only question an open position poses: do the rules still want it.
+///
+/// Read-only by construction — the archive is the only thing read here, no broker is
+/// built, no candidate is assembled and the journal is never opened.
+pub fn hold_check(run: &HoldCheckRun) -> Result<Rendered> {
+    let policy = CapitalPolicy::load(&run.policy_path)
+        .with_context(|| format!("cannot load policy {}", run.policy_path.display()))?;
+    if !run.entry_price.is_finite() || run.entry_price <= 0.0 {
+        return Err(anyhow!("--entry-price must be a positive finite price"));
+    }
+    if !run.quantity.is_finite() || run.quantity <= 0.0 {
+        return Err(anyhow!(
+            "--quantity must be a positive finite number of units"
+        ));
+    }
+
+    let book = run.paths.mybook();
+    let bars = book
+        .load_bars(&run.symbol)
+        .with_context(|| format!("cannot read archived bars for {} from MyBook", run.symbol))?;
+    if bars.is_empty() {
+        return Err(anyhow!(
+            "no archived bars for {symbol} — run `ingest-csv --symbol {symbol} --input <csv>` first",
+            symbol = run.symbol
+        ));
+    }
+    let index = bars
+        .iter()
+        .position(|bar| bar.timestamp.date_naive() >= run.entry_date)
+        .ok_or_else(|| {
+            anyhow!(
+                "the archive for {} ends {}, before the entry date {}",
+                run.symbol,
+                bars.last()
+                    .map_or(String::new(), |bar| bar.timestamp.date_naive().to_string()),
+                run.entry_date,
+            )
+        })?;
+    let last = bars.len() - 1;
+    let bar = &bars[last];
+    let holding = Holding {
+        quantity: run.quantity,
+        average_price: run.entry_price,
+        opened_at_index: index,
+    };
+
+    let strategy = BnfStrategy::for_profile(run.profile);
+    let params = strategy.params();
+    let signal = strategy
+        .signal(&bars, last, Some(&holding))
+        .ok_or_else(|| {
+            anyhow!(
+                "the {}-bar average needs {} bars and {} has {}",
+                params.sma_window,
+                params.sma_window,
+                run.symbol,
+                bars.len(),
+            )
+        })?;
+    // `signal` only returns once both are measurable.
+    let sma = signal.sma.unwrap_or(bar.close);
+    let divergence = signal.divergence.unwrap_or(0.0);
+
+    let stop = params.protective_stop(&bars[..=last], &holding);
+    let stop_rule = match params.atr_stop_multiple {
+        Some(multiple) => format!("{multiple:.1} x ATR({ATR_WINDOW})"),
+        None => format!("-{:.2}%", params.stop_loss_pct * 100.0),
+    };
+    let closes: Vec<f64> = bars.iter().map(|entry| entry.close).collect();
+    let trend = match params.trend_sma_window {
+        None => "not used by this profile".to_string(),
+        Some(window) => match params.trend_average(&closes, last) {
+            None => format!("the {window}-bar average needs {window} bars"),
+            Some(average) if bar.close > average => {
+                format!("close above the {window}-bar average {average:.4}")
+            }
+            Some(average) => format!("close at or under the {window}-bar average {average:.4}"),
+        },
+    };
+    let currency = bar
+        .currency
+        .as_deref()
+        .or(policy.base_currency())
+        .unwrap_or("EUR");
+    let unrealised = (bar.close - run.entry_price) * run.quantity;
+    let days_held = bar
+        .timestamp
+        .date_naive()
+        .signed_duration_since(run.entry_date)
+        .num_days();
+    let authorized = policy.is_authorized_instrument(&run.symbol);
+    let (verdict, reason, exit_limit) = match signal.action {
+        Action::Exit {
+            reason,
+            limit_price,
+        } => (
+            format!("exit ({reason}) at {limit_price:.4}"),
+            Some(reason.to_string()),
+            Some(limit_price),
+        ),
+        _ => ("hold".to_string(), None, None),
+    };
+
+    let mut out = Rendered::new(
+        "hold-check",
+        json!({
+            "symbol": run.symbol,
+            "policy": run.policy_path,
+            "profile": run.profile.to_string(),
+            "rules": bnf_summary(params),
+            "authorized": authorized,
+            "bars_available": bars.len(),
+            "entry": {
+                "date": run.entry_date.to_string(),
+                "price": run.entry_price,
+                "quantity": run.quantity,
+                "bar_index": index,
+            },
+            "as_of": bar.timestamp,
+            "verdict": verdict,
+            "action": action_name(&signal.action),
+            "exit_reason": reason,
+            "exit_limit_price": exit_limit,
+            "close": bar.close,
+            "currency": currency,
+            "sma": sma,
+            "divergence": divergence,
+            "stop_level": stop,
+            "stop_rule": stop_rule,
+            "stop_breached": bar.close <= stop,
+            "days_held": days_held,
+            "trend_filter": trend,
+            "unrealised_pnl": unrealised,
+            "rationale": signal.rationale,
+        }),
+    );
+    out.line(format!(
+        "{} {} as of {}: {verdict}",
+        run.symbol,
+        currency,
+        bar.timestamp.date_naive()
+    ));
+    out.line(format!(
+        "profile        {} ({})",
+        run.profile,
+        bnf_summary(params)
+    ));
+    out.line(format!("close          {:.4} {}", bar.close, currency));
+    out.line(format!(
+        "average        {:.4} over {} bars, divergence {:.2}%",
+        sma,
+        params.sma_window,
+        divergence * 100.0
+    ));
+    out.line(format!(
+        "stop           {:.4} ({stop_rule}), {}",
+        stop,
+        if bar.close <= stop {
+            "through it"
+        } else {
+            "intact"
+        }
+    ));
+    out.line(format!(
+        "holding        {} since {}, {} days held, entry {:.4}",
+        run.quantity, run.entry_date, days_held, run.entry_price
+    ));
+    out.line(format!(
+        "unrealised     {:+.4} {} at the last close",
+        unrealised, currency
+    ));
+    out.line(format!("trend          {trend}"));
+    out.line(format!("rationale      {}", signal.rationale));
+    if !authorized {
+        out.line(format!(
+            "warning        {} is not in authorized_instruments of {}",
+            run.symbol,
+            run.policy_path.display()
+        ));
+    }
+    out.line("note           read-only: no order placed or prepared, no network, no journal write");
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
 // paper-check
 // ---------------------------------------------------------------------------
 

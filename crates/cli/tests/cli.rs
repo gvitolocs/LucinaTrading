@@ -600,6 +600,343 @@ fn an_unknown_profile_is_refused_by_name() {
     assert!(err.contains("baseline") && err.contains("crypto"), "{err}");
 }
 
+// ---------------------------------------------------------------------------
+// hold-check
+// ---------------------------------------------------------------------------
+
+/// Thirty daily bars 2026-01-01..2026-01-30: ten at 100.0, one at 90.0, then a
+/// one-point-a-day slide to 71.0. Each bar is 2.4 wide (open +0.4, high +1.2, low
+/// -1.2) except the 10-point gap, whose true range is 11.2.
+fn slide_fixture(dir: &Path) -> (String, String) {
+    let mybook = dir.join("mybook");
+    std::fs::create_dir_all(&mybook).unwrap();
+    let mut rows = String::from("date,open,high,low,close,volume\n");
+    let base = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    for index in 0..30 {
+        let close = if index < 10 {
+            100.0
+        } else {
+            100.0 - index as f64
+        };
+        rows.push_str(&format!(
+            "{},{o:.2},{h:.2},{l:.2},{close:.2},900000\n",
+            (base + chrono::Duration::days(index)).format("%Y-%m-%d"),
+            o = close + 0.4,
+            h = close + 1.2,
+            l = close - 1.2,
+        ));
+    }
+    let csv = write(dir, "slide.csv", &rows);
+    let mybook = mybook.to_string_lossy().into_owned();
+    let (out, err, ok) = stdout(
+        dir,
+        &[
+            "ingest-csv",
+            "--symbol",
+            "SLD_EQ",
+            "--input",
+            &csv,
+            "--currency",
+            "EUR",
+            "--mybook",
+            &mybook,
+        ],
+    );
+    assert!(ok, "{err}");
+    assert!(out.contains("30 now stored"), "{out}");
+    (mybook, funded_policy(dir))
+}
+
+/// `hold-check` answers the one question an open position poses, from the archive
+/// alone: no journal, no broker, no network.
+#[test]
+fn hold_check_reports_the_verdict_for_a_held_position() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (mybook, policy) = slide_fixture(dir.path());
+    let ask = |json: bool, extra: &[&str]| -> (String, String, bool) {
+        let mut args: Vec<&str> = Vec::new();
+        if json {
+            args.push("--json");
+        }
+        args.extend([
+            "hold-check",
+            "--symbol",
+            "SLD_EQ",
+            "--policy",
+            &policy,
+            "--mybook",
+            &mybook,
+        ]);
+        args.extend(extra);
+        let output = invoke(dir.path(), &args);
+        (
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+            output.status.success(),
+        )
+    };
+
+    // Bought on day 10 at 100.0: the 7% stop is 93.0 and the last close is 71.0.
+    let (out, err, ok) = ask(
+        true,
+        &[
+            "--entry-price",
+            "100.0",
+            "--quantity",
+            "2.0",
+            "--entry-date",
+            "2026-01-10",
+        ],
+    );
+    assert!(ok, "{err}");
+    let value: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+    assert_eq!(value["command"], "hold-check");
+    assert_eq!(value["verdict"], "exit (stop-loss) at 71.0000");
+    assert_eq!(value["exit_reason"], "stop-loss");
+    assert_eq!(value["close"], 71.0);
+    assert_eq!(value["currency"], "EUR");
+    assert_eq!(value["stop_level"], 93.0, "100.0 less the 7% stop");
+    assert_eq!(value["stop_breached"], true);
+    assert_eq!(value["days_held"], 20, "2026-01-10 to 2026-01-30");
+    assert_eq!(value["entry"]["bar_index"], 9);
+    assert_eq!(value["unrealised_pnl"], -58.0, "(71 - 100) * 2");
+    assert_eq!(value["trend_filter"], "not used by this profile");
+    // The fixture policy authorizes the equity universe only, and a read-only
+    // verdict says so instead of refusing to answer.
+    assert_eq!(value["authorized"], false);
+    assert!(
+        value["rationale"].as_str().unwrap().contains("stop"),
+        "{value}"
+    );
+    // Nothing about a read-only question may touch the audit trail.
+    assert!(
+        !dir.path().join("lucina-journal.db").exists(),
+        "hold-check must not open a journal"
+    );
+
+    let (text, err, ok) = ask(
+        false,
+        &[
+            "--entry-price",
+            "100.0",
+            "--quantity",
+            "2.0",
+            "--entry-date",
+            "2026-01-10",
+        ],
+    );
+    assert!(ok, "{err}");
+    assert!(text.contains("exit (stop-loss)"), "{text}");
+    for label in [
+        "close",
+        "average",
+        "stop",
+        "holding",
+        "unrealised",
+        "trend",
+        "rationale",
+    ] {
+        assert!(
+            text.lines().any(|line| line.starts_with(label)),
+            "no {label} line in\n{text}"
+        );
+    }
+    assert!(text.contains("read-only"), "{text}");
+    let warning = text
+        .lines()
+        .find(|line| line.starts_with("warning"))
+        .unwrap_or_else(|| panic!("an unauthorized symbol must be flagged:\n{text}"));
+    assert!(warning.contains("SLD_EQ"), "{warning}");
+    assert!(
+        !text.contains("order submitted") && !text.contains("candidate"),
+        "a verdict is not an order: {text}"
+    );
+
+    // Bought on day 29 at 75.0: the stop 69.75 is still intact, one bar into a
+    // ten-bar horizon, so the rules still want the position.
+    let (out, err, ok) = ask(
+        true,
+        &[
+            "--entry-price",
+            "75.0",
+            "--quantity",
+            "2.0",
+            "--entry-date",
+            "2026-01-29",
+        ],
+    );
+    assert!(ok, "{err}");
+    let held: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+    assert_eq!(held["verdict"], "hold");
+    assert_eq!(held["action"], "nothing");
+    assert_eq!(held["exit_reason"], serde_json::Value::Null);
+    assert_eq!(held["stop_level"], 69.75, "75.0 less the 7% stop");
+    assert_eq!(held["stop_breached"], false);
+    assert_eq!(held["days_held"], 1);
+    assert_eq!(held["unrealised_pnl"], -8.0, "(71 - 75) * 2");
+}
+
+/// The crypto profile judges the same holding on volatility-scaled rules, so the
+/// trend gate has to be answered rather than assumed.
+#[test]
+fn hold_check_answers_for_the_crypto_profile_and_refuses_nonsense() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (mybook, policy) = slide_fixture(dir.path());
+    let base = [
+        "hold-check",
+        "--symbol",
+        "SLD_EQ",
+        "--policy",
+        &policy,
+        "--mybook",
+        &mybook,
+        "--entry-price",
+        "76.5",
+        "--quantity",
+        "0.00213420",
+        "--entry-date",
+        "2026-01-29",
+    ];
+
+    let mut crypto: Vec<&str> = vec!["--json"];
+    crypto.extend(base.iter().copied());
+    crypto.extend(["--profile", "crypto"]);
+    let (out, err, ok) = stdout(dir.path(), &crypto);
+    assert!(ok, "{err}");
+    let value: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+    assert_eq!(value["profile"], "crypto");
+    assert!(
+        value["trend_filter"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("the 200-bar average needs 200 bars"),
+        "{value}"
+    );
+    assert!(
+        value["rules"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("3.0 x ATR(14)"),
+        "{value}"
+    );
+    // Every bar from day 15 to day 29 is 2.4 wide, so ATR(14) = 2.4 and the stop is
+    // 76.5 - 7.2 = 69.3: wider than the fixed 7% (71.145) and still above the close.
+    assert!(
+        (value["stop_level"].as_f64().unwrap() - 69.3).abs() < 1e-9,
+        "{value}"
+    );
+    assert_eq!(value["stop_breached"], false);
+    assert_eq!(
+        value["verdict"], "hold",
+        "three average true ranges is a wider stop than seven percent"
+    );
+    assert_eq!(value["entry"]["quantity"], 0.0021342);
+    assert!(
+        !dir.path().join("lucina-journal.db").exists(),
+        "hold-check must not open a journal"
+    );
+
+    // The same holding on the baseline: 76.5 * 0.93 = 71.145 is through the close.
+    let mut flat: Vec<&str> = vec!["--json"];
+    flat.extend(base.iter().copied());
+    let (out, err, ok) = stdout(dir.path(), &flat);
+    assert!(ok, "{err}");
+    let baseline: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+    assert_eq!(baseline["profile"], "baseline");
+    assert!(
+        (baseline["stop_level"].as_f64().unwrap() - 71.145).abs() < 1e-9,
+        "{baseline}"
+    );
+    assert_eq!(baseline["verdict"], "exit (stop-loss) at 71.0000");
+    assert_ne!(
+        baseline["verdict"], value["verdict"],
+        "the profiles must diverge on the same holding"
+    );
+
+    let mut unknown: Vec<&str> = base.iter().copied().collect();
+    unknown.extend(["--profile", "degen"]);
+    let (out, err, ok) = stdout(dir.path(), &unknown);
+    assert!(!ok, "{out}");
+    assert!(err.contains("profile"), "{err}");
+
+    let bad_date = [
+        "hold-check",
+        "--symbol",
+        "SLD_EQ",
+        "--policy",
+        &policy,
+        "--mybook",
+        &mybook,
+        "--entry-price",
+        "100.0",
+        "--quantity",
+        "2.0",
+        "--entry-date",
+        "10-01-2026",
+    ];
+    let (out, err, ok) = stdout(dir.path(), &bad_date);
+    assert!(!ok, "{out}");
+    assert!(err.contains("--entry-date"), "{err}");
+
+    let zero = [
+        "hold-check",
+        "--symbol",
+        "SLD_EQ",
+        "--policy",
+        &policy,
+        "--mybook",
+        &mybook,
+        "--entry-price",
+        "100.0",
+        "--quantity",
+        "0",
+        "--entry-date",
+        "2026-01-10",
+    ];
+    let (out, err, ok) = stdout(dir.path(), &zero);
+    assert!(!ok, "{out}");
+    assert!(err.contains("--quantity"), "{err}");
+
+    // An entry after the last archived bar has no verdict to read.
+    let future = [
+        "hold-check",
+        "--symbol",
+        "SLD_EQ",
+        "--policy",
+        &policy,
+        "--mybook",
+        &mybook,
+        "--entry-price",
+        "100.0",
+        "--quantity",
+        "2.0",
+        "--entry-date",
+        "2026-03-01",
+    ];
+    let (out, err, ok) = stdout(dir.path(), &future);
+    assert!(!ok, "{out}");
+    assert!(err.contains("2026-03-01"), "{err}");
+
+    let missing = [
+        "hold-check",
+        "--symbol",
+        "NOPE_EQ",
+        "--policy",
+        &policy,
+        "--mybook",
+        &mybook,
+        "--entry-price",
+        "100.0",
+        "--quantity",
+        "2.0",
+        "--entry-date",
+        "2026-01-10",
+    ];
+    let (out, err, ok) = stdout(dir.path(), &missing);
+    assert!(!ok, "{out}");
+    assert!(err.contains("no archived bars"), "{err}");
+}
+
 #[test]
 fn a_malformed_csv_is_rejected_with_the_offending_line() {
     let dir = tempfile::TempDir::new().unwrap();
