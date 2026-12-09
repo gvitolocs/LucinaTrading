@@ -16,8 +16,8 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 use lucina_trading_core::{
-    AccountSummary, Bar, ExecutionMode, Fill, OrderRequest, OrderState, OrderStatus, Position,
-    Side, TimeValidity,
+    floor_to_step, instrument_quantity_step, AccountSummary, Bar, ExecutionMode, Fill,
+    OrderRequest, OrderState, OrderStatus, Position, Side, TimeValidity,
 };
 
 use crate::{Broker, BrokerError, Result};
@@ -36,6 +36,11 @@ pub struct SimConfig {
     pub fx_fee_bps: f64,
     /// Account currency. `None` means a single-currency account with no FX fee.
     pub base_currency: Option<String>,
+    /// Instruments this venue trades in fractions, mirroring the policy of the
+    /// same name. Anything else is filled in whole units.
+    pub fractional_instruments: Vec<String>,
+    /// Quantity step for a fractional instrument. Unset means 1e-8.
+    pub fractional_quantity_step: Option<f64>,
 }
 
 impl SimConfig {
@@ -45,6 +50,15 @@ impl SimConfig {
             base_currency,
             ..Self::default()
         }
+    }
+
+    /// Smallest quantity `symbol` can be filled in (LTSIM-02).
+    pub fn quantity_step(&self, symbol: &str) -> f64 {
+        instrument_quantity_step(
+            &self.fractional_instruments,
+            self.fractional_quantity_step,
+            symbol,
+        )
     }
 
     fn fx_fee_applies(&self, currency: &str) -> bool {
@@ -452,7 +466,10 @@ fn try_fill(state: &mut SimState, order_index: usize, bar: &Bar) -> Option<Fill>
     match order.side {
         Side::Buy => {
             let affordable = if unit_cost > 0.0 {
-                ((state.cash - commission) / unit_cost).floor().max(0.0)
+                floor_to_step(
+                    (state.cash - commission) / unit_cost,
+                    state.config.quantity_step(&order.symbol),
+                )
             } else {
                 0.0
             };
@@ -764,6 +781,96 @@ mod tests {
     }
 
     #[test]
+    fn a_fractional_instrument_buys_the_coin_it_could_not_buy_before() {
+        // LTSIM-02: 100 EUR against a 46,855.68 bitcoin buys a fraction of one.
+        let config = SimConfig {
+            fractional_instruments: vec!["BTCEUR".to_string()],
+            ..SimConfig::frictionless(Some("EUR".into()))
+        };
+        let sim = book(config, 100.0);
+        sim.submit(&btc(1.0, 46_855.68)).unwrap();
+
+        let fills = sim.push_bar(&bar("BTCEUR", 3, 46_855.68, 47_000.0, 46_800.0, 46_900.0));
+        assert_eq!(fills.len(), 1, "the dip is bought instead of rejected");
+        let bought = fills[0].quantity;
+        assert!((bought - 0.00213421).abs() < 1e-11, "{bought}");
+        assert!(
+            bought * 46_855.68 <= 100.0,
+            "a fill never spends more than the cash: {bought}"
+        );
+        assert!(
+            (bought + 1e-8) * 46_855.68 > 100.0,
+            "one more step would not have fitted: {bought}"
+        );
+        assert!(sim.cash() >= 0.0 && sim.cash() < 1.0, "{}", sim.cash());
+        assert_eq!(sim.orders()[0].state, OrderState::PartiallyFilled);
+        assert!(
+            (sim.orders()[0].unfilled_quantity() - (1.0 - bought)).abs() < 1e-12,
+            "{:?}",
+            sim.orders()[0]
+        );
+    }
+
+    #[test]
+    fn an_unlisted_instrument_still_buys_no_coin() {
+        let sim = book(SimConfig::frictionless(Some("EUR".into())), 100.0);
+        sim.submit(&btc(1.0, 46_855.68)).unwrap();
+        assert!(
+            sim.push_bar(&bar("BTCEUR", 3, 46_855.68, 47_000.0, 46_800.0, 46_900.0))
+                .is_empty(),
+            "whole-unit sizing floors a fraction of a coin to nothing"
+        );
+        assert_eq!(sim.orders()[0].state, OrderState::Pending);
+        assert_eq!(sim.cash(), 100.0);
+    }
+
+    #[test]
+    fn a_coarser_fractional_step_floors_harder_and_never_up() {
+        for (step, expected) in [(1e-8, 0.00213421), (0.001, 0.002), (0.01, 0.0)] {
+            let config = SimConfig {
+                fractional_instruments: vec!["BTCEUR".to_string()],
+                fractional_quantity_step: Some(step),
+                ..SimConfig::frictionless(Some("EUR".into()))
+            };
+            let sim = book(config, 100.0);
+            sim.submit(&btc(5.0, 46_855.68)).unwrap();
+            let fills = sim.push_bar(&bar("BTCEUR", 3, 46_855.68, 47_000.0, 46_800.0, 46_900.0));
+            if expected <= 0.0 {
+                assert!(
+                    fills.is_empty(),
+                    "100 EUR affords no whole {step} block at 46,855.68"
+                );
+                assert_eq!(sim.orders()[0].state, OrderState::Pending);
+                assert_eq!(sim.cash(), 100.0);
+            } else {
+                assert_eq!(fills.len(), 1, "step {step}");
+                assert!(
+                    (fills[0].quantity - expected).abs() < 1e-12,
+                    "step {step} gave {}",
+                    fills[0].quantity
+                );
+                assert!(
+                    fills[0].quantity * 46_855.68 <= 100.0,
+                    "step {step} spent more than the cash"
+                );
+            }
+        }
+    }
+
+    fn btc(quantity: f64, limit: f64) -> OrderRequest {
+        OrderRequest::limit(
+            "cid-btc",
+            "BTCEUR",
+            Side::Buy,
+            quantity,
+            limit,
+            TimeValidity::Day,
+            "EUR",
+            at(2),
+        )
+    }
+
+    #[test]
     fn buy_costs_are_commission_plus_half_spread_plus_slippage() {
         let config = SimConfig {
             commission_per_order: 1.0,
@@ -771,6 +878,8 @@ mod tests {
             slippage_bps: 50.0,
             fx_fee_bps: 0.0,
             base_currency: Some("EUR".into()),
+            fractional_instruments: Vec::new(),
+            fractional_quantity_step: None,
         };
         let sim = book(config, 1_000.0);
         sim.submit(&order(Side::Buy, 2.0, 10.0)).unwrap();

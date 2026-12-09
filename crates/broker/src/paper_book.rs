@@ -797,6 +797,8 @@ mod tests {
             slippage_bps: 0.0,
             fx_fee_bps: 0.0,
             base_currency: Some("EUR".to_string()),
+            fractional_instruments: Vec::new(),
+            fractional_quantity_step: None,
         }
     }
 

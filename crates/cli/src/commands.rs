@@ -686,6 +686,8 @@ pub fn backtest(run: &BacktestRun) -> Result<Rendered> {
             slippage_bps: run.costs.slippage_bps,
             fx_fee_bps: run.costs.fx_fee_bps,
             base_currency: Some(base_currency.clone()),
+            fractional_instruments: policy.fractional_instruments.clone(),
+            fractional_quantity_step: policy.fractional_quantity_step,
         },
         spread_bps: run.costs.spread_bps,
         fx_rate_to_base: None,
@@ -1381,7 +1383,9 @@ pub async fn paper_cycle(run: &PaperCycleRun) -> Result<Rendered> {
         .unwrap_or(capital_of(&policy, &summary))
         .min(capital_of(&policy, &summary));
     let quantity = match side {
-        Side::Buy => ((budget - committed).max(0.0) / limit_price).floor(),
+        Side::Buy => {
+            policy.floor_quantity(&run.ticker, (budget - committed).max(0.0) / limit_price)
+        }
         Side::Sell => held.map(|position| position.quantity).unwrap_or(0.0),
     };
 

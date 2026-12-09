@@ -64,6 +64,17 @@ authorized_instruments = [
     "Novo-B_EQ",
 ]
 
+# Instruments the venue trades in fractions. Sizing floors to whole units, so a
+# 100 EUR budget buys no bitcoin at 46,855.68 and the order is rejected as
+# "buys nothing" (LTSIM-02); listing an instrument here lets it buy 0.00213421
+# instead. Keys match ignoring case and separator, so `BTCEUR` covers a
+# `BTC-EUR` market. Every instrument absent here keeps whole-unit sizing.
+# fractional_instruments = ["BTCEUR"]
+
+# Quantity step a listed instrument is rounded down to, floor only, never up.
+# Defaults to 1e-8.
+# fractional_quantity_step = 0.00000001
+
 # Optional ticker -> sector map, used only by `maximum_sector_exposure`.
 # Tickers absent from this map are exempt from the sector limit.
 # [sector_map]
