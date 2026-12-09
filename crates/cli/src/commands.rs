@@ -2707,8 +2707,9 @@ VWCEd_EQ = "global-equities"
         let out = backtest(&run).unwrap();
         let text = out.render(false);
         assert!(text.contains("backtest VWCEd_EQ over 200 bars"), "{text}");
+        // 16 = 8 round trips: unreached DAY exits now expire and are re-placed (LTSIM-01)
         assert!(
-            out.value["report"]["costs"]["commission"].as_f64() == Some(12.0),
+            out.value["report"]["costs"]["commission"].as_f64() == Some(16.0),
             "{}",
             out.value["report"]["costs"]
         );
