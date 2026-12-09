@@ -123,13 +123,17 @@ fn help_lists_the_phase_one_surface_and_no_live_command() {
 #[test]
 fn every_subcommand_documents_its_flags() {
     let dir = tempfile::TempDir::new().unwrap();
-    let cases: [(&str, &[&str]); 8] = [
+    let cases: [(&str, &[&str]); 9] = [
         ("status", &["--policy", "--mybook", "--journal"]),
         ("ingest-csv", &["--symbol", "--input", "--mybook"]),
         ("report", &["--policy", "--mybook", "--journal"]),
         (
             "ingest-eu",
             &["--symbols", "--range", "--map", "--base-url", "--mybook"],
+        ),
+        (
+            "ingest-bitvavo",
+            &["--market", "--symbol", "--days", "--base-url", "--mybook"],
         ),
         (
             "backtest",
@@ -1313,6 +1317,329 @@ async fn ingest_eu_overrides_the_mapping_and_reports_a_partial_run() {
             .any(|url| url.starts_with("/v8/finance/chart/SAPX.DE")),
         "{called:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// ingest-bitvavo
+// ---------------------------------------------------------------------------
+
+/// What the exchange actually sends: `[openTime, open, high, low, close, volume]`
+/// tuples as strings, newest candle first. The newest one is stamped with the
+/// current UTC day, so it is still forming and must never reach the archive.
+fn bitvavo_candles(candles: i64) -> serde_json::Value {
+    let today = Utc::now().date_naive();
+    let rows: Vec<serde_json::Value> = (0..candles)
+        .map(|back| {
+            let opened = (today - chrono::Duration::days(back))
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp_millis();
+            serde_json::json!([
+                opened.to_string(),
+                "90000",
+                "92000",
+                "89000",
+                "91000",
+                "12.5"
+            ])
+        })
+        .collect();
+    serde_json::json!(rows)
+}
+
+/// Where the archive must have written one symbol's bars.
+fn bitvavo_bar_file(dir: &Path, symbol: &str) -> std::path::PathBuf {
+    dir.join("mybook")
+        .join("market-data")
+        .join("equities")
+        .join(format!("{symbol}.parquet"))
+}
+
+#[tokio::test]
+async fn ingest_bitvavo_archives_completed_days_oldest_first() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mybook = dir.path().join("mybook");
+    std::fs::create_dir_all(&mybook).unwrap();
+    let mybook_arg = mybook.to_string_lossy().into_owned();
+
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/BTC-EUR/candles"))
+        .and(wiremock::matchers::query_param("interval", "1d"))
+        .and(wiremock::matchers::query_param("limit", "4"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(bitvavo_candles(4)))
+        // Asked twice on purpose: the second, machine-readable call lands on an
+        // archive that already holds the same window.
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let base = server.uri();
+    let (out, err, ok) = stdout(
+        dir.path(),
+        &[
+            "ingest-bitvavo",
+            "--market",
+            "BTC-EUR",
+            "--symbol",
+            "BTCEUR",
+            "--days",
+            "4",
+            "--base-url",
+            &base,
+            "--mybook",
+            &mybook_arg,
+        ],
+    );
+    assert!(ok, "{err}");
+    // Four candles answered, the open day is dropped, three are archived.
+    assert!(out.contains("4 candles, 1 dropped"), "{out}");
+    assert!(
+        out.contains("BTCEUR: 3 added, 0 updated, 3 now stored"),
+        "{out}"
+    );
+
+    let (json_out, err, ok) = stdout(
+        dir.path(),
+        &[
+            "--json",
+            "ingest-bitvavo",
+            "--market",
+            "BTC-EUR",
+            "--symbol",
+            "BTCEUR",
+            "--days",
+            "4",
+            "--base-url",
+            &base,
+            "--mybook",
+            &mybook_arg,
+        ],
+    );
+    assert!(ok, "{err}");
+    let report: serde_json::Value = serde_json::from_str(&json_out)
+        .unwrap_or_else(|error| panic!("--json must parse ({error}): {json_out}"));
+    assert_eq!(report["command"], "ingest-bitvavo");
+    assert_eq!(report["market"], "BTC-EUR");
+    assert_eq!(report["symbol"], "BTCEUR");
+    assert_eq!(report["interval"], "1d");
+    assert_eq!(report["days"], 4);
+    assert_eq!(report["currency"], "EUR", "the quote asset labels the bars");
+    assert_eq!(report["bars_received"], 4);
+    assert_eq!(report["bars_dropped_open"], 1);
+    assert_eq!(report["bars_archived"], 3);
+    // The archive already held this window from the run above, so the second
+    // call restates three rows and adds none.
+    assert_eq!(report["bars_added"], 0);
+    assert_eq!(report["bars_updated"], 3);
+    assert_eq!(report["bars_stored"], 3);
+
+    // Newest-first answer, oldest-first archive: no bar is stamped today, and
+    // the stored series runs ascending with the completed day as its newest row.
+    let bars = lucina_trading_storage::MyBook::new(&mybook)
+        .load_bars("BTCEUR")
+        .unwrap();
+    assert_eq!(bars.len(), 3);
+    assert!(
+        bars.windows(2)
+            .all(|pair| pair[0].timestamp < pair[1].timestamp),
+        "archived oldest-first"
+    );
+    let today = Utc::now().date_naive();
+    assert!(
+        bars.iter().all(|bar| bar.timestamp.date_naive() < today),
+        "the open day must not be archived"
+    );
+    let stamp = |bar: &lucina_trading_core::Bar| {
+        bar.timestamp
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    };
+    assert_eq!(report["first_bar"], stamp(&bars[0]));
+    assert_eq!(report["last_bar"], stamp(&bars[2]));
+    assert_eq!(
+        report["first_date"],
+        bars[0].timestamp.format("%Y-%m-%d").to_string()
+    );
+    assert_eq!(
+        report["last_date"],
+        bars[2].timestamp.format("%Y-%m-%d").to_string()
+    );
+    assert!(bitvavo_bar_file(dir.path(), "BTCEUR").exists(), "{out}");
+}
+
+#[tokio::test]
+async fn ingest_bitvavo_repeats_without_duplicating_a_day() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mybook = dir.path().join("mybook");
+    std::fs::create_dir_all(&mybook).unwrap();
+    let mybook_arg = mybook.to_string_lossy().into_owned();
+
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/BTC-EUR/candles"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(bitvavo_candles(3)))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let base = server.uri();
+    let mut added = Vec::new();
+    for run in 0..2 {
+        let (json_out, err, ok) = stdout(
+            dir.path(),
+            &[
+                "--json",
+                "ingest-bitvavo",
+                "--market",
+                "BTC-EUR",
+                "--days",
+                "3",
+                "--base-url",
+                &base,
+                "--mybook",
+                &mybook_arg,
+            ],
+        );
+        assert!(ok, "run {run}: {err}");
+        let report: serde_json::Value = serde_json::from_str(&json_out)
+            .unwrap_or_else(|error| panic!("run {run}: --json must parse ({error}): {json_out}"));
+        assert_eq!(report["bars_archived"], 2, "run {run}");
+        assert_eq!(report["bars_stored"], 2, "run {run}");
+        added.push((
+            report["bars_added"].as_u64().unwrap(),
+            report["bars_updated"].as_u64().unwrap(),
+        ));
+    }
+    // The first call fills the archive, the second only restates the same days.
+    assert_eq!(added, vec![(2, 0), (0, 2)]);
+    let bars = lucina_trading_storage::MyBook::new(&mybook)
+        .load_bars("BTCEUR")
+        .unwrap();
+    assert_eq!(bars.len(), 2, "a repeat must not duplicate a day");
+    let mut stamps: Vec<i64> = bars
+        .iter()
+        .map(|bar| bar.timestamp.timestamp_millis())
+        .collect();
+    stamps.sort_unstable();
+    stamps.dedup();
+    assert_eq!(stamps.len(), 2);
+}
+
+#[tokio::test]
+async fn ingest_bitvavo_defaults_the_symbol_to_the_market_without_a_dash() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mybook = dir.path().join("mybook");
+    std::fs::create_dir_all(&mybook).unwrap();
+    let mybook_arg = mybook.to_string_lossy().into_owned();
+
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        // A lowercase market is normalised before it becomes a URL path.
+        .and(wiremock::matchers::path("/BTC-EUR/candles"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(bitvavo_candles(2)))
+        .mount(&server)
+        .await;
+
+    let base = server.uri();
+    let (json_out, err, ok) = stdout(
+        dir.path(),
+        &[
+            "--json",
+            "ingest-bitvavo",
+            "--market",
+            "btc-eur",
+            "--days",
+            "2",
+            "--base-url",
+            &base,
+            "--mybook",
+            &mybook_arg,
+        ],
+    );
+    assert!(ok, "{err}");
+    let report: serde_json::Value = serde_json::from_str(&json_out)
+        .unwrap_or_else(|error| panic!("--json must parse ({error}): {json_out}"));
+    assert_eq!(report["market"], "BTC-EUR");
+    assert_eq!(report["symbol"], "BTCEUR");
+    assert!(
+        bitvavo_bar_file(dir.path(), "BTCEUR").exists(),
+        "{json_out}"
+    );
+    assert!(!bitvavo_bar_file(dir.path(), "btc-eur").exists());
+}
+
+#[test]
+fn ingest_bitvavo_refuses_a_day_count_the_exchange_cannot_answer() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mybook = dir.path().join("mybook");
+    std::fs::create_dir_all(&mybook).unwrap();
+    let mybook_arg = mybook.to_string_lossy().into_owned();
+
+    for days in ["0", "1001"] {
+        // Nothing listens on the discard port, so a request that escaped the
+        // local check would fail in a different, louder way.
+        let (out, err, ok) = stdout(
+            dir.path(),
+            &[
+                "ingest-bitvavo",
+                "--market",
+                "BTC-EUR",
+                "--days",
+                days,
+                "--base-url",
+                "http://127.0.0.1:9",
+                "--mybook",
+                &mybook_arg,
+            ],
+        );
+        assert!(!ok, "--days {days} must be refused: {out}");
+        let text = format!("{out}{err}");
+        assert!(text.contains("--days"), "{text}");
+        assert!(text.contains("1000"), "{text}");
+    }
+    assert!(
+        !mybook.join("market-data").exists(),
+        "a refused count must not touch the archive"
+    );
+}
+
+#[tokio::test]
+async fn ingest_bitvavo_writes_nothing_when_the_exchange_errors() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mybook = dir.path().join("mybook");
+    std::fs::create_dir_all(&mybook).unwrap();
+    let mybook_arg = mybook.to_string_lossy().into_owned();
+
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/BTC-EUR/candles"))
+        .respond_with(wiremock::ResponseTemplate::new(500).set_body_string("upstream boom"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let base = server.uri();
+    let (out, err, ok) = stdout(
+        dir.path(),
+        &[
+            "ingest-bitvavo",
+            "--market",
+            "BTC-EUR",
+            "--days",
+            "3",
+            "--base-url",
+            &base,
+            "--mybook",
+            &mybook_arg,
+        ],
+    );
+    assert!(!ok, "{out}");
+    // One line naming the failure, so a cron log holds the whole reason.
+    assert_eq!(err.trim().lines().count(), 1, "{err}");
+    assert!(err.contains("500"), "{err}");
+    assert!(!bitvavo_bar_file(dir.path(), "BTCEUR").exists(), "{err}");
+    assert!(out.is_empty(), "{out}");
 }
 
 // ---------------------------------------------------------------------------
