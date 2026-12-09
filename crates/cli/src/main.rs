@@ -1,14 +1,15 @@
 //! `lucina-trading` — the operator's entrypoint into the experiment.
 //!
 //! Subcommands map one-to-one onto the pipeline: check the machine (`status`),
-//! archive market data (`ingest-csv`, `ingest-eu`), judge a rule before risking
-//! anything (`backtest`), ask that rule about a position you already hold
-//! (`hold-check`), read the book (`report`), look at the demo account
+//! archive market data (`ingest-csv`, `ingest-eu`, `ingest-bitvavo`), judge a rule
+//! before risking anything (`backtest`), ask that rule about a position you already
+//! hold (`hold-check`), read the book (`report`), look at the demo account
 //! (`paper-check`), run one fully audited decision cycle against it
 //! (`paper-cycle`), or leave the cycles to a timer and watch them over a read-only
 //! local interface (`serve`). `bitvavo-balance` reads that exchange's account and
-//! nothing else. There is no live trading subcommand by design, and
-//! `serve` refuses a policy that asks for one.
+//! nothing else; `ingest-bitvavo` reads its public candles and nothing else. There
+//! is no live trading subcommand by design, and `serve` refuses a policy that asks
+//! for one.
 
 mod commands;
 mod csv;
@@ -24,9 +25,11 @@ use anyhow::{Context, Result};
 use chrono::{NaiveDate, Utc};
 use clap::{Parser, Subcommand};
 
+use lucina_trading_broker::BitvavoClient;
+
 use commands::{
-    BacktestRun, CostModel, IngestEuRun, PaperCycleRun, Paths, DEFAULT_SYNTHETIC_BARS,
-    DEFAULT_SYNTHETIC_SEED,
+    BacktestRun, CostModel, IngestBitvavoRun, IngestEuRun, PaperCycleRun, Paths,
+    DEFAULT_SYNTHETIC_BARS, DEFAULT_SYNTHETIC_SEED,
 };
 
 /// LucinaTrading: the reckless experiment, run with a seatbelt.
@@ -85,6 +88,24 @@ enum Command {
         #[arg(long = "map", value_name = "SPEC")]
         map: Vec<String>,
         /// Chart host override, for a mirror. Never a trading endpoint.
+        #[arg(long, value_name = "URL")]
+        base_url: Option<String>,
+        #[arg(long, value_name = "PATH")]
+        mybook: Option<PathBuf>,
+    },
+    /// Fetch completed daily candles from Bitvavo's public API and merge them into MyBook.
+    IngestBitvavo {
+        /// Bitvavo market to read, e.g. BTC-EUR.
+        #[arg(long, value_name = "MARKET")]
+        market: String,
+        /// MyBook instrument key. Defaults to the market without its dash, so
+        /// BTC-EUR archives as BTCEUR.
+        #[arg(long, value_name = "SYMBOL")]
+        symbol: Option<String>,
+        /// Days to request, 1 up to the most one exchange call may ask for.
+        #[arg(long, default_value_t = commands::DEFAULT_BITVAVO_DAYS, value_name = "N")]
+        days: usize,
+        /// REST host override, for a mirror. Never a trading endpoint.
         #[arg(long, value_name = "URL")]
         base_url: Option<String>,
         #[arg(long, value_name = "PATH")]
@@ -307,6 +328,30 @@ async fn dispatch(cli: &Cli) -> Result<commands::Rendered> {
                 },
             };
             commands::ingest_eu(&run).await.context("eu ingest failed")
+        }
+        Command::IngestBitvavo {
+            market,
+            symbol,
+            days,
+            base_url,
+            mybook,
+        } => {
+            let client = match base_url {
+                Some(url) => BitvavoClient::public().with_base_url(url),
+                None => BitvavoClient::public(),
+            };
+            let run = IngestBitvavoRun {
+                market: market.clone(),
+                symbol: symbol.clone(),
+                days: *days,
+                client,
+                paths: Paths {
+                    mybook: mybook.clone(),
+                    journal: None,
+                },
+                now,
+            };
+            commands::ingest_bitvavo(&run).await
         }
         Command::Backtest {
             symbol,

@@ -14,6 +14,7 @@ use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use lucina_trading_broker::bitvavo::{normalize_market, MAX_CANDLE_LIMIT};
 use lucina_trading_broker::{
     reconcile_orders, BitvavoClient, BitvavoCredentials, Broker, ReconciliationReport, SimConfig,
     Trading212Client, Trading212Credentials,
@@ -577,6 +578,152 @@ pub struct IngestEuRun {
     pub range: String,
     pub client: yahoo::YahooClient,
     pub paths: Paths,
+}
+
+// ---------------------------------------------------------------------------
+// ingest-bitvavo
+// ---------------------------------------------------------------------------
+
+/// Bar width `ingest-bitvavo` archives: the daily candles `hold-check` judges on.
+pub const BITVAVO_INTERVAL: &str = "1d";
+/// Days requested unless told otherwise, comfortably inside the exchange limit.
+pub const DEFAULT_BITVAVO_DAYS: usize = 400;
+
+/// Everything `ingest-bitvavo` needs, assembled by `main` so the client can be
+/// pointed at a mock host in tests.
+#[derive(Debug)]
+pub struct IngestBitvavoRun {
+    pub market: String,
+    /// MyBook key; `None` takes the market with its dash removed.
+    pub symbol: Option<String>,
+    pub days: usize,
+    pub client: BitvavoClient,
+    pub paths: Paths,
+    pub now: DateTime<Utc>,
+}
+
+/// Fetch Bitvavo daily candles and merge them into MyBook. Read-only: the public
+/// endpoint needs no key, so no credential is ever read on this path.
+pub async fn ingest_bitvavo(run: &IngestBitvavoRun) -> Result<Rendered> {
+    if run.days == 0 || run.days > MAX_CANDLE_LIMIT {
+        return Err(anyhow!(
+            "--days must be between 1 and {MAX_CANDLE_LIMIT}, got {}",
+            run.days
+        ));
+    }
+    let market = normalize_market(&run.market).map_err(|error| anyhow!("--market: {error}"))?;
+    let symbol = match run.symbol.as_deref().map(str::trim) {
+        Some(explicit) if !explicit.is_empty() => explicit.to_string(),
+        Some(_) => {
+            return Err(anyhow!(
+                "--symbol must name the instrument to archive, e.g. BTCEUR"
+            ))
+        }
+        None => market.replace('-', ""),
+    };
+
+    let book = run.paths.mybook();
+    let health = book.check_health();
+    if !health.available {
+        return Err(anyhow!(
+            "MyBook at {} is unavailable ({}); nothing was fetched",
+            health.root.display(),
+            health
+                .message
+                .clone()
+                .unwrap_or_else(|| "not writable".to_string())
+        ));
+    }
+
+    let received = run
+        .client
+        .candles(&market, BITVAVO_INTERVAL, run.days)
+        .await
+        .map_err(|error| anyhow!("bitvavo candles for {market} failed: {error}"))?;
+
+    // A daily candle opens at 00:00 UTC and only closes with the day, so the bar
+    // stamped with today is still forming and must not be archived as history.
+    let received_bars = received.len();
+    let open_day_start = run
+        .now
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .map(|moment| moment.and_utc())
+        .ok_or_else(|| anyhow!("the current UTC day is out of range"))?;
+    let mut bars: Vec<Bar> = received
+        .into_iter()
+        .filter(|bar| bar.timestamp < open_day_start)
+        .collect();
+    let dropped = received_bars - bars.len();
+    if bars.is_empty() {
+        return Err(anyhow!(
+            "bitvavo sent no completed daily candle for {market} \
+             ({received_bars} received, {dropped} still open)"
+        ));
+    }
+    // The exchange labels its bars with the market; the archive key is the symbol.
+    for bar in &mut bars {
+        bar.symbol = symbol.clone();
+    }
+
+    let before = book.bar_count(&symbol).unwrap_or(0);
+    let stored = book
+        .upsert_bars(&symbol, &bars)
+        .with_context(|| format!("cannot archive {symbol} into MyBook"))?;
+    let added = stored.saturating_sub(before);
+    let updated = bars.len().saturating_sub(added);
+    let target = book.bar_file(&symbol)?;
+    let stamp = |bar: &Bar| bar.timestamp.to_rfc3339_opts(SecondsFormat::Secs, true);
+    let first = bars.first().map(&stamp).unwrap_or_default();
+    let last = bars.last().map(&stamp).unwrap_or_default();
+    let first_date = bars
+        .first()
+        .map(|bar| bar.timestamp.format("%Y-%m-%d").to_string())
+        .unwrap_or_default();
+    let last_date = bars
+        .last()
+        .map(|bar| bar.timestamp.format("%Y-%m-%d").to_string())
+        .unwrap_or_default();
+
+    let mut out = Rendered::new(
+        "ingest-bitvavo",
+        json!({
+            "venue": "bitvavo",
+            "mode": run.client.mode().as_str(),
+            "market": market,
+            "symbol": symbol,
+            "interval": BITVAVO_INTERVAL,
+            "days": run.days,
+            "currency": bars.first().and_then(|bar| bar.currency.clone()),
+            "bars_received": received_bars,
+            "bars_dropped_open": dropped,
+            "bars_archived": bars.len(),
+            "bars_added": added,
+            "bars_updated": updated,
+            "bars_stored": stored,
+            "first_bar": first,
+            "last_bar": last,
+            "first_date": first_date,
+            "last_date": last_date,
+            "open_day": run.now.date_naive().to_string(),
+            "parquet": target,
+            "mybook": health,
+        }),
+    );
+    out.line(format!(
+        "source         bitvavo {market} interval={BITVAVO_INTERVAL} days={} (public, read-only)",
+        run.days
+    ));
+    out.line(format!(
+        "received       {received_bars} candles, {dropped} dropped for the open day {}",
+        run.now.date_naive()
+    ));
+    out.line(format!(
+        "archived       {symbol}: {added} added, {updated} updated, {stored} now stored"
+    ));
+    out.line(format!("range          {first_date} .. {last_date}"));
+    out.line(format!("parquet        {}", target.display()));
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
