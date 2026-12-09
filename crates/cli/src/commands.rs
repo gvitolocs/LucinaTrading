@@ -26,7 +26,8 @@ use lucina_trading_core::{
 };
 use lucina_trading_storage::{Journal, JournalHealth, MyBook, MyBookHealth, MARKET_DATA_SUBDIR};
 use lucina_trading_strategy::{
-    synthetic_bars, Action, BacktestOutcome, BacktestSetup, BnfStrategy, Holding, Signal,
+    synthetic_bars, Action, BacktestOutcome, BacktestSetup, BnfParams, BnfProfile, BnfStrategy,
+    Holding, Signal, ATR_WINDOW,
 };
 
 use crate::csv::read_bars;
@@ -614,8 +615,37 @@ pub struct BacktestRun {
     pub bars: usize,
     pub seed: u64,
     pub costs: CostModel,
+    /// Which rule set runs: the published baseline, or the crypto starting values.
+    pub profile: BnfProfile,
     pub paths: Paths,
     pub now: DateTime<Utc>,
+}
+
+/// One line naming the rules a run used, so an operator reading the journal the
+/// next week can tell which profile produced a decision.
+fn bnf_summary(params: &BnfParams) -> String {
+    let entry = match params.entry_sigma {
+        Some(sigma) => format!("{sigma:.1} deviations"),
+        None => format!("{:.2}%", params.entry_divergence * 100.0),
+    };
+    let exit = match params.exit_sigma {
+        Some(sigma) => format!(
+            "{:.2}% or {sigma:.1} deviations",
+            params.exit_divergence * 100.0
+        ),
+        None => format!("{:.2}%", params.exit_divergence * 100.0),
+    };
+    let stop = match params.atr_stop_multiple {
+        Some(multiple) => format!("{multiple:.1} x ATR({ATR_WINDOW})"),
+        None => format!("-{:.2}%", params.stop_loss_pct * 100.0),
+    };
+    let trend = params
+        .trend_sma_window
+        .map_or_else(|| "none".to_string(), |window| format!("{window} bars"));
+    format!(
+        "sma {} bars, entry {entry}, exit {exit}, stop {stop}, trend {trend}, horizon {}",
+        params.sma_window, params.max_holding_days
+    )
 }
 
 /// Run the BNF baseline over archived (or synthetic) bars and journal the result.
@@ -699,11 +729,12 @@ pub fn backtest(run: &BacktestRun) -> Result<Rendered> {
         data_source: data_source.clone(),
     };
 
+    let strategy = BnfStrategy::for_profile(run.profile);
     let outcome = lucina_trading_strategy::run(
         &setup,
         &policy,
         &engine,
-        &BnfStrategy::baseline(),
+        &strategy,
         &bars,
         benchmark_series.as_deref(),
     )
@@ -736,6 +767,8 @@ pub fn backtest(run: &BacktestRun) -> Result<Rendered> {
         json!({
             "symbol": run.symbol,
             "benchmark": run.benchmark,
+            "profile": run.profile.to_string(),
+            "rules": bnf_summary(strategy.params()),
             "policy": run.policy_path,
             "data_source": data_source,
             "bars_available": bars.len(),
@@ -753,6 +786,11 @@ pub fn backtest(run: &BacktestRun) -> Result<Rendered> {
     );
     out.set("journal_health", serde_json::to_value(&journal_health)?);
     out.line(report.headline());
+    out.line(format!(
+        "profile        {} ({})",
+        run.profile,
+        bnf_summary(strategy.params())
+    ));
     out.line(format!(
         "capital        {:.2} -> {:.2} {}",
         report.starting_capital, report.ending_capital, report.base_currency
@@ -2265,6 +2303,7 @@ VWCEd_EQ = "global-equities"
             bars: 120,
             seed: 7,
             costs: CostModel::default(),
+            profile: BnfProfile::Baseline,
             paths: paths.clone(),
             now: fixed_now(),
         };
@@ -2300,6 +2339,7 @@ VWCEd_EQ = "global-equities"
             bars: 60,
             seed: 7,
             costs: CostModel::default(),
+            profile: BnfProfile::Baseline,
             paths: paths.clone(),
             now: fixed_now(),
         };
@@ -2332,6 +2372,7 @@ VWCEd_EQ = "global-equities"
                 fx_fee_bps: 0.0,
                 fee_bps: 0.0,
             },
+            profile: BnfProfile::Baseline,
             paths: paths.clone(),
             now: fixed_now(),
         };
@@ -2394,6 +2435,7 @@ VWCEd_EQ = "global-equities"
                 fx_fee_bps: 0.0,
                 fee_bps: 250.0,
             },
+            profile: BnfProfile::Baseline,
             paths,
             now: fixed_now(),
         };
@@ -2432,6 +2474,7 @@ VWCEd_EQ = "global-equities"
             bars: 200,
             seed: 11,
             costs: CostModel::default(),
+            profile: BnfProfile::Baseline,
             paths,
             now: fixed_now(),
         };
@@ -2470,6 +2513,7 @@ VWCEd_EQ = "global-equities"
             bars: DEFAULT_SYNTHETIC_BARS,
             seed: DEFAULT_SYNTHETIC_SEED,
             costs: CostModel::default(),
+            profile: BnfProfile::Baseline,
             paths: paths.clone(),
             now: fixed_now(),
         };
@@ -2503,6 +2547,7 @@ VWCEd_EQ = "global-equities"
             bars: 80,
             seed: 3,
             costs: CostModel::default(),
+            profile: BnfProfile::Baseline,
             paths: paths.clone(),
             now: fixed_now(),
         };

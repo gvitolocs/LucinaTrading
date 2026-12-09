@@ -125,6 +125,10 @@ enum Command {
         /// Venue fee on every fill, buy and sell, in basis points of fill notional.
         #[arg(long, value_name = "BPS", default_value_t = 0.0)]
         fee_bps: f64,
+        /// Rule set to run: `baseline` is the published reference, `crypto` the
+        /// volatility-scaled starting values documented in the strategy crate.
+        #[arg(long, value_name = "NAME", default_value = "baseline")]
+        profile: String,
     },
     /// Report what the book is worth, up or down by how much, and why.
     Report {
@@ -287,6 +291,7 @@ async fn dispatch(cli: &Cli) -> Result<commands::Rendered> {
             slippage_bps,
             fx_fee_bps,
             fee_bps,
+            profile,
         } => {
             let paths = Paths {
                 mybook: mybook.clone(),
@@ -321,6 +326,9 @@ async fn dispatch(cli: &Cli) -> Result<commands::Rendered> {
                 bars: *bars,
                 seed: *seed,
                 costs,
+                profile: profile
+                    .parse()
+                    .map_err(|reason: String| anyhow::anyhow!(reason))?,
                 paths,
                 now,
             };

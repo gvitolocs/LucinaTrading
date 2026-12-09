@@ -10,6 +10,29 @@
 //!     order it produces can only be filled from bar `t + 1` onwards.
 //!   * **Determinism.** Same bars in, same decisions out, independent of any
 //!     clock, random source or collection ordering.
+//!
+//! # The opt-in crypto profile
+//!
+//! A 7% stop and an 8% dip are sized for a global equity ETF. Bitcoin moves in
+//! multiples of that, so the same rules with volatility-scaled thresholds are
+//! offered as an opt-in profile (`--profile crypto`). `BnfParams::default()` and
+//! every constant above stay exactly as they are: the profile is additive, and
+//! each new field is `None` — off — until a profile sets it.
+//!
+//! The profile's values are **starting values, not tuned results**. Nothing here
+//! has been optimised on any series, and none of it should be read as a claim
+//! that bitcoin mean-reverts at two standard deviations. They are a first set of
+//! numbers a real experiment can be run against and then changed:
+//!   * entry: divergence at or below `-2.0` times the standard deviation of the
+//!     divergence over the same (`sma_window` = 20) window, replacing the fixed
+//!     percentage trigger;
+//!   * exit: divergence back above `-0.5` times that deviation, or above the
+//!     unchanged fixed exit divergence, whichever is reached first;
+//!   * protective stop: `3.0` average true ranges of `ATR(14)` below the fill,
+//!     measured at the bar the position was opened, instead of a flat 7%;
+//!   * trend filter: enter only while the close is above its own 200-bar average;
+//!     a history shorter than 200 bars means no entry;
+//!   * time stop: unchanged, 10 bars.
 
 use lucina_trading_core::Bar;
 use serde::{Deserialize, Serialize};
@@ -24,6 +47,20 @@ pub const DEFAULT_EXIT_DIVERGENCE: f64 = -0.01;
 pub const DEFAULT_STOP_LOSS_PCT: f64 = 0.07;
 /// Time stop, in bars.
 pub const DEFAULT_MAX_HOLDING_DAYS: usize = 10;
+
+/// Length of the true-range average a volatility stop is measured over.
+pub const ATR_WINDOW: usize = 14;
+
+/// Moving-average window the crypto profile starts from.
+pub const CRYPTO_SMA_WINDOW: usize = 20;
+/// Standard deviations below the average the crypto profile starts an entry at.
+pub const CRYPTO_ENTRY_SIGMA: f64 = 2.0;
+/// Standard deviations above the trough the crypto profile exits at.
+pub const CRYPTO_EXIT_SIGMA: f64 = 0.5;
+/// Average true ranges below the fill the crypto profile stops out at.
+pub const CRYPTO_ATR_STOP_MULTIPLE: f64 = 3.0;
+/// Trend-filter window the crypto profile starts from.
+pub const CRYPTO_TREND_WINDOW: usize = 200;
 
 /// What the baseline decided to do about a bar.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -85,6 +122,17 @@ pub struct Holding {
     pub opened_at_index: usize,
 }
 
+/// Which set of optional rules a run asks for. The baseline is the published
+/// reference and must stay reachable unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BnfProfile {
+    /// The published baseline: every optional rule off.
+    Baseline,
+    /// The crypto starting values documented at the top of this module.
+    Crypto,
+}
+
 /// Tunable rules of the baseline.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -96,6 +144,64 @@ pub struct BnfParams {
     pub max_holding_days: usize,
     /// Below this traded volume the bar is not investable.
     pub min_volume: f64,
+    /// Entry at or below `-entry_sigma` standard deviations of the divergence over
+    /// the same window. When set it replaces the fixed `entry_divergence` trigger;
+    /// while the deviation cannot be measured there is no entry.
+    pub entry_sigma: Option<f64>,
+    /// Exit once the divergence is back above `-exit_sigma` standard deviations, or
+    /// above the fixed `exit_divergence`, whichever is reached first.
+    pub exit_sigma: Option<f64>,
+    /// Protective stop this many average true ranges below the fill instead of the
+    /// fixed `stop_loss_pct` fraction. A position opened before `ATR_WINDOW` bars
+    /// have a measurable range keeps the fixed stop.
+    pub atr_stop_multiple: Option<f64>,
+    /// Enter only while the close is above its own average over this many bars. A
+    /// history shorter than the window means no entry.
+    pub trend_sma_window: Option<usize>,
+}
+
+impl BnfProfile {
+    /// Which parameter set a name on the command line selects.
+    pub fn params(self) -> BnfParams {
+        match self {
+            BnfProfile::Baseline => BnfParams::default(),
+            BnfProfile::Crypto => BnfParams {
+                sma_window: CRYPTO_SMA_WINDOW,
+                entry_sigma: Some(CRYPTO_ENTRY_SIGMA),
+                exit_sigma: Some(CRYPTO_EXIT_SIGMA),
+                atr_stop_multiple: Some(CRYPTO_ATR_STOP_MULTIPLE),
+                trend_sma_window: Some(CRYPTO_TREND_WINDOW),
+                ..BnfParams::default()
+            },
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BnfProfile::Baseline => "baseline",
+            BnfProfile::Crypto => "crypto",
+        }
+    }
+}
+
+impl std::fmt::Display for BnfProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for BnfProfile {
+    type Err = String;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "baseline" => Ok(Self::Baseline),
+            "crypto" => Ok(Self::Crypto),
+            other => Err(format!(
+                "unknown profile {other:?}; expected baseline or crypto"
+            )),
+        }
+    }
 }
 
 impl Default for BnfParams {
@@ -107,6 +213,10 @@ impl Default for BnfParams {
             stop_loss_pct: DEFAULT_STOP_LOSS_PCT,
             max_holding_days: DEFAULT_MAX_HOLDING_DAYS,
             min_volume: 0.0,
+            entry_sigma: None,
+            exit_sigma: None,
+            atr_stop_multiple: None,
+            trend_sma_window: None,
         }
     }
 }
@@ -148,22 +258,134 @@ impl BnfParams {
                 self.min_volume
             ));
         }
+        for (name, value) in [
+            ("entry_sigma", self.entry_sigma),
+            ("exit_sigma", self.exit_sigma),
+            ("atr_stop_multiple", self.atr_stop_multiple),
+        ] {
+            if value.is_some_and(|multiple| !multiple.is_finite() || multiple <= 0.0) {
+                return Err(format!(
+                    "{name} must be a finite positive multiple, got {}",
+                    value.unwrap_or_default()
+                ));
+            }
+        }
+        if self.sma_window < 2 && (self.entry_sigma.is_some() || self.exit_sigma.is_some()) {
+            return Err("a volatility trigger needs a window of at least 2 bars".to_string());
+        }
+        if self.trend_sma_window.is_some_and(|window| window < 2) {
+            return Err(format!(
+                "trend_sma_window must be at least 2, got {}",
+                self.trend_sma_window.unwrap_or_default()
+            ));
+        }
         Ok(())
     }
 
     /// Simple moving average of the closes ending at `index`, inclusive.
     pub fn moving_average(&self, closes: &[f64], index: usize) -> Option<f64> {
-        if index + 1 < self.sma_window {
+        Self::average_over(closes, index, self.sma_window)
+    }
+
+    fn average_over(closes: &[f64], index: usize, window: usize) -> Option<f64> {
+        if window < 2 || index + 1 < window {
             return None;
         }
-        let start = index + 1 - self.sma_window;
+        let start = index + 1 - window;
         let sum: f64 = closes[start..=index].iter().sum();
-        Some(sum / self.sma_window as f64)
+        Some(sum / window as f64)
+    }
+
+    /// Standard deviation of the divergence from the moving average over the same
+    /// window, as measured up to and including `index`. `None` while there are not
+    /// yet `sma_window` divergences to measure, which needs a window twice over.
+    pub fn divergence_deviation(&self, closes: &[f64], index: usize) -> Option<f64> {
+        let window = self.sma_window;
+        let start = index.checked_add(1)?.checked_sub(window)?;
+        if start < window - 1 {
+            return None;
+        }
+        let mut values = Vec::with_capacity(window);
+        for at in start..=index {
+            let average = self.moving_average(closes, at)?;
+            if average <= 0.0 {
+                return None;
+            }
+            values.push(closes[at] / average - 1.0);
+        }
+        let mean = values.iter().sum::<f64>() / window as f64;
+        let variance = values
+            .iter()
+            .map(|value| (value - mean) * (value - mean))
+            .sum::<f64>()
+            / window as f64;
+        Some(variance.max(0.0).sqrt())
+    }
+
+    /// Simple average of the last `ATR_WINDOW` true ranges ending at `index`. The
+    /// true range of a bar is its own range widened to the previous close.
+    pub fn true_range_average(&self, bars: &[Bar], index: usize) -> Option<f64> {
+        if index < ATR_WINDOW {
+            return None;
+        }
+        let mut total = 0.0;
+        for at in (index + 1 - ATR_WINDOW)..=index {
+            let bar = bars.get(at)?;
+            let previous = bars.get(at - 1)?;
+            let range = (bar.high - bar.low)
+                .max((bar.high - previous.close).abs())
+                .max((bar.low - previous.close).abs());
+            if !range.is_finite() {
+                return None;
+            }
+            total += range;
+        }
+        Some(total / ATR_WINDOW as f64)
+    }
+
+    /// The long-window average the trend filter compares the close against.
+    pub fn trend_average(&self, closes: &[f64], index: usize) -> Option<f64> {
+        Self::average_over(closes, index, self.trend_sma_window?)
+    }
+
+    /// Divergence at or below which an entry fires, or `None` when the entry is
+    /// volatility-scaled and the deviation is not measurable yet.
+    pub fn entry_trigger(&self, deviation: Option<f64>) -> Option<f64> {
+        match (self.entry_sigma, deviation) {
+            (Some(multiple), Some(deviation)) => Some(-multiple * deviation),
+            (Some(_), None) => None,
+            (None, _) => Some(self.entry_divergence),
+        }
+    }
+
+    /// Divergence at or above which a held position counts as reverted: the fixed
+    /// rule, or the volatility-scaled one, whichever a recovering price reaches first.
+    pub fn exit_trigger(&self, deviation: Option<f64>) -> f64 {
+        match (self.exit_sigma, deviation) {
+            (Some(multiple), Some(deviation)) => self.exit_divergence.min(-multiple * deviation),
+            _ => self.exit_divergence,
+        }
     }
 
     /// Protective stop for an entry price.
     pub fn stop_price(&self, entry_price: f64) -> f64 {
         entry_price * (1.0 - self.stop_loss_pct)
+    }
+
+    /// Protective stop for a position, measured from the fill. With
+    /// `atr_stop_multiple` set the distance is that many average true ranges at the
+    /// bar the position was opened; otherwise, or when the range is not measurable
+    /// there, the fixed `stop_loss_pct` fraction applies.
+    pub fn protective_stop(&self, bars: &[Bar], holding: &Holding) -> f64 {
+        if self.atr_stop_multiple.is_some() {
+            if let (Some(multiple), Some(range)) = (
+                self.atr_stop_multiple,
+                self.true_range_average(bars, holding.opened_at_index),
+            ) {
+                return holding.average_price - multiple * range;
+            }
+        }
+        self.stop_price(holding.average_price)
     }
 }
 
@@ -199,6 +421,16 @@ impl BnfStrategy {
         Self::new(BnfParams::default())
     }
 
+    /// The crypto starting values, as close to `baseline()` as the profile gets.
+    pub fn crypto() -> Self {
+        Self::new(BnfProfile::Crypto.params())
+    }
+
+    /// The strategy a profile name on the command line selects.
+    pub fn for_profile(profile: BnfProfile) -> Self {
+        Self::new(profile.params())
+    }
+
     pub fn params(&self) -> &BnfParams {
         &self.params
     }
@@ -232,16 +464,24 @@ impl BnfStrategy {
             });
         }
 
+        let deviation = if self.params.entry_sigma.is_some() || self.params.exit_sigma.is_some() {
+            self.params.divergence_deviation(&closes, index)
+        } else {
+            None
+        };
+        let stop = holding
+            .filter(|position| position.quantity > 0.0)
+            .map(|position| self.params.protective_stop(&bars[..=index], position));
+
         let action = match holding {
             Some(position) if position.quantity > 0.0 => {
-                let stop = self.params.stop_price(position.average_price);
                 let held_bars = index.saturating_sub(position.opened_at_index);
-                if bar.close <= stop {
+                if stop.is_some_and(|stop| bar.close <= stop) {
                     Action::Exit {
                         reason: ExitReason::StopLoss,
                         limit_price: bar.close,
                     }
-                } else if divergence >= self.params.exit_divergence {
+                } else if divergence >= self.params.exit_trigger(deviation) {
                     Action::Exit {
                         reason: ExitReason::Reversion,
                         limit_price: bar.close,
@@ -255,19 +495,26 @@ impl BnfStrategy {
                     Action::Nothing
                 }
             }
-            _ if divergence <= self.params.entry_divergence => Action::Enter {
+            _ if self.entry_allowed(&closes, index, bar, divergence, deviation) => Action::Enter {
                 limit_price: bar.close,
             },
             _ => Action::Nothing,
         };
 
+        let scale = match (self.params.entry_sigma, deviation) {
+            (Some(multiple), Some(deviation)) => {
+                format!(", {:.2} times the {:.4} deviation", multiple, deviation)
+            }
+            _ => String::new(),
+        };
         let rationale = match action {
             Action::Enter { limit_price } => format!(
-                "close {:.4} is {:.2}% below the {}-bar average {:.4}: buying the dip at {:.4}",
+                "close {:.4} is {:.2}% below the {}-bar average {:.4}{}: buying the dip at {:.4}",
                 bar.close,
                 divergence * 100.0,
                 self.params.sma_window,
                 sma,
+                scale,
                 limit_price
             ),
             Action::Exit {
@@ -277,8 +524,9 @@ impl BnfStrategy {
                 ExitReason::StopLoss => format!(
                     "close {:.4} fell through the stop {:.4}: exiting at {:.4}",
                     bar.close,
-                    self.params
-                        .stop_price(holding.map_or(bar.close, |entry| entry.average_price)),
+                    stop.unwrap_or_else(|| self
+                        .params
+                        .stop_price(holding.map_or(bar.close, |entry| entry.average_price))),
                     limit_price
                 ),
                 ExitReason::Reversion => format!(
@@ -295,11 +543,12 @@ impl BnfStrategy {
                 ),
             },
             Action::Nothing => format!(
-                "close {:.4} is {:.2}% from the {}-bar average {:.4}, inside the rules",
+                "close {:.4} is {:.2}% from the {}-bar average {:.4}, inside the rules{}",
                 bar.close,
                 divergence * 100.0,
                 self.params.sma_window,
-                sma
+                sma,
+                self.trend_note(&closes, index, bar)
             ),
         };
 
@@ -310,6 +559,47 @@ impl BnfStrategy {
             divergence: Some(divergence),
             rationale,
         })
+    }
+
+    /// Whether the flat-side rules ask for an entry here: the trigger, then the
+    /// trend gate.
+    fn entry_allowed(
+        &self,
+        closes: &[f64],
+        index: usize,
+        bar: &Bar,
+        divergence: f64,
+        deviation: Option<f64>,
+    ) -> bool {
+        match self.params.entry_trigger(deviation) {
+            Some(trigger) if divergence <= trigger => self.trend_allowed(closes, index, bar),
+            _ => false,
+        }
+    }
+
+    /// A profile without a trend window is always allowed; one with a window needs
+    /// a history long enough to average and a close above that average.
+    fn trend_allowed(&self, closes: &[f64], index: usize, bar: &Bar) -> bool {
+        if self.params.trend_sma_window.is_none() {
+            return true;
+        }
+        self.params
+            .trend_average(closes, index)
+            .is_some_and(|average| bar.close > average)
+    }
+
+    /// Why the trend gate kept the strategy flat, in the journal's words.
+    fn trend_note(&self, closes: &[f64], index: usize, bar: &Bar) -> String {
+        let Some(window) = self.params.trend_sma_window else {
+            return String::new();
+        };
+        match self.params.trend_average(closes, index) {
+            None => format!(", the {window}-bar trend average needs {window} bars"),
+            Some(average) if bar.close <= average => {
+                format!(", under the {window}-bar trend average {average:.4}")
+            }
+            Some(_) => String::new(),
+        }
     }
 }
 
@@ -411,6 +701,10 @@ mod tests {
             stop_loss_pct: 0.01,
             max_holding_days: 1,
             min_volume: 1.0,
+            entry_sigma: None,
+            exit_sigma: None,
+            atr_stop_multiple: None,
+            trend_sma_window: None,
         }
         .validate()
         .is_ok());
@@ -758,5 +1052,450 @@ mod tests {
         assert!(!Action::Nothing.is_actionable());
         assert!(Action::Enter { limit_price: 1.0 }.is_actionable());
         assert_eq!(ExitReason::StopLoss.to_string(), "stop-loss");
+    }
+
+    /// Twenty alternating bars: the divergence from the average swings by 1/11,
+    /// which makes the deviation of the divergence easy to state exactly.
+    fn swinging() -> Vec<f64> {
+        (0..40)
+            .map(|index| if index % 2 == 0 { 100.0 } else { 120.0 })
+            .collect()
+    }
+
+    /// The crypto profile with its trend gate off, so a test can watch one rule.
+    fn crypto_without_trend() -> BnfStrategy {
+        BnfStrategy::new(BnfParams {
+            trend_sma_window: None,
+            ..BnfProfile::Crypto.params()
+        })
+    }
+
+    #[test]
+    fn the_baseline_is_the_same_parameters_it_always_was() {
+        let params = BnfParams::default();
+        assert_eq!(params.sma_window, DEFAULT_SMA_WINDOW);
+        assert_eq!(params.entry_divergence, DEFAULT_ENTRY_DIVERGENCE);
+        assert_eq!(params.exit_divergence, DEFAULT_EXIT_DIVERGENCE);
+        assert_eq!(params.stop_loss_pct, DEFAULT_STOP_LOSS_PCT);
+        assert_eq!(params.max_holding_days, DEFAULT_MAX_HOLDING_DAYS);
+        assert_eq!(
+            (params.entry_sigma, params.exit_sigma),
+            (None, None),
+            "the profile fields are off unless a profile sets them"
+        );
+        assert_eq!(
+            (params.atr_stop_multiple, params.trend_sma_window),
+            (None, None)
+        );
+        assert_eq!(BnfProfile::Baseline.params(), params);
+        assert_eq!(
+            BnfStrategy::for_profile(BnfProfile::Baseline),
+            BnfStrategy::baseline()
+        );
+        // Unset by name, the old thresholds are the only rules there are.
+        assert_eq!(
+            params.entry_trigger(Some(0.5)),
+            Some(DEFAULT_ENTRY_DIVERGENCE)
+        );
+        assert_eq!(params.exit_trigger(Some(0.5)), DEFAULT_EXIT_DIVERGENCE);
+    }
+
+    #[test]
+    fn the_crypto_profile_starts_from_the_documented_numbers() {
+        let params = BnfProfile::Crypto.params();
+        assert_eq!(params.sma_window, CRYPTO_SMA_WINDOW);
+        assert_eq!(params.entry_sigma, Some(CRYPTO_ENTRY_SIGMA));
+        assert_eq!(params.exit_sigma, Some(CRYPTO_EXIT_SIGMA));
+        assert_eq!(params.atr_stop_multiple, Some(CRYPTO_ATR_STOP_MULTIPLE));
+        assert_eq!(params.trend_sma_window, Some(CRYPTO_TREND_WINDOW));
+        assert_eq!(ATR_WINDOW, 14);
+        assert_eq!(params.max_holding_days, DEFAULT_MAX_HOLDING_DAYS);
+        assert_eq!(params.entry_divergence, DEFAULT_ENTRY_DIVERGENCE);
+        assert_eq!(params.exit_divergence, DEFAULT_EXIT_DIVERGENCE);
+        assert_eq!(params.stop_loss_pct, DEFAULT_STOP_LOSS_PCT);
+        assert_eq!(BnfStrategy::crypto().params(), &params);
+        assert!(params.validate().is_ok());
+
+        assert_eq!(
+            "baseline".parse::<BnfProfile>().unwrap(),
+            BnfProfile::Baseline
+        );
+        assert_eq!(
+            " Crypto ".parse::<BnfProfile>().unwrap(),
+            BnfProfile::Crypto
+        );
+        assert_eq!(BnfProfile::Crypto.to_string(), "crypto");
+        assert!("momentum".parse::<BnfProfile>().is_err());
+
+        // A config file may turn one rule on and leave the rest of the baseline.
+        let partial: BnfParams = serde_json::from_value(serde_json::json!({"entry_sigma": 2.0}))
+            .expect("unknown fields are refused, absent ones defaulted");
+        assert_eq!(partial.entry_sigma, Some(2.0));
+        assert_eq!(partial.sma_window, DEFAULT_SMA_WINDOW);
+        assert_eq!(partial.trend_sma_window, None);
+    }
+
+    #[test]
+    fn nonsense_profile_parameters_are_refused() {
+        for bad in [
+            BnfParams {
+                entry_sigma: Some(0.0),
+                ..BnfParams::default()
+            },
+            BnfParams {
+                entry_sigma: Some(-1.0),
+                ..BnfParams::default()
+            },
+            BnfParams {
+                exit_sigma: Some(f64::NAN),
+                ..BnfParams::default()
+            },
+            BnfParams {
+                atr_stop_multiple: Some(0.0),
+                ..BnfParams::default()
+            },
+            BnfParams {
+                trend_sma_window: Some(1),
+                ..BnfParams::default()
+            },
+        ] {
+            assert!(bad.validate().is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_volatility_triggers_are_arithmetic_not_vibes() {
+        let crypto = BnfProfile::Crypto.params();
+        let closes = swinging();
+        // Ten divergences at +1/11 and ten at -1/11: mean zero, deviation 1/11.
+        let deviation = crypto
+            .divergence_deviation(&closes, 39)
+            .expect("two windows of history");
+        assert!((deviation - 10.0 / 110.0).abs() < 1e-12, "{deviation}");
+        assert_eq!(
+            crypto.divergence_deviation(&closes, 37),
+            None,
+            "the deviation needs a whole window of divergences"
+        );
+        assert!((crypto.entry_trigger(Some(deviation)).unwrap() + 2.0 * deviation).abs() < 1e-12);
+        assert_eq!(
+            crypto.entry_trigger(None),
+            None,
+            "unmeasurable means no entry"
+        );
+        assert!(
+            (crypto.exit_trigger(Some(deviation)) + 0.5 * deviation).abs() < 1e-12,
+            "half a deviation is reached before the fixed -1%"
+        );
+        assert_eq!(
+            crypto.exit_trigger(Some(0.001)),
+            -0.01,
+            "a quiet series keeps the fixed exit"
+        );
+        assert_eq!(crypto.exit_trigger(None), -0.01);
+    }
+
+    #[test]
+    fn a_crypto_entry_needs_the_dip_to_be_two_deviations_deep() {
+        let strategy = crypto_without_trend();
+        // Back at 100 the close is 9% under the average: the fixed rule would buy
+        // it, but for this profile it is only one deviation of a series that has
+        // been swinging twice that wide.
+        let mut shallow = swinging();
+        shallow.push(100.0);
+        let bars = series(&shallow);
+        let index = shallow.len() - 1;
+        assert_eq!(
+            BnfStrategy::baseline()
+                .signal(&bars, index, None)
+                .unwrap()
+                .action,
+            Action::Enter { limit_price: 100.0 },
+            "the baseline still sees a dip"
+        );
+        assert_eq!(
+            strategy.signal(&bars, index, None).unwrap().action,
+            Action::Nothing,
+            "the profile replaces the fixed trigger, it does not add to it"
+        );
+
+        // 70 is more than two deviations under: that one is an entry.
+        let mut deep = swinging();
+        deep.push(70.0);
+        let bars = series(&deep);
+        let signal = strategy.signal(&bars, deep.len() - 1, None).unwrap();
+        assert_eq!(
+            signal.action,
+            Action::Enter { limit_price: 70.0 },
+            "{signal:?}"
+        );
+        assert!(signal.rationale.contains("times the"), "{signal:?}");
+        assert!(signal.rationale.contains("buying the dip"));
+    }
+
+    #[test]
+    fn a_crypto_exit_releases_on_the_first_rule_that_fits() {
+        let strategy = crypto_without_trend();
+        // A rebound to 108 is 2.2% under the average, short of the fixed -1% exit,
+        // but half a deviation of this series is only 4.4% under: volatility first.
+        let mut closes = swinging();
+        closes.push(108.0);
+        let bars = series(&closes);
+        let index = closes.len() - 1;
+        let holding = Holding {
+            quantity: 4.0,
+            average_price: 100.0,
+            opened_at_index: 39,
+        };
+        assert_eq!(
+            strategy
+                .signal(&bars, index, Some(&holding))
+                .unwrap()
+                .action,
+            Action::Exit {
+                reason: ExitReason::Reversion,
+                limit_price: 108.0
+            },
+            "the volatility exit is reached first"
+        );
+        assert_eq!(
+            BnfStrategy::baseline()
+                .signal(&bars, index, Some(&holding))
+                .unwrap()
+                .action,
+            Action::Nothing,
+            "and the baseline is still waiting for its fixed threshold"
+        );
+    }
+
+    #[test]
+    fn the_crypto_stop_is_three_average_true_ranges_below_the_fill() {
+        let crypto = BnfProfile::Crypto.params();
+        let closes = swinging();
+        let bars = series(&closes);
+        // A 100 bar after a 120 close has a true range of 23, a 120 bar after a 100
+        // close 22.4, and the fourteen ending at bar 20 are seven of each.
+        let range = crypto.true_range_average(&bars, 20).expect("a full window");
+        assert!((range - (23.0 + 22.4) / 2.0).abs() < 1e-12, "{range}");
+        assert_eq!(
+            crypto.true_range_average(&bars, ATR_WINDOW - 1),
+            None,
+            "the window needs a previous close for every bar in it"
+        );
+
+        let holding = Holding {
+            quantity: 4.0,
+            average_price: 100.0,
+            opened_at_index: 20,
+        };
+        assert!(
+            (crypto.protective_stop(&bars, &holding) - (100.0 - 3.0 * 22.7)).abs() < 1e-9,
+            "3 x ATR(14) under the fill: {}",
+            crypto.protective_stop(&bars, &holding)
+        );
+        assert!(
+            (BnfParams::default().protective_stop(&bars, &holding) - 93.0).abs() < 1e-12,
+            "the baseline keeps the flat 7%"
+        );
+        let early = Holding {
+            quantity: 4.0,
+            average_price: 100.0,
+            opened_at_index: 5,
+        };
+        assert!(
+            (crypto.protective_stop(&bars, &early) - 93.0).abs() < 1e-12,
+            "a fill before the range is measurable falls back to the fixed stop"
+        );
+
+        // At 90 the fixed stop has already fired; the volatility stop has not.
+        let mut closes = swinging();
+        closes.push(90.0);
+        let bars = series(&closes);
+        let index = closes.len() - 1;
+        let held = Holding {
+            quantity: 4.0,
+            average_price: 100.0,
+            opened_at_index: 39,
+        };
+        assert_eq!(
+            BnfStrategy::baseline()
+                .signal(&bars, index, Some(&held))
+                .unwrap()
+                .action,
+            Action::Exit {
+                reason: ExitReason::StopLoss,
+                limit_price: 90.0
+            }
+        );
+        assert_eq!(
+            crypto_without_trend()
+                .signal(&bars, index, Some(&held))
+                .unwrap()
+                .action,
+            Action::Nothing,
+            "the crash the 7% stop would have taken is ordinary noise at 3 ATR"
+        );
+    }
+
+    #[test]
+    fn the_crypto_time_stop_is_still_ten_bars() {
+        let strategy = crypto_without_trend();
+        assert_eq!(strategy.params().max_holding_days, 10);
+        // A sustained slide keeps the divergence under every exit rule, so only the
+        // horizon can release the position.
+        let mut closes = swinging();
+        for step in 1..=14 {
+            closes.push(100.0 - 3.0 * step as f64);
+        }
+        let bars = series(&closes);
+        let holding = Holding {
+            quantity: 4.0,
+            average_price: 97.0,
+            opened_at_index: 40,
+        };
+        assert_eq!(
+            strategy
+                .signal(&bars, 49, Some(&holding))
+                .expect("bar 49")
+                .action,
+            Action::Nothing,
+            "nine bars is inside the horizon"
+        );
+        assert_eq!(
+            strategy
+                .signal(&bars, 50, Some(&holding))
+                .expect("bar 50")
+                .action,
+            Action::Exit {
+                reason: ExitReason::MaxHolding,
+                limit_price: 67.0
+            }
+        );
+    }
+
+    #[test]
+    fn the_trend_filter_needs_the_whole_history_and_a_close_above_it() {
+        let strategy = BnfStrategy::crypto();
+        // A 150-bar history cannot measure a 200-bar average at all.
+        let rising = (0..150)
+            .map(|index| 100.0 + index as f64)
+            .collect::<Vec<_>>();
+        let bars = series(&rising);
+        let signal = strategy.signal(&bars, 149, None).expect("bar 149");
+        assert_eq!(signal.action, Action::Nothing);
+        assert!(signal.rationale.contains("needs 200 bars"), "{signal:?}");
+
+        let after_plateau = |last: f64| -> Vec<f64> {
+            let mut closes = (0..199)
+                .map(|index| 100.0 + 1.5 * index as f64)
+                .collect::<Vec<_>>();
+            closes.extend((0..20).map(|_| 400.0));
+            closes.push(last);
+            closes
+        };
+        // 350 is over three deviations under its own average, and still above the
+        // 200-bar one: the gate lets it through.
+        let closes = after_plateau(350.0);
+        let bars = series(&closes);
+        assert!(matches!(
+            strategy.signal(&bars, 219, None).expect("bar 219").action,
+            Action::Enter { .. }
+        ));
+
+        // The same profile, with the dip far below the long average: refused, and
+        // saying so. Without the gate the identical series is an entry.
+        let closes = after_plateau(150.0);
+        let bars = series(&closes);
+        let signal = strategy.signal(&bars, 219, None).expect("bar 219");
+        assert_eq!(signal.action, Action::Nothing, "{signal:?}");
+        assert!(
+            signal.rationale.contains("under the 200-bar trend"),
+            "{signal:?}"
+        );
+        assert_eq!(
+            crypto_without_trend()
+                .signal(&bars, 219, None)
+                .expect("bar 219")
+                .action,
+            Action::Enter { limit_price: 150.0 },
+            "the gate is what refused it"
+        );
+    }
+
+    #[test]
+    fn crypto_signals_never_read_the_bar_they_are_asked_about_later() {
+        let strategy = BnfStrategy::crypto();
+        let mut closes = (0..199)
+            .map(|index| 100.0 + 1.5 * index as f64)
+            .collect::<Vec<_>>();
+        closes.extend((0..41).map(|index| 400.0 - index as f64));
+        let bars = series(&closes);
+        let holding = Holding {
+            quantity: 2.0,
+            average_price: 380.0,
+            opened_at_index: 205,
+        };
+        for index in 200..closes.len() {
+            // Truncating the future must not change the present, including the
+            // true-range stop and the trend average.
+            let truncated = bars[..=index].to_vec();
+            assert_eq!(
+                strategy.signal(&truncated, index, Some(&holding)),
+                strategy.signal(&bars, index, Some(&holding)),
+                "bar {index} changed when later bars were removed"
+            );
+            assert_eq!(
+                strategy.signal(&truncated, index, None),
+                strategy.signal(&bars, index, None),
+                "bar {index} read ahead while flat"
+            );
+
+            let mut poisoned = closes.clone();
+            for later in poisoned.iter_mut().skip(index + 1) {
+                *later = 100_000.0;
+            }
+            let poisoned = series(&poisoned);
+            assert_eq!(
+                strategy.signal(&poisoned, index, Some(&holding)),
+                strategy.signal(&bars, index, Some(&holding)),
+                "bar {index} read the future"
+            );
+        }
+    }
+
+    #[test]
+    fn crypto_decisions_are_repeatable() {
+        let closes = (0..199)
+            .map(|index| 100.0 + 1.5 * index as f64)
+            .chain((0..41).map(|index| 400.0 - 3.0 * index as f64))
+            .collect::<Vec<_>>();
+        let bars = series(&closes);
+        let run = || {
+            let strategy = BnfStrategy::crypto();
+            (0..bars.len())
+                .map(|index| {
+                    let holding = if (200..215).contains(&index) {
+                        Some(Holding {
+                            quantity: 2.0,
+                            average_price: 400.0,
+                            opened_at_index: 200,
+                        })
+                    } else {
+                        None
+                    };
+                    strategy.signal(&bars, index, holding.as_ref())
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = run();
+        assert_eq!(run(), first);
+        assert_eq!(BnfStrategy::crypto().params(), &BnfProfile::Crypto.params());
+        assert!(
+            first
+                .iter()
+                .flatten()
+                .any(|signal| signal.action.is_actionable()),
+            "the fixture must actually reach a decision"
+        );
     }
 }

@@ -1834,6 +1834,10 @@ mod tests {
             stop_loss_pct: 0.20,
             max_holding_days: 2,
             min_volume: 100_000.0,
+            entry_sigma: None,
+            exit_sigma: None,
+            atr_stop_multiple: None,
+            trend_sma_window: None,
         });
         let outcome = run(&setup(10_000.0), &policy, &engine, &lazy, &series, None).unwrap();
         assert!(outcome.report.entries_filled >= 1);

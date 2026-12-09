@@ -454,6 +454,152 @@ fn backtest_charges_a_percentage_fee_per_fill_and_reports_it() {
     assert!(err.contains("--fee-bps"), "{err}");
 }
 
+/// The crypto profile has to be reachable from the command line, have to say which
+/// rules it ran by, and has to stay out of the way until it is asked for.
+#[test]
+fn backtest_runs_the_opt_in_crypto_profile_and_names_its_rules() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mybook = dir.path().join("mybook");
+    std::fs::create_dir_all(&mybook).unwrap();
+    let policy = funded_policy(dir.path());
+    let mybook = mybook.to_string_lossy().into_owned();
+    let run = |name: &str, extra: &[&str]| -> (String, String, bool) {
+        let journal = dir.path().join(name).to_string_lossy().into_owned();
+        let args: Vec<&str> = vec![
+            "--json",
+            "backtest",
+            "--symbol",
+            "VWCEd_EQ",
+            "--policy",
+            &policy,
+            "--mybook",
+            &mybook,
+            "--journal",
+            &journal,
+            "--synthetic-demo",
+            "--bars",
+            "400",
+            "--seed",
+            "11",
+            "--commission-per-order",
+            "1.0",
+        ]
+        .into_iter()
+        .chain(extra.iter().copied())
+        .collect();
+        let output = invoke(dir.path(), &args);
+        (
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+            output.status.success(),
+        )
+    };
+
+    let (out, err, ok) = run("baseline.db", &[]);
+    assert!(ok, "{err}");
+    let baseline: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+    assert_eq!(
+        baseline["profile"], "baseline",
+        "the flag defaults to baseline"
+    );
+    assert!(
+        baseline["rules"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("sma 25 bars"),
+        "{}",
+        baseline["rules"]
+    );
+    assert!(
+        baseline["rules"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("trend none"),
+        "{}",
+        baseline["rules"]
+    );
+
+    let (out, err, ok) = run("crypto.db", &["--profile", "crypto"]);
+    assert!(ok, "{err}");
+    let crypto: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+    assert_eq!(crypto["profile"], "crypto");
+    let rules = crypto["rules"].as_str().unwrap_or_default();
+    for expected in [
+        "sma 20 bars",
+        "2.0 deviations",
+        "3.0 x ATR(14)",
+        "trend 200 bars",
+    ] {
+        assert!(rules.contains(expected), "{rules} lacks {expected}");
+    }
+    assert_ne!(
+        crypto["report"], baseline["report"],
+        "the volatility-scaled rules must actually change the run"
+    );
+
+    let journal = dir
+        .path()
+        .join("crypto-text.db")
+        .to_string_lossy()
+        .into_owned();
+    let (out, err, ok) = stdout(
+        dir.path(),
+        &[
+            "backtest",
+            "--symbol",
+            "VWCEd_EQ",
+            "--policy",
+            &policy,
+            "--mybook",
+            &mybook,
+            "--journal",
+            &journal,
+            "--synthetic-demo",
+            "--bars",
+            "400",
+            "--seed",
+            "11",
+            "--profile",
+            "crypto",
+        ],
+    );
+    assert!(ok, "{err}");
+    let line = out
+        .lines()
+        .find(|line| line.starts_with("profile"))
+        .unwrap_or_else(|| panic!("the report must name the rules: {out}"));
+    assert!(line.contains("crypto"), "{line}");
+    assert!(line.contains("trend 200 bars"), "{line}");
+}
+
+#[test]
+fn an_unknown_profile_is_refused_by_name() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mybook = dir.path().join("mybook");
+    std::fs::create_dir_all(&mybook).unwrap();
+    let policy = funded_policy(dir.path());
+    let (out, err, ok) = stdout(
+        dir.path(),
+        &[
+            "backtest",
+            "--symbol",
+            "VWCEd_EQ",
+            "--policy",
+            &policy,
+            "--mybook",
+            &mybook.to_string_lossy(),
+            "--journal",
+            &dir.path().join("journal.db").to_string_lossy(),
+            "--synthetic-demo",
+            "--profile",
+            "degen",
+        ],
+    );
+    assert!(!ok, "an unknown profile cannot be accepted: {out}");
+    assert!(err.contains("profile"), "{err}");
+    assert!(err.contains("baseline") && err.contains("crypto"), "{err}");
+}
+
 #[test]
 fn a_malformed_csv_is_rejected_with_the_offending_line() {
     let dir = tempfile::TempDir::new().unwrap();
