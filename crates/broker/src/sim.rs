@@ -678,6 +678,21 @@ mod tests {
         )
     }
 
+    /// The same ticket held across sessions instead of dying with its day, for the
+    /// tests that are about something other than validity.
+    fn gtc_order(side: Side, quantity: f64, limit: f64) -> OrderRequest {
+        OrderRequest::limit(
+            "cid-1",
+            "VWCEd_EQ",
+            side,
+            quantity,
+            limit,
+            TimeValidity::Gtc,
+            "EUR",
+            at(2),
+        )
+    }
+
     fn book(config: SimConfig, capital: f64) -> SimBroker {
         SimBroker::new(config, capital).expect("valid capital")
     }
@@ -702,7 +717,7 @@ mod tests {
     #[tokio::test]
     async fn a_limit_never_crossed_stays_resting() {
         let sim = book(SimConfig::frictionless(Some("EUR".into())), 1_000.0);
-        sim.submit(&order(Side::Buy, 2.0, 9.0)).unwrap();
+        sim.submit(&gtc_order(Side::Buy, 2.0, 9.0)).unwrap();
         for day in 1..=3 {
             assert!(sim
                 .push_bar(&bar("VWCEd_EQ", day, 9.6, 9.9, 9.5, 9.7))
@@ -1023,7 +1038,7 @@ mod tests {
             ..SimConfig::frictionless(Some("EUR".into()))
         };
         let sim = book(config, 100.0);
-        sim.submit(&order(Side::Buy, 10.0, 10.0)).unwrap();
+        sim.submit(&gtc_order(Side::Buy, 10.0, 10.0)).unwrap();
         let fills = sim.push_bar(&bar("VWCEd_EQ", 2, 10.0, 10.5, 9.9, 10.2));
         assert_eq!(fills.len(), 1);
         assert_eq!(fills[0].quantity, 9.0, "(100 - 1) / 10 = 9 units");
@@ -1042,14 +1057,14 @@ mod tests {
     #[tokio::test]
     async fn sells_are_capped_by_the_holding_and_never_go_short() {
         let sim = book(SimConfig::frictionless(Some("EUR".into())), 1_000.0);
-        sim.submit(&order(Side::Sell, 3.0, 12.0)).unwrap();
+        sim.submit(&gtc_order(Side::Sell, 3.0, 12.0)).unwrap();
         assert!(sim
             .push_bar(&bar("VWCEd_EQ", 2, 12.0, 12.5, 11.5, 12.2))
             .is_empty());
         assert_eq!(sim.orders()[0].state, OrderState::Pending);
         assert!(sim.positions().await.unwrap().is_empty());
 
-        sim.submit(&order(Side::Buy, 2.0, 12.0)).unwrap();
+        sim.submit(&gtc_order(Side::Buy, 2.0, 12.0)).unwrap();
         sim.push_bar(&bar("VWCEd_EQ", 3, 12.0, 12.5, 11.5, 12.2));
         assert_eq!(sim.positions().await.unwrap()[0].quantity, 2.0);
 
