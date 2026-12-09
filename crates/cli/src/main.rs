@@ -6,7 +6,8 @@
 //! (`hold-check`), read the book (`report`), look at the demo account
 //! (`paper-check`), run one fully audited decision cycle against it
 //! (`paper-cycle`), or leave the cycles to a timer and watch them over a read-only
-//! local interface (`serve`). There is no live trading subcommand by design, and
+//! local interface (`serve`). `bitvavo-balance` reads that exchange's account and
+//! nothing else. There is no live trading subcommand by design, and
 //! `serve` refuses a policy that asks for one.
 
 mod commands;
@@ -163,6 +164,12 @@ enum Command {
         /// Rule set to judge the holding with: `baseline` or the crypto starting values.
         #[arg(long, value_name = "NAME", default_value = "baseline")]
         profile: String,
+    },
+    /// Read the Bitvavo account balance. Read-only: prices in, nothing out.
+    BitvavoBalance {
+        /// Directory holding the API key and secret files.
+        #[arg(long, value_name = "PATH")]
+        secrets_dir: Option<PathBuf>,
     },
     /// Read the Trading 212 demo account and reconcile it against the journal.
     PaperCheck {
@@ -397,6 +404,11 @@ async fn dispatch(cli: &Cli) -> Result<commands::Rendered> {
                 },
             };
             commands::hold_check(&run).context("hold check failed")
+        }
+        Command::BitvavoBalance { secrets_dir } => {
+            commands::bitvavo_balance(secrets_dir.as_deref())
+                .await
+                .context("bitvavo balance failed")
         }
         Command::PaperCheck {
             policy,

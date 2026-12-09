@@ -1009,6 +1009,58 @@ fn missing_credentials_fail_cleanly_and_never_leak_them() {
     assert!(!err.contains("SUPERSECRET"), "credentials leaked: {err}");
 }
 
+/// `bitvavo-balance` has one input — the credentials — and must say where it looked
+/// when it finds none, without ever echoing what it would have used.
+#[test]
+fn bitvavo_balance_without_credentials_names_the_places_it_tried() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let secrets = dir.path().join("secrets");
+    std::fs::create_dir_all(&secrets).unwrap();
+
+    let (out, err, ok) = stdout(
+        dir.path(),
+        &[
+            "bitvavo-balance",
+            "--secrets-dir",
+            &secrets.to_string_lossy(),
+        ],
+    );
+    assert!(
+        !ok,
+        "an account that cannot be read is not a success: {out}"
+    );
+    assert!(err.contains("tried"), "{err}");
+    assert!(err.contains("BITVAVO_API_KEY"), "{err}");
+    assert!(
+        err.contains(&secrets.to_string_lossy().to_string()),
+        "{err}"
+    );
+    assert!(!out.contains("Bitvavo-Access"), "{out}");
+
+    // An unreadable file says so without quoting what was in it. The account itself
+    // is exercised against a mock host in `commands::tests`, never from here.
+    std::fs::write(secrets.join("bitvavo-api-key"), "").unwrap();
+    std::fs::write(secrets.join("bitvavo-api-secret"), "").unwrap();
+    let (out, err, ok) = stdout(
+        dir.path(),
+        &[
+            "bitvavo-balance",
+            "--secrets-dir",
+            &secrets.to_string_lossy(),
+        ],
+    );
+    let text = format!("{out}{err}");
+    assert!(!ok, "empty secret files are not credentials: {text}");
+    assert!(!text.contains("Bitvavo-Access"), "{text}");
+    let lowered = text.to_ascii_lowercase();
+    for forbidden in ["order placed", "submitted", "withdraw", "deposit"] {
+        assert!(
+            !lowered.contains(forbidden),
+            "unexpected {forbidden}: {text}"
+        );
+    }
+}
+
 #[test]
 fn unknown_arguments_are_rejected_and_there_is_no_live_subcommand() {
     let dir = tempfile::TempDir::new().unwrap();

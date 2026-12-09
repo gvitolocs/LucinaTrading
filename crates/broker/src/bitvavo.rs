@@ -852,7 +852,8 @@ impl BitvavoClient {
     }
 
     /// `GET /balance` verbatim: a list of `{symbol, available, inOrder}` rows.
-    async fn balances(&self) -> Result<Vec<Value>> {
+    /// Read-only, and the account `bitvavo-balance` prints.
+    pub async fn balances(&self) -> Result<Vec<Value>> {
         list_rows(&self.get_signed("/balance", &[]).await?, "/balance")
     }
 
@@ -866,7 +867,7 @@ impl BitvavoClient {
 
     /// EUR price of every asset held, from the public ticker. An asset that cannot
     /// be priced contributes nothing to a total rather than a guessed number.
-    async fn euro_prices(&self) -> Vec<(String, f64)> {
+    pub async fn euro_prices(&self) -> Vec<(String, f64)> {
         let Ok(value) = self.get_public(TICKER_PRICE_PATH).await else {
             return Vec::new();
         };

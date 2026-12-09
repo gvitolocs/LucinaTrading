@@ -15,8 +15,8 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use lucina_trading_broker::{
-    reconcile_orders, Broker, ReconciliationReport, SimConfig, Trading212Client,
-    Trading212Credentials,
+    reconcile_orders, BitvavoClient, BitvavoCredentials, Broker, ReconciliationReport, SimConfig,
+    Trading212Client, Trading212Credentials,
 };
 use lucina_trading_core::{
     copenhagen, is_eu_market_hours, is_gpu_window_open, next_gpu_window_start, AccountSummary, Bar,
@@ -1111,6 +1111,132 @@ pub fn hold_check(run: &HoldCheckRun) -> Result<Rendered> {
         ));
     }
     out.line("note           read-only: no order placed or prepared, no network, no journal write");
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// bitvavo-balance
+// ---------------------------------------------------------------------------
+
+/// Bitvavo quotes amounts as decimal strings; a row without a usable number is zero
+/// held rather than a guess.
+fn balance_number(row: &Value, key: &str) -> f64 {
+    match row.get(key) {
+        Some(Value::String(text)) => text.trim().parse().unwrap_or(0.0),
+        Some(value) => value.as_f64().unwrap_or(0.0),
+        None => 0.0,
+    }
+}
+
+/// One `{symbol, available, inOrder}` row priced in EUR. EUR itself needs no
+/// ticker: it is the account currency.
+fn balance_line(row: &Value, prices: &[(String, f64)]) -> Option<Value> {
+    let symbol = row
+        .get("symbol")
+        .or_else(|| row.get("currency"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|symbol| !symbol.is_empty())?
+        .to_ascii_uppercase();
+    let available = balance_number(row, "available").max(0.0);
+    let in_order = balance_number(row, "inOrder").max(0.0);
+    let held = available + in_order;
+    let (price, unpriced) = if symbol == "EUR" {
+        (1.0, false)
+    } else {
+        match prices
+            .iter()
+            .find(|(asset, _)| asset == &symbol)
+            .map(|(_, price)| *price)
+        {
+            Some(price) => (price, false),
+            None => (0.0, true),
+        }
+    };
+    Some(json!({
+        "symbol": symbol,
+        "available": available,
+        "in_order": in_order,
+        "held": held,
+        "price_eur": if unpriced { Value::Null } else { json!(price) },
+        "value_eur": held * price,
+    }))
+}
+
+/// Read the Bitvavo account through the adapter and print what it holds.
+///
+/// Paper mode only, so the client cannot place an order even if asked: `paper`
+/// refuses every mutating route. Nothing is written to disk and no credential is
+/// ever formatted into output — `BitvavoCredentials` redacts itself.
+pub async fn bitvavo_balance(secrets_dir: Option<&Path>) -> Result<Rendered> {
+    let credentials = BitvavoCredentials::load(secrets_dir)
+        .map_err(|error| anyhow!("no Bitvavo credentials: {error}"))?;
+    bitvavo_balance_of(&BitvavoClient::paper(credentials)).await
+}
+
+/// The two reads and their rendering, split out so a mock host can answer them.
+pub async fn bitvavo_balance_of(client: &BitvavoClient) -> Result<Rendered> {
+    let rows = client.balances().await.context("bitvavo /balance failed")?;
+    let prices = client.euro_prices().await;
+    let assets: Vec<Value> = rows
+        .iter()
+        .filter_map(|row| balance_line(row, &prices))
+        .collect();
+    let total: f64 = assets
+        .iter()
+        .map(|asset| asset["value_eur"].as_f64().unwrap_or(0.0))
+        .sum();
+    let unpriced: Vec<&str> = assets
+        .iter()
+        .filter(|asset| asset["price_eur"].is_null())
+        .filter_map(|asset| asset["symbol"].as_str())
+        .collect();
+    let base = client.mode().as_str().to_ascii_uppercase();
+
+    let mut out = Rendered::new(
+        "bitvavo-balance",
+        json!({
+            "venue": "bitvavo",
+            "mode": client.mode().as_str(),
+            "base_currency": "EUR",
+            "assets": assets,
+            "total_value_eur": total,
+            "unpriced": unpriced,
+        }),
+    );
+    out.line(format!("bitvavo        {base} account, read-only (EUR)"));
+    if assets.is_empty() {
+        out.line("assets         none reported".to_string());
+    }
+    for asset in &assets {
+        let symbol = asset["symbol"].as_str().unwrap_or("?");
+        let line = match asset["price_eur"].as_f64() {
+            Some(price) => format!(
+                "{symbol:<12} {:>14.8} available, {:>14.8} in order, {:>14.8} @ {price:.4} = {:.4} EUR",
+                asset["available"].as_f64().unwrap_or(0.0),
+                asset["in_order"].as_f64().unwrap_or(0.0),
+                asset["held"].as_f64().unwrap_or(0.0),
+                asset["value_eur"].as_f64().unwrap_or(0.0),
+            ),
+            None => format!(
+                "{symbol:<12} {:>14.8} available, {:>14.8} in order, no EUR price",
+                asset["available"].as_f64().unwrap_or(0.0),
+                asset["in_order"].as_f64().unwrap_or(0.0),
+            ),
+        };
+        out.line(line);
+    }
+    out.line(format!(
+        "total          {total:.4} EUR across {} assets",
+        assets.len()
+    ));
+    if !unpriced.is_empty() {
+        out.line(format!(
+            "warning        no ticker price for {}, valued at 0.0000",
+            unpriced.join(", ")
+        ));
+    }
+    out.line("note           read-only: no order placed or prepared, nothing written");
     Ok(out)
 }
 
@@ -3132,5 +3258,108 @@ VWCEd_EQ = "global-equities"
         with_lines.line("hello");
         assert_eq!(with_lines.render(false), "hello");
         assert!(with_lines.render(true).contains("\"result\""));
+    }
+
+    async fn bitvavo_feed() -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/balance"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!([
+                {"symbol": "EUR", "available": "1000.25", "inOrder": "99.75"},
+                {"symbol": "BTC", "available": "0.5", "inOrder": "0.5"},
+                {"symbol": "ADA", "available": "10", "inOrder": "0"},
+                {"available": "5"}
+            ])))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/ticker/price"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!([
+                {"market": "BTC-EUR", "price": "46855.68"},
+                {"market": "DOGE-EUR", "price": "0.05"}
+            ])))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn paper_bitvavo(base_url: &str) -> BitvavoClient {
+        BitvavoClient::paper(BitvavoCredentials::new("test-key", "test-secret"))
+            .with_base_url(base_url)
+    }
+
+    #[tokio::test]
+    async fn the_bitvavo_balance_is_read_and_priced_without_touching_the_account() {
+        let server = bitvavo_feed().await;
+        let out = bitvavo_balance_of(&paper_bitvavo(&server.uri()))
+            .await
+            .unwrap();
+
+        assert_eq!(out.value["venue"], json!("bitvavo"));
+        assert_eq!(out.value["mode"], json!("paper"));
+        // The fourth row names no asset, so nothing is invented for it.
+        let assets = out.value["assets"].as_array().unwrap();
+        assert_eq!(assets.len(), 3, "{assets:?}");
+        let eur = &assets[0];
+        assert_eq!(eur["symbol"], json!("EUR"));
+        assert_eq!(eur["available"], json!(1000.25));
+        assert_eq!(eur["in_order"], json!(99.75));
+        assert_eq!(eur["price_eur"], json!(1.0), "EUR is the account currency");
+        assert_eq!(eur["value_eur"], json!(1100.0));
+        let btc = &assets[1];
+        assert_eq!(btc["held"], json!(1.0));
+        assert_eq!(btc["price_eur"], json!(46855.68));
+        assert!(
+            (btc["value_eur"].as_f64().unwrap() - 46855.68).abs() < 1e-6,
+            "{btc}"
+        );
+        // ADA has no ticker row: it is listed, valued at zero and named as unpriced.
+        assert_eq!(assets[2]["price_eur"], serde_json::Value::Null);
+        assert_eq!(assets[2]["value_eur"], json!(0.0));
+        assert_eq!(out.value["unpriced"], json!(["ADA"]));
+        assert!(
+            (out.value["total_value_eur"].as_f64().unwrap() - 47955.68).abs() < 1e-6,
+            "{}",
+            out.value["total_value_eur"]
+        );
+
+        let text = out.render(false);
+        assert!(text.contains("read-only"), "{text}");
+        assert!(text.contains("no ticker price"), "{text}");
+
+        let requests = server.received_requests().await.unwrap();
+        let paths: Vec<String> = requests
+            .iter()
+            .map(|request| request.url.path().to_string())
+            .collect();
+        assert_eq!(paths, vec!["/balance", "/ticker/price"]);
+        let signed = requests
+            .iter()
+            .find(|request| request.url.path() == "/balance")
+            .unwrap();
+        assert_eq!(
+            signed
+                .headers
+                .get("bitvavo-access-key")
+                .expect("the balance read is signed")
+                .to_str()
+                .unwrap(),
+            "test-key"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_balance_output_never_carries_a_credential() {
+        let server = bitvavo_feed().await;
+        let out = bitvavo_balance_of(&paper_bitvavo(&server.uri()))
+            .await
+            .unwrap();
+        assert!(out.render(false).contains("EUR"));
+        for rendered in [out.render(false), out.render(true)] {
+            assert!(!rendered.contains("test-key"), "{rendered}");
+            assert!(!rendered.contains("test-secret"), "{rendered}");
+        }
+        let debug = format!("{:?}", BitvavoCredentials::new("test-key", "test-secret"));
+        assert!(!debug.contains("test-secret"), "{debug}");
     }
 }
