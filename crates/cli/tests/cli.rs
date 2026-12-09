@@ -365,6 +365,95 @@ fn the_template_policy_refuses_to_invent_capital() {
     assert!(!dir.path().join("journal.db").exists(), "{out}");
 }
 
+/// A percentage venue fee is what an exchange charges, as opposed to the flat
+/// per-order commission a stock broker does. It must default to nothing, reach the
+/// costs report on both sides of a round trip and be named on the costs line.
+#[test]
+fn backtest_charges_a_percentage_fee_per_fill_and_reports_it() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mybook = dir.path().join("mybook");
+    std::fs::create_dir_all(&mybook).unwrap();
+    let policy = funded_policy(dir.path());
+    let mybook = mybook.to_string_lossy().into_owned();
+    let shared = [
+        "backtest",
+        "--symbol",
+        "VWCEd_EQ",
+        "--policy",
+        &policy,
+        "--mybook",
+        &mybook,
+        "--synthetic-demo",
+        "--bars",
+        "200",
+        "--seed",
+        "11",
+        "--commission-per-order",
+        "1.0",
+    ];
+    let trade = |name: &str, json: bool, extra: &[&str]| -> (String, String, bool) {
+        let journal = dir.path().join(name).to_string_lossy().into_owned();
+        let mut args: Vec<&str> = Vec::new();
+        if json {
+            args.push("--json");
+        }
+        args.extend(shared.iter().copied());
+        args.extend(["--journal", &journal]);
+        args.extend(extra);
+        let output = invoke(dir.path(), &args);
+        (
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+            output.status.success(),
+        )
+    };
+
+    let (out, err, ok) = trade("untaxed.db", true, &[]);
+    assert!(ok, "{err}");
+    let free: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+    assert_eq!(
+        free["cost_model"]["fee_bps"], 0.0,
+        "no flag means no venue fee"
+    );
+    assert_eq!(free["report"]["costs"]["fee"], 0.0);
+
+    let (out, err, ok) = trade("taxed.db", true, &["--fee-bps", "250"]);
+    assert!(ok, "{err}");
+    let paid: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+    assert_eq!(paid["cost_model"]["fee_bps"], 250.0);
+    let costs = &paid["report"]["costs"];
+    let fee = costs["fee"].as_f64().unwrap();
+    assert!(fee > 0.0, "2.5% of every fill is not nothing: {costs}");
+    let itemised = costs["commission"].as_f64().unwrap()
+        + fee
+        + costs["spread_cost"].as_f64().unwrap()
+        + costs["slippage_cost"].as_f64().unwrap()
+        + costs["fx_fee"].as_f64().unwrap();
+    let total = paid["report"]["total_costs"].as_f64().unwrap();
+    assert!(
+        (total - itemised).abs() < 1e-6,
+        "the fee must be counted, not just printed: {total} vs {itemised}"
+    );
+
+    let (out, err, ok) = trade("taxed-text.db", false, &["--fee-bps", "250"]);
+    assert!(ok, "{err}");
+    let line = out
+        .lines()
+        .find(|line| line.starts_with("costs"))
+        .expect("a costs line");
+    let shown = line
+        .split("fee ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|value| value.parse::<f64>().ok())
+        .expect("the fee is itemised on the costs line");
+    assert!((shown - fee).abs() < 1e-4, "{shown} is not {fee}: {line}");
+
+    let (_, err, ok) = trade("negative.db", false, &["--fee-bps=-1"]);
+    assert!(!ok, "a negative toll cannot be accepted: {err}");
+    assert!(err.contains("--fee-bps"), "{err}");
+}
+
 #[test]
 fn a_malformed_csv_is_rejected_with_the_offending_line() {
     let dir = tempfile::TempDir::new().unwrap();

@@ -122,6 +122,9 @@ enum Command {
         /// Currency conversion fee, in basis points, for foreign listings.
         #[arg(long, value_name = "BPS", default_value_t = 0.0)]
         fx_fee_bps: f64,
+        /// Venue fee on every fill, buy and sell, in basis points of fill notional.
+        #[arg(long, value_name = "BPS", default_value_t = 0.0)]
+        fee_bps: f64,
     },
     /// Report what the book is worth, up or down by how much, and why.
     Report {
@@ -283,6 +286,7 @@ async fn dispatch(cli: &Cli) -> Result<commands::Rendered> {
             spread_bps,
             slippage_bps,
             fx_fee_bps,
+            fee_bps,
         } => {
             let paths = Paths {
                 mybook: mybook.clone(),
@@ -293,12 +297,14 @@ async fn dispatch(cli: &Cli) -> Result<commands::Rendered> {
                 spread_bps: *spread_bps,
                 slippage_bps: *slippage_bps,
                 fx_fee_bps: *fx_fee_bps,
+                fee_bps: *fee_bps,
             };
             for (name, value) in [
                 ("commission-per-order", *commission_per_order),
                 ("spread-bps", *spread_bps),
                 ("slippage-bps", *slippage_bps),
                 ("fx-fee-bps", *fx_fee_bps),
+                ("fee-bps", *fee_bps),
                 ("bars", *bars as f64),
             ] {
                 if !value.is_finite() || value < 0.0 {

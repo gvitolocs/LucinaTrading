@@ -169,6 +169,9 @@ fn paper_costs(policy: &CapitalPolicy) -> SimConfig {
         spread_bps: 0.0,
         slippage_bps: 0.0,
         fx_fee_bps: 0.0,
+        // The book charges the venue as a flat per-order commission, not a
+        // percentage of notional, so there is no fee to model here.
+        fee_bps: 0.0,
         base_currency: Some(
             policy
                 .base_currency

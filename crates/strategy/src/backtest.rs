@@ -1097,6 +1097,7 @@ mod tests {
             spread_bps: 20.0,
             slippage_bps: 10.0,
             fx_fee_bps: 15.0,
+            fee_bps: 0.0,
             base_currency: Some("EUR".into()),
             fractional_instruments: Vec::new(),
             fractional_quantity_step: None,

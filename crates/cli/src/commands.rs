@@ -590,6 +590,8 @@ pub struct CostModel {
     pub spread_bps: f64,
     pub slippage_bps: f64,
     pub fx_fee_bps: f64,
+    /// Venue toll on every fill, both directions, in basis points of notional.
+    pub fee_bps: f64,
 }
 
 impl CostModel {
@@ -598,6 +600,7 @@ impl CostModel {
             && self.spread_bps == 0.0
             && self.slippage_bps == 0.0
             && self.fx_fee_bps == 0.0
+            && self.fee_bps == 0.0
     }
 }
 
@@ -685,6 +688,7 @@ pub fn backtest(run: &BacktestRun) -> Result<Rendered> {
             spread_bps: run.costs.spread_bps,
             slippage_bps: run.costs.slippage_bps,
             fx_fee_bps: run.costs.fx_fee_bps,
+            fee_bps: run.costs.fee_bps,
             base_currency: Some(base_currency.clone()),
             fractional_instruments: policy.fractional_instruments.clone(),
             fractional_quantity_step: policy.fractional_quantity_step,
@@ -740,6 +744,7 @@ pub fn backtest(run: &BacktestRun) -> Result<Rendered> {
                 "spread_bps": run.costs.spread_bps,
                 "slippage_bps": run.costs.slippage_bps,
                 "fx_fee_bps": run.costs.fx_fee_bps,
+                "fee_bps": run.costs.fee_bps,
             },
             "journal": journal_path,
             "replication": replication,
@@ -753,9 +758,10 @@ pub fn backtest(run: &BacktestRun) -> Result<Rendered> {
         report.starting_capital, report.ending_capital, report.base_currency
     ));
     out.line(format!(
-        "costs          {:.4} total (commission {:.4} spread {:.4} slippage {:.4} fx {:.4})",
+        "costs          {:.4} total (commission {:.4} fee {:.4} spread {:.4} slippage {:.4} fx {:.4})",
         report.total_costs,
         report.costs.commission,
+        report.costs.fee,
         report.costs.spread_cost,
         report.costs.slippage_cost,
         report.costs.fx_fee,
@@ -833,8 +839,9 @@ pub fn backtest(run: &BacktestRun) -> Result<Rendered> {
     }
     if run.costs.frictionless() {
         out.line(
-            "warning        modelled costs are zero; pass --commission-per-order, --spread-bps, \
-             --slippage-bps and --fx-fee-bps to charge the strategy the way a real broker would",
+            "warning        modelled costs are zero; pass --commission-per-order, --fee-bps, \
+             --spread-bps, --slippage-bps and --fx-fee-bps to charge the strategy the way a real \
+             broker would",
         );
     }
     Ok(out)
@@ -2323,6 +2330,7 @@ VWCEd_EQ = "global-equities"
                 spread_bps: 10.0,
                 slippage_bps: 5.0,
                 fx_fee_bps: 0.0,
+                fee_bps: 0.0,
             },
             paths: paths.clone(),
             now: fixed_now(),
@@ -2360,6 +2368,51 @@ VWCEd_EQ = "global-equities"
 
         let replay = backtest(&run).unwrap();
         assert_eq!(replay.value["report"], out.value["report"]);
+    }
+
+    #[test]
+    fn a_percentage_fee_is_charged_per_fill_and_itemised() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let policy = dir.path().join("policy.toml");
+        funded_policy(&policy);
+        std::fs::create_dir_all(dir.path().join("mybook")).unwrap();
+        let paths = Paths {
+            mybook: Some(dir.path().join("mybook")),
+            journal: Some(dir.path().join("fee.db")),
+        };
+        let run = BacktestRun {
+            symbol: "VWCEd_EQ".to_string(),
+            benchmark: None,
+            policy_path: policy,
+            synthetic_demo: true,
+            bars: 200,
+            seed: 11,
+            costs: CostModel {
+                commission_per_order: 0.0,
+                spread_bps: 0.0,
+                slippage_bps: 0.0,
+                fx_fee_bps: 0.0,
+                fee_bps: 250.0,
+            },
+            paths,
+            now: fixed_now(),
+        };
+
+        let out = backtest(&run).unwrap();
+        assert_eq!(out.value["cost_model"]["fee_bps"], json!(250.0));
+        let costs = &out.value["report"]["costs"];
+        let fee = costs["fee"].as_f64().unwrap();
+        assert!(fee > 0.0, "2.5% of every fill has to show up: {costs}");
+        assert_eq!(costs["commission"], json!(0.0), "nothing else was charged");
+        assert!(
+            (out.value["report"]["total_costs"].as_f64().unwrap() - fee).abs() < 1e-6,
+            "the toll is the whole cost of this run: {}",
+            out.value["report"]["total_costs"]
+        );
+        assert!(
+            !out.render(false).contains("modelled costs are zero"),
+            "a percentage toll is not frictionless"
+        );
     }
 
     #[test]
