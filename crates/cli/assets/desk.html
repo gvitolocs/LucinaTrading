@@ -1,0 +1,1207 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<title>Lucina Trading · Desk</title>
+<style>
+  :root {
+    --bg: #f4f6f9;
+    --panel: #ffffff;
+    --panel-2: #eceff4;
+    --line: #d9dee6;
+    --line-soft: #e7ebf1;
+    --ink: #141b25;
+    --dim: #5c6878;
+    --accent: #2f6feb;
+    --accent-ink: #ffffff;
+    --good: #0d7a52;
+    --bad: #b3261e;
+    --warn: #8a5a00;
+    --band-1: #8f1d14;
+    --band-2: #d1584b;
+    --band-3: #98a2b1;
+    --band-4: #3f9e6e;
+    --band-5: #0d7a52;
+    --shadow: 0 1px 2px rgba(16, 24, 40, .05), 0 2px 6px rgba(16, 24, 40, .07);
+    --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0b0e14;
+      --panel: #131824;
+      --panel-2: #1a2130;
+      --line: #252f42;
+      --line-soft: #1e2735;
+      --ink: #d8dfeb;
+      --dim: #8b97ad;
+      --accent: #6aa6ff;
+      --accent-ink: #08101d;
+      --good: #4fd1a5;
+      --bad: #ff7b72;
+      --warn: #ffc46b;
+      --band-1: #ff7b72;
+      --band-2: #e0917f;
+      --band-3: #6b7688;
+      --band-4: #4fd1a5;
+      --band-5: #23a97c;
+      --shadow: 0 1px 2px rgba(0, 0, 0, .5);
+    }
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+    font-variant-numeric: tabular-nums;
+    padding: 0 clamp(10px, 3vw, 28px) 28px;
+    padding-bottom: calc(28px + env(safe-area-inset-bottom));
+  }
+
+  [hidden] { display: none !important; }
+
+  .wrap { max-width: 1120px; margin: 0 auto; }
+
+  .sr-only {
+    position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+    overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+  }
+
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+
+  /* ---- header ---- */
+
+  header.top {
+    display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px;
+    padding: 16px 0 12px; border-bottom: 1px solid var(--line); margin-bottom: 14px;
+  }
+  header.top h1 { font-size: 18px; margin: 0; letter-spacing: .2px; }
+  header.top .sub { font-size: 12.5px; color: var(--dim); }
+  header.top .spacer { flex: 1 1 auto; }
+  header.top .stamp { font: 12px var(--mono); color: var(--dim); }
+
+  .banner {
+    border: 1px solid var(--line); background: var(--panel); color: var(--ink);
+    border-radius: 10px; padding: 10px 12px; font-size: 13.5px; margin-bottom: 14px;
+    display: flex; gap: 10px; align-items: flex-start; box-shadow: var(--shadow);
+  }
+  .banner.error { border-color: var(--bad); color: var(--bad); background: var(--panel); }
+  .banner.warn { border-color: var(--warn); color: var(--warn); }
+  .banner .spacer { flex: 1 1 auto; }
+  .banner button { min-height: 36px; padding: 4px 10px; font-size: 12.5px; }
+
+  /* ---- tabs ---- */
+
+  .tabs {
+    display: flex; gap: 6px; overflow-x: auto; padding: 2px 0 10px;
+    scrollbar-width: thin; -webkit-overflow-scrolling: touch;
+  }
+  .tab {
+    flex: 0 0 auto; min-height: 44px; padding: 8px 15px; font: inherit; font-size: 14px;
+    color: var(--dim); background: var(--panel); border: 1px solid var(--line);
+    border-radius: 999px; cursor: pointer; white-space: nowrap;
+  }
+  .tab[aria-selected="true"] {
+    background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600;
+  }
+  .tab .count {
+    font: 11px var(--mono); margin-left: 6px; opacity: .8;
+  }
+
+  /* ---- panels, cards ---- */
+
+  .panel { padding-bottom: 8px; }
+  .panel-head {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 4px 0 12px;
+  }
+  .panel-head h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .09em; color: var(--dim); margin: 0; font-weight: 600; }
+  .panel-head .spacer { flex: 1 1 auto; }
+
+  .card {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+    padding: 14px; margin-bottom: 12px; box-shadow: var(--shadow);
+  }
+  .card > h3 { font-size: 15px; margin: 0; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .card > h4 {
+    font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--dim);
+    margin: 16px 0 6px; font-weight: 600;
+  }
+  .card .foot { font-size: 12px; color: var(--dim); margin-top: 10px; }
+
+  dl.kv, .card dl, .prop dl, .sheet dl {
+    display: grid; grid-template-columns: auto 1fr; gap: 4px 16px; margin: 10px 0 0; font-size: 13px;
+  }
+  dl.kv dt, .card dl dt, .prop dl dt, .sheet dl dt { color: var(--dim); }
+  dl.kv dd, .card dl dd, .prop dl dd, .sheet dl dd { margin: 0; font-family: var(--mono); word-break: break-word; }
+
+  .venues { display: grid; gap: 12px; grid-template-columns: 1fr; }
+  @media (min-width: 860px) { .venues { grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); } }
+
+  .kpi { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px; }
+  .kpi .value { font: 30px/1.1 var(--mono); letter-spacing: -.5px; }
+  .kpi .unit { font: 13px var(--mono); color: var(--dim); }
+
+  /* ---- badges, chips, pills ---- */
+
+  .badge {
+    font: 11px/1.6 var(--mono); text-transform: uppercase; letter-spacing: .06em;
+    border: 1px solid var(--line); border-radius: 999px; padding: 1px 9px; color: var(--dim);
+    background: var(--panel-2);
+  }
+  .badge.live { color: var(--bad); border-color: var(--bad); }
+  .badge.paper { color: var(--accent); border-color: var(--accent); }
+  .badge.off { color: var(--dim); }
+
+  .chip {
+    display: inline-flex; align-items: center; gap: 6px; font: 12px var(--mono);
+    border: 1px solid var(--line); border-radius: 8px; padding: 3px 8px; background: var(--panel-2);
+  }
+  .chip.enter { color: var(--good); border-color: var(--good); }
+  .chip.exit { color: var(--bad); border-color: var(--bad); }
+  .chip.hold { color: var(--dim); }
+
+  .pill {
+    font: 10.5px/1.7 var(--mono); border: 1px solid var(--line); border-radius: 999px;
+    padding: 0 7px; color: var(--dim); background: var(--panel);
+  }
+  .pill.real { color: var(--good); border-color: var(--good); }
+  .pill.promising { color: var(--warn); border-color: var(--warn); }
+  .pill.none { color: var(--dim); }
+
+  .muted { color: var(--dim); }
+  .pos { color: var(--good); }
+  .neg { color: var(--bad); }
+  .mono { font-family: var(--mono); }
+  .right { text-align: right; }
+
+  /* ---- tables ---- */
+
+  .scroller { overflow-x: auto; -webkit-overflow-scrolling: touch; margin: 0 -4px; }
+  table.data { width: 100%; border-collapse: collapse; font: 12.5px var(--mono); }
+  table.data th, table.data td {
+    text-align: right; padding: 7px 8px; border-bottom: 1px solid var(--line-soft); white-space: nowrap;
+    vertical-align: top;
+  }
+  table.data th {
+    color: var(--dim); font-weight: 600; font-size: 10.5px; text-transform: uppercase; letter-spacing: .06em;
+    position: sticky; top: 0; background: var(--panel);
+  }
+  table.data th:first-child, table.data td:first-child { text-align: left; }
+  table.data tbody tr:last-child td { border-bottom: 0; }
+  table.data td.wrap { white-space: normal; min-width: 180px; text-align: left; font-family: inherit; }
+  table.data caption { text-align: left; }
+
+  .empty { font-size: 13px; color: var(--dim); padding: 8px 2px; }
+
+  /* ---- controls ---- */
+
+  button.btn {
+    font: inherit; font-size: 14px; min-height: 44px; padding: 8px 14px; cursor: pointer;
+    color: var(--ink); background: var(--panel-2); border: 1px solid var(--line); border-radius: 9px;
+  }
+  button.btn:hover:not(:disabled) { border-color: var(--accent); }
+  button.btn:disabled { opacity: .45; cursor: not-allowed; }
+  button.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+  button.btn.danger { color: var(--bad); border-color: var(--bad); }
+  button.btn.small { min-height: 44px; font-size: 13px; padding: 6px 12px; }
+  button.btn.block { width: 100%; }
+
+  .btn-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  .btn-row .spacer { flex: 1 1 auto; }
+
+  input, select, textarea {
+    font: inherit; font-size: 15px; color: var(--ink); background: var(--panel);
+    border: 1px solid var(--line); border-radius: 9px; padding: 9px 11px; min-height: 44px; width: 100%;
+  }
+  input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+  input[type="checkbox"] { width: 22px; min-height: 22px; height: 22px; padding: 0; accent-color: var(--accent); }
+  select { appearance: none; -webkit-appearance: none; background-image: none; padding-right: 30px; }
+
+  .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; }
+  .field > label { font-size: 12.5px; color: var(--dim); font-weight: 600; }
+  .field .hint { font-size: 11.5px; color: var(--dim); }
+  .field-row { display: flex; flex-wrap: wrap; gap: 12px; }
+  .field-row > .field { flex: 1 1 150px; }
+  .check { display: flex; align-items: center; gap: 9px; min-height: 44px; font-size: 14px; }
+  .check > label { flex: 1 1 auto; }
+
+  .segmented { display: inline-flex; border: 1px solid var(--line); border-radius: 9px; overflow: hidden; background: var(--panel); }
+  .segmented button {
+    font: inherit; font-size: 13px; min-height: 44px; padding: 8px 14px; border: 0; cursor: pointer;
+    background: transparent; color: var(--dim);
+  }
+  .segmented button + button { border-left: 1px solid var(--line); }
+  .segmented button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
+
+  /* ---- notices ---- */
+
+  .notice {
+    border: 1px solid var(--line); border-left: 3px solid var(--accent); background: var(--panel);
+    border-radius: 9px; padding: 9px 12px; font-size: 13px; margin: 10px 0;
+  }
+  .notice.warn { border-left-color: var(--warn); }
+  .notice.bad { border-left-color: var(--bad); }
+  .notice.good { border-left-color: var(--good); }
+  .notice p { margin: 0 0 6px; }
+  .notice p:last-child { margin-bottom: 0; }
+
+  .err-box {
+    border: 1px solid var(--bad); color: var(--bad); background: var(--panel);
+    border-radius: 9px; padding: 9px 12px; font-size: 13px; margin-bottom: 12px;
+  }
+
+  /* ---- meter ---- */
+
+  .gauge-wrap { display: flex; flex-direction: column; align-items: center; gap: 4px; }
+  .gauge { width: 100%; max-width: 340px; height: auto; display: block; }
+  .gauge .band { fill: none; stroke-width: 15; }
+  .gauge .tick { stroke: var(--dim); stroke-width: 1; opacity: .55; }
+  .gauge .tick-label { font: 10px var(--mono); fill: var(--dim); }
+  .gauge .needle { stroke: var(--ink); stroke-width: 3; stroke-linecap: round; }
+  .gauge .hub { fill: var(--ink); }
+  .gauge .hub-ring { fill: var(--panel); stroke: var(--ink); stroke-width: 2; }
+  .gauge-reading { text-align: center; }
+  .gauge-reading .label { font-size: 22px; font-weight: 650; letter-spacing: .2px; }
+  .gauge-reading .score { font: 13px var(--mono); color: var(--dim); margin-top: 2px; }
+  .gauge-reading .conf { font: 12px var(--mono); color: var(--dim); margin-top: 6px; }
+
+  .conf-track { height: 6px; border-radius: 3px; background: var(--panel-2); border: 1px solid var(--line); overflow: hidden; max-width: 260px; margin: 6px auto 0; }
+  .conf-fill { height: 100%; background: var(--accent); }
+
+  .comp { border-top: 1px solid var(--line-soft); padding: 12px 0 4px; }
+  .comp:first-of-type { border-top: 0; }
+  .comp-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+  .comp-head .name { font-size: 14px; font-weight: 600; }
+  .comp-head .weight { font: 11.5px var(--mono); color: var(--dim); }
+  .comp-head .score { font: 13px var(--mono); margin-left: auto; }
+  .comp-groups { font: 11.5px var(--mono); color: var(--dim); margin-top: 4px; }
+
+  .bar-track {
+    position: relative; height: 12px; margin: 8px 0 4px; border-radius: 6px;
+    background: var(--panel-2); border: 1px solid var(--line); overflow: hidden;
+  }
+  .bar-track::after {
+    content: ""; position: absolute; left: 50%; top: 0; bottom: 0; width: 1px; background: var(--line);
+  }
+  .bar-fill { position: absolute; top: 0; bottom: 0; background: var(--accent); }
+  .bar-fill.pos { background: var(--good); }
+  .bar-fill.neg { background: var(--bad); }
+  .bar-scale { display: flex; justify-content: space-between; font: 10px var(--mono); color: var(--dim); }
+
+  details.votes { margin-top: 8px; border: 1px solid var(--line-soft); border-radius: 9px; background: var(--panel); }
+  details.votes > summary {
+    cursor: pointer; min-height: 44px; display: flex; align-items: center; gap: 8px;
+    padding: 8px 12px; font-size: 13px; list-style: none;
+  }
+  details.votes > summary::-webkit-details-marker { display: none; }
+  details.votes > summary::before { content: "▸"; color: var(--dim); font-size: 12px; }
+  details.votes[open] > summary::before { content: "▾"; }
+  details.votes > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  details.votes .inner { padding: 0 10px 10px; overflow-x: auto; }
+
+  .disclaimer {
+    border: 1px dashed var(--line); border-radius: 9px; padding: 10px 12px;
+    font-size: 12.5px; color: var(--dim); margin-top: 14px; background: var(--panel);
+  }
+
+  /* ---- signals ---- */
+
+  .sig-row { border-bottom: 1px solid var(--line-soft); padding: 12px 0; }
+  .sig-row:last-child { border-bottom: 0; }
+  .sig-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .sig-top .symbol { font: 15px var(--mono); font-weight: 600; }
+  .sig-top .spacer { flex: 1 1 auto; }
+  .sig-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .sig-holding { margin-top: 9px; font-size: 13px; }
+  .meter-chip {
+    display: inline-flex; align-items: center; gap: 7px; font: 12px var(--mono);
+    border: 1px solid var(--line); border-radius: 999px; padding: 3px 10px; background: var(--panel-2);
+  }
+  .meter-chip .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dim); }
+  .meter-chip.strong-buy .dot, .meter-chip.buy .dot { background: var(--good); }
+  .meter-chip.sell .dot, .meter-chip.strong-sell .dot { background: var(--bad); }
+  .meter-chip.neutral .dot { background: var(--band-3); }
+
+  /* ---- proposals ---- */
+
+  .prop { border: 1px solid var(--line); border-radius: 12px; background: var(--panel); padding: 14px; margin-bottom: 12px; box-shadow: var(--shadow); }
+  .prop-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .prop-head .symbol { font: 16px var(--mono); font-weight: 650; }
+  .prop-head .spacer { flex: 1 1 auto; }
+  .prop-head .status { font: 11px var(--mono); text-transform: uppercase; letter-spacing: .06em; }
+  .prop-head .status.open { color: var(--accent); }
+  .prop-head .status.placed { color: var(--good); }
+  .prop-head .status.rejected, .prop-head .status.failed, .prop-head .status.unknown { color: var(--bad); }
+  .prop-head .status.expired, .prop-head .status.approved { color: var(--dim); }
+  .prop ul { margin: 8px 0 0; padding-left: 20px; font-size: 13px; }
+  .prop ul li { margin-bottom: 3px; }
+  .prop .label { font-size: 11px; text-transform: uppercase; letter-spacing: .07em; color: var(--dim); margin-top: 12px; font-weight: 600; }
+  .countdown { font: 12px var(--mono); color: var(--warn); }
+  .countdown.expired { color: var(--bad); }
+
+  .code-input {
+    font: 26px/1.2 var(--mono); letter-spacing: 10px; text-align: center; width: 100%;
+    max-width: 240px; margin: 0 auto; display: block;
+  }
+  .code-wrap { text-align: center; margin: 14px 0; }
+  .code-wrap .cd { font: 12px var(--mono); color: var(--dim); margin-top: 6px; }
+
+  .outcome { border-radius: 10px; padding: 12px; margin-top: 12px; font-size: 13.5px; border: 1px solid var(--line); }
+  .outcome.placed { border-color: var(--good); }
+  .outcome.failed { border-color: var(--bad); }
+  .outcome.unknown { border-color: var(--warn); }
+  .outcome h4 { margin: 0 0 6px; font-size: 14px; }
+  .outcome.placed h4 { color: var(--good); }
+  .outcome.failed h4 { color: var(--bad); }
+  .outcome.unknown h4 { color: var(--warn); }
+
+  /* ---- strategies / watchlist ---- */
+
+  .reg { display: grid; gap: 10px; }
+  .reg-item { border: 1px solid var(--line-soft); border-radius: 10px; padding: 10px 12px; background: var(--panel); }
+  .reg-item .id { font: 12.5px var(--mono); color: var(--accent); }
+  .reg-item .nm { font-size: 14px; font-weight: 600; margin-top: 2px; }
+  .reg-item .ds { font-size: 12.5px; color: var(--dim); margin-top: 4px; }
+  .reg-item .pm { font: 11.5px var(--mono); color: var(--dim); margin-top: 6px; word-break: break-word; }
+
+  .wl-item { border: 1px solid var(--line-soft); border-radius: 10px; padding: 12px; margin-bottom: 10px; background: var(--panel); }
+  .wl-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .wl-head .symbol { font: 15px var(--mono); font-weight: 650; }
+  .wl-head .spacer { flex: 1 1 auto; }
+  .strat-pick { display: grid; gap: 2px; margin-top: 8px; }
+
+  .unsaved { font-size: 12.5px; color: var(--warn); }
+
+  /* ---- sheet ---- */
+
+  .overlay {
+    position: fixed; inset: 0; z-index: 60; background: rgba(6, 10, 16, .55);
+    display: flex; align-items: flex-end; justify-content: center;
+  }
+  .sheet {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 16px 16px 0 0;
+    width: 100%; max-width: 560px; max-height: 90vh; overflow-y: auto; padding: 18px;
+    padding-bottom: calc(18px + env(safe-area-inset-bottom));
+    -webkit-overflow-scrolling: touch;
+  }
+  .sheet h3 { margin: 0 0 4px; font-size: 17px; }
+  .sheet .sheet-sub { font-size: 12.5px; color: var(--dim); margin-bottom: 12px; }
+  .sheet dl { font-size: 13.5px; }
+  .sheet ul { margin: 8px 0 0; padding-left: 20px; font-size: 13.5px; }
+  .sheet .btn-row { position: sticky; bottom: 0; background: var(--panel); padding-top: 12px; }
+  @media (min-width: 720px) {
+    .overlay { align-items: center; padding: 24px; }
+    .sheet { border-radius: 16px; max-height: 86vh; }
+  }
+
+  footer.site {
+    margin-top: 26px; padding-top: 14px; border-top: 1px solid var(--line);
+    font-size: 12px; color: var(--dim);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { animation-duration: .001ms !important; transition-duration: .001ms !important; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header class="top">
+    <h1>Lucina Trading</h1>
+    <span class="sub">the desk</span>
+    <span class="spacer"></span>
+    <span class="stamp" id="stamp">not loaded yet</span>
+  </header>
+
+  <div class="banner" id="banner" role="status" aria-live="polite" hidden>
+    <span id="banner-text"></span>
+    <span class="spacer"></span>
+    <button class="btn small" id="banner-action" type="button" hidden></button>
+  </div>
+
+  <div class="tabs" role="tablist" aria-label="Desk sections" id="tabs">
+    <button class="tab" id="tab-desk" type="button" role="tab" aria-selected="true" aria-controls="panel-desk">Desk</button>
+  </div>
+
+  <main id="main">
+
+    <section class="panel" id="panel-desk" role="tabpanel" aria-labelledby="tab-desk" tabindex="0">
+      <div class="panel-head">
+        <h2>Account</h2>
+        <span class="spacer"></span>
+        <button class="btn small" id="desk-refresh" type="button">Refresh</button>
+      </div>
+      <div class="err-box" id="desk-error" role="alert" hidden></div>
+      <div id="desk-body"></div>
+    </section>
+
+  </main>
+
+  <footer class="site">
+    <p>This page holds nothing between reloads: every number here was read from the desk a moment ago and is kept in memory only.
+    Nothing is placed, cancelled or approved without the confirmation step that asks for it.</p>
+  </footer>
+
+</div>
+
+<div class="overlay" id="overlay" hidden>
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" id="sheet">
+    <h3 id="sheet-title"></h3>
+    <div class="sheet-sub" id="sheet-sub"></div>
+    <div id="sheet-body"></div>
+    <div class="btn-row" id="sheet-actions"></div>
+  </div>
+</div>
+
+<script>
+"use strict";
+
+/* ------------------------------------------------------------------ helpers */
+
+function $(id) { return document.getElementById(id); }
+
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== null && text !== undefined) node.textContent = String(text);
+  return node;
+}
+
+function clear(node) {
+  while (node.firstChild) node.removeChild(node.firstChild);
+  return node;
+}
+
+function pick(source, names) {
+  if (!source) return null;
+  for (let i = 0; i < names.length; i++) {
+    const value = source[names[i]];
+    if (value !== null && value !== undefined) return value;
+  }
+  return null;
+}
+
+function has(source, names) {
+  return pick(source, names) !== null;
+}
+
+function asArray(value) {
+  return Array.isArray(value) ? value : [];
+}
+
+function asText(value) {
+  if (value === null || value === undefined) return "";
+  return String(value);
+}
+
+/* ------------------------------------------------------------- formatting */
+
+function groupDigits(intPart) {
+  return intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
+function fmtNum(value, decimals) {
+  const n = Number(value);
+  if (!isFinite(n)) return "—";
+  const dp = decimals === undefined ? 2 : decimals;
+  const fixed = Math.abs(n).toFixed(dp);
+  const parts = fixed.split(".");
+  const grouped = groupDigits(parts[0]);
+  const sign = n < 0 ? "−" : "";
+  return sign + (parts.length > 1 ? grouped + "." + parts[1] : grouped);
+}
+
+function fmtSigned(value, decimals) {
+  const n = Number(value);
+  if (!isFinite(n)) return "—";
+  const body = fmtNum(Math.abs(n), decimals);
+  if (n === 0) return body;
+  return (n > 0 ? "+" : "−") + body;
+}
+
+function fmtQty(value) {
+  const n = Number(value);
+  if (!isFinite(n)) return "—";
+  const fixed = n.toFixed(8);
+  return fixed.replace(/\.?0+$/, "") || "0";
+}
+
+function fmtPrice(value) {
+  const n = Number(value);
+  if (!isFinite(n)) return "—";
+  const abs = Math.abs(n);
+  const dp = abs >= 1000 ? 2 : abs >= 1 ? 4 : 6;
+  return fmtNum(n, dp);
+}
+
+function fmtPct(value, decimals) {
+  const n = Number(value);
+  if (!isFinite(n)) return "—";
+  return fmtNum(n * 100, decimals === undefined ? 1 : decimals) + "%";
+}
+
+function currencyOf(overview) {
+  const base = pick(overview && overview.policy, ["baseCurrency", "base_currency"]);
+  return asText(base) || "EUR";
+}
+
+function fmtMoney(value, currency) {
+  const n = Number(value);
+  if (!isFinite(n)) return "—";
+  return fmtNum(n, 2) + " " + (currency || "EUR");
+}
+
+function toneClass(value) {
+  const n = Number(value);
+  if (!isFinite(n) || n === 0) return "muted";
+  return n > 0 ? "pos" : "neg";
+}
+
+function toDate(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "number") {
+    if (!isFinite(value)) return null;
+    return new Date(value > 1e12 ? value : value * 1000);
+  }
+  const text = String(value).trim();
+  if (!text) return null;
+  if (/^-?\d+(\.\d+)?$/.test(text)) {
+    const n = Number(text);
+    return new Date(n > 1e12 ? n : n * 1000);
+  }
+  const parsed = Date.parse(text);
+  return isFinite(parsed) ? new Date(parsed) : null;
+}
+
+function fmtStamp(value) {
+  const date = toDate(value);
+  if (!date) return "—";
+  const hh = String(date.getHours()).padStart(2, "0");
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  return day + "-" + month + " " + hh + ":" + mm;
+}
+
+function fmtClock(date) {
+  const hh = String(date.getHours()).padStart(2, "0");
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  const ss = String(date.getSeconds()).padStart(2, "0");
+  return hh + ":" + mm + ":" + ss;
+}
+
+function prettyToken(value) {
+  const text = asText(value);
+  if (!text) return "—";
+  return text.replace(/[_-]+/g, " ").replace(/\b\w/g, function (c) { return c.toUpperCase(); });
+}
+
+function scoreTone(score) {
+  const n = Number(score);
+  if (!isFinite(n)) return "muted";
+  if (n > 0.5) return "pos";
+  if (n > 0.1) return "pos";
+  if (n < -0.5) return "neg";
+  if (n < -0.1) return "neg";
+  return "muted";
+}
+
+function labelKey(label) {
+  return asText(label).toLowerCase().replace(/[\s_]+/g, "-");
+}
+
+/* --------------------------------------------------------------- the api */
+
+function ApiError(code, message, status) {
+  this.name = "ApiError";
+  this.code = code || "error";
+  this.message = message || "the desk did not say why";
+  this.status = status || 0;
+}
+ApiError.prototype = Object.create(Error.prototype);
+
+const state = {
+  overview: null,
+  watchlist: null,
+  strategies: null,
+  backtests: null,
+  meter: null,
+  signals: null,
+  proposals: null,
+  proposalStatus: "open",
+  activeTab: "desk",
+  unauthorized: false,
+  booting: false,
+  lastRefresh: null,
+  timers: []
+};
+
+async function api(path, options) {
+  const init = options || {};
+  const request = {
+    method: init.method || "GET",
+    headers: { Accept: "application/json" }
+  };
+  if (init.body !== undefined) {
+    request.headers["Content-Type"] = "application/json";
+    request.body = JSON.stringify(init.body);
+  }
+  let response;
+  try {
+    response = await fetch("api/" + path, request);
+  } catch (cause) {
+    throw new ApiError("network", "the desk did not answer: " + asText(cause && cause.message));
+  }
+  let body = null;
+  const type = response.headers.get("content-type") || "";
+  if (type.indexOf("json") >= 0) {
+    try { body = await response.json(); } catch (ignored) { body = null; }
+  }
+  if (!response.ok) {
+    const code = pick(body && body.error, ["code"]) || "error";
+    const message = pick(body && body.error, ["message"]) || ("the desk answered " + response.status);
+    throw new ApiError(code, message, response.status);
+  }
+  return body;
+}
+
+/* ------------------------------------------------------------- banners */
+
+function showBanner(message, kind, action) {
+  const banner = $("banner");
+  const text = $("banner-text");
+  const button = $("banner-action");
+  banner.className = "banner" + (kind ? " " + kind : "");
+  text.textContent = message;
+  banner.hidden = false;
+  if (action) {
+    button.hidden = false;
+    button.textContent = action.label;
+    button.onclick = function () { hideBanner(); action.run(); };
+  } else {
+    button.hidden = true;
+    button.onclick = null;
+  }
+}
+
+function hideBanner() {
+  $("banner").hidden = true;
+  $("banner-text").textContent = "";
+  $("banner-action").hidden = true;
+}
+
+function sectionError(panelId, error) {
+  const box = $(panelId + "-error");
+  if (!box) return;
+  clear(box);
+  if (!error) { box.hidden = true; return; }
+  if (error.status === 401) {
+    box.textContent = "the desk is not reachable from this app";
+  } else {
+    box.textContent = asText(error.message);
+  }
+  box.hidden = false;
+}
+
+function describe(error) {
+  if (error && error.status === 401) return "the desk is not reachable from this app";
+  if (error && error.message) return asText(error.message);
+  return "the desk did not answer";
+}
+
+/* ---------------------------------------------------------------- sheet */
+
+const sheet = {
+  open: false,
+  previousFocus: null,
+  onClose: null
+};
+
+function focusables(root) {
+  const found = root.querySelectorAll(
+    "button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])"
+  );
+  return Array.prototype.filter.call(found, function (node) {
+    return node.getClientRects().length > 0;
+  });
+}
+
+function openSheet(options) {
+  const overlay = $("overlay");
+  sheet.previousFocus = document.activeElement;
+  sheet.onClose = options.onClose || null;
+  clear($("sheet-body"));
+  clear($("sheet-actions"));
+  $("sheet-title").textContent = options.title || "";
+  const sub = $("sheet-sub");
+  sub.textContent = options.subtitle || "";
+  sub.hidden = !options.subtitle;
+  if (options.body) options.body.forEach(function (node) { $("sheet-body").appendChild(node); });
+  (options.actions || []).forEach(function (action) {
+    const button = el("button", "btn" + (action.kind ? " " + action.kind : ""), action.label);
+    button.type = "button";
+    if (action.id) button.id = action.id;
+    button.addEventListener("click", function () { action.run(button); });
+    $("sheet-actions").appendChild(button);
+  });
+  overlay.hidden = false;
+  sheet.open = true;
+  stopTimers();
+  const targets = focusables($("sheet"));
+  if (targets.length) targets[0].focus();
+}
+
+function closeSheet() {
+  if (!sheet.open) return;
+  $("overlay").hidden = true;
+  sheet.open = false;
+  stopTimers();
+  clear($("sheet-body"));
+  clear($("sheet-actions"));
+  if (sheet.onClose) { const done = sheet.onClose; sheet.onClose = null; done(); }
+  if (sheet.previousFocus && sheet.previousFocus.focus) sheet.previousFocus.focus();
+  sheet.previousFocus = null;
+}
+
+document.addEventListener("keydown", function (event) {
+  if (!sheet.open) return;
+  if (event.key === "Escape") { event.preventDefault(); closeSheet(); return; }
+  if (event.key !== "Tab") return;
+  const targets = focusables($("sheet"));
+  if (!targets.length) return;
+  const first = targets[0];
+  const last = targets[targets.length - 1];
+  if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+  else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+});
+
+$("overlay").addEventListener("mousedown", function (event) {
+  if (event.target === $("overlay")) closeSheet();
+});
+
+function confirmSheet(options) {
+  return new Promise(function (resolve) {
+    let settled = false;
+    function finish(answer) {
+      if (settled) return;
+      settled = true;
+      resolve(answer);
+    }
+    const body = [];
+    if (options.message) body.push(el("p", null, options.message));
+    asArray(options.details).forEach(function (line) { body.push(el("p", "muted", line)); });
+    openSheet({
+      title: options.title,
+      subtitle: options.subtitle,
+      body: body,
+      actions: [
+        { label: options.cancelLabel || "Cancel", kind: "", run: function () { finish(false); closeSheet(); } },
+        {
+          label: options.confirmLabel || "Confirm",
+          kind: options.danger ? "danger" : "primary",
+          run: function () { finish(true); closeSheet(); }
+        }
+      ],
+      onClose: function () { finish(false); }
+    });
+  });
+}
+
+/* --------------------------------------------------------------- timers */
+
+function addTimer(handle) { state.timers.push(handle); return handle; }
+function stopTimers() {
+  state.timers.forEach(function (handle) { clearInterval(handle); });
+  state.timers = [];
+}
+
+/* ------------------------------------------------------------- building */
+
+function dataTable(columns, rows, emptyText) {
+  const holder = el("div", "scroller");
+  if (!rows.length) {
+    holder.appendChild(el("div", "empty", emptyText || "nothing here"));
+    return holder;
+  }
+  const table = el("table", "data");
+  const head = el("thead");
+  const headRow = el("tr");
+  columns.forEach(function (column) {
+    const th = el("th", column.headerClass || null, column.label);
+    th.scope = "col";
+    headRow.appendChild(th);
+  });
+  head.appendChild(headRow);
+  table.appendChild(head);
+  const tbody = el("tbody");
+  rows.forEach(function (row) {
+    const tr = el("tr");
+    columns.forEach(function (column) {
+      const td = el("td", column.cellClass || null);
+      const value = column.get(row);
+      if (value instanceof Node) td.appendChild(value);
+      else td.textContent = value === null || value === undefined ? "—" : String(value);
+      if (column.tone) {
+        const tone = column.tone(row);
+        if (tone) td.classList.add(tone);
+      }
+      tr.appendChild(td);
+    });
+    tbody.appendChild(tr);
+  });
+  table.appendChild(tbody);
+  holder.appendChild(table);
+  return holder;
+}
+
+function badge(mode) {
+  const key = asText(mode).toLowerCase();
+  const known = { live: "live", paper: "paper", off: "off" };
+  return el("span", "badge " + (known[key] || "off"), known[key] || key || "off");
+}
+
+function venueLabel(venue) {
+  const key = asText(venue).toLowerCase();
+  if (key === "bitvavo") return "Bitvavo";
+  if (key === "t212") return "Trading 212";
+  return prettyToken(venue);
+}
+
+/* ------------------------------------------------------------------ desk */
+
+function orderView(order) {
+  return {
+    id: asText(pick(order, ["order_id", "orderId", "id"])),
+    symbol: asText(pick(order, ["symbol"])),
+    side: asText(pick(order, ["side"])),
+    orderType: asText(pick(order, ["order_type", "orderType"])),
+    currency: asText(pick(order, ["currency"])),
+    requested: Number(pick(order, ["requested_quantity", "requestedQuantity", "quantity"])),
+    filled: Number(pick(order, ["filled_quantity", "filledQuantity"])),
+    limitPrice: pick(order, ["limit_price", "limitPrice"]),
+    stopPrice: pick(order, ["stop_price", "stopPrice"]),
+    averageFillPrice: pick(order, ["average_fill_price", "averageFillPrice"]),
+    state: asText(pick(order, ["state", "status"])),
+    message: asText(pick(order, ["status_message", "statusMessage"])),
+    createdAt: pick(order, ["created_at", "createdAt"])
+  };
+}
+
+function renderDesk() {
+  const body = clear($("desk-body"));
+  const overview = state.overview;
+  if (!overview) {
+    body.appendChild(el("div", "empty", "the desk has not answered yet"));
+    return;
+  }
+  const currency = currencyOf(overview);
+
+  const total = el("div", "card");
+  const kpi = el("div", "kpi");
+  kpi.appendChild(el("span", "value", fmtNum(pick(overview, ["totalValueEur", "total_value_eur"]), 2)));
+  kpi.appendChild(el("span", "unit", currency));
+  total.appendChild(kpi);
+  const asOf = pick(overview, ["asOf", "as_of"]);
+  total.appendChild(el("div", "foot", asOf ? "as of " + fmtStamp(asOf) : "no timestamp from the desk"));
+  body.appendChild(total);
+
+  const policy = pick(overview, ["policy"]) || {};
+  if (policy && Object.keys(policy).length) {
+    const policyCard = el("div", "card");
+    policyCard.appendChild(el("h3", null, "Policy"));
+    const list = el("dl");
+    const rows = [
+      ["Live authorised", policy.liveAuthorized === true || policy.liveAuthorized === "true" ? "yes" : "no"],
+      ["Base currency", currency],
+      ["Maximum position size", fmtNum(policy.maximumPositionSize, 2)],
+      ["Maximum daily loss", fmtNum(policy.maximumDailyLoss, 2)],
+      ["Experimental capital", fmtNum(policy.experimentalCapital, 2)]
+    ];
+    rows.forEach(function (row) {
+      list.appendChild(el("dt", null, row[0]));
+      list.appendChild(el("dd", null, row[1]));
+    });
+    policyCard.appendChild(list);
+    if (policy.liveAuthorized !== true && policy.liveAuthorized !== "true") {
+      policyCard.appendChild(el("div", "foot", "live orders are refused while this is no — every venue below runs paper or is off"));
+    }
+    body.appendChild(policyCard);
+  }
+
+  const venues = el("div", "venues");
+  const list = asArray(pick(overview, ["venues"]));
+  if (!list.length) {
+    venues.appendChild(el("div", "card", "the desk reported no venues"));
+  }
+  list.forEach(function (venue) { venues.appendChild(venueCard(venue, currency)); });
+  body.appendChild(venues);
+}
+
+function venueCard(venue, currency) {
+  const card = el("div", "card");
+  const head = el("h3");
+  head.appendChild(el("span", null, venueLabel(pick(venue, ["venue"]))));
+  head.appendChild(badge(pick(venue, ["mode"])));
+  card.appendChild(head);
+
+  const venueError = pick(venue, ["error"]);
+  if (venueError) {
+    card.appendChild(el("div", "notice bad", asText(venueError)));
+  }
+
+  const cash = asArray(pick(venue, ["cash"]));
+  card.appendChild(el("h4", null, "Cash"));
+  card.appendChild(dataTable(
+    [
+      { label: "Currency", get: function (row) { return asText(row.currency); } },
+      { label: "Available", get: function (row) { return fmtNum(row.available, 2); } },
+      { label: "In order", get: function (row) { return fmtNum(row.inOrder, 2); } }
+    ],
+    cash,
+    "no cash reported"
+  ));
+
+  const positions = asArray(pick(venue, ["positions"]));
+  card.appendChild(el("h4", null, "Positions"));
+  card.appendChild(dataTable(
+    [
+      { label: "Symbol", get: function (row) { return asText(row.symbol); } },
+      { label: "Quantity", get: function (row) { return fmtQty(row.quantity); } },
+      { label: "Average", get: function (row) { return fmtPrice(row.avgPrice); } },
+      { label: "Last", get: function (row) { return fmtPrice(row.lastPrice); } },
+      { label: "Value", get: function (row) { return fmtNum(row.valueEur, 2); } },
+      {
+        label: "Unrealised",
+        get: function (row) { return fmtSigned(row.unrealisedEur, 2); },
+        tone: function (row) { return toneClass(row.unrealisedEur); }
+      }
+    ],
+    positions,
+    "no open positions"
+  ));
+
+  const orders = asArray(pick(venue, ["openOrders", "open_orders"])).map(orderView);
+  card.appendChild(el("h4", null, "Open orders"));
+  card.appendChild(openOrdersTable(venue, orders));
+
+  if (positions.length || cash.length) {
+    card.appendChild(el("div", "foot", "amounts in " + currency + " unless the venue prices them otherwise"));
+  }
+  return card;
+}
+
+function openOrdersTable(venue, orders) {
+  if (!orders.length) return el("div", "empty", "no open orders");
+  const holder = el("div", "scroller");
+  const table = el("table", "data");
+  const head = el("thead");
+  const headRow = el("tr");
+  ["Id", "Symbol", "Side", "Type", "Filled", "Limit", "Stop", "State", "Placed", ""].forEach(function (label) {
+    const th = el("th", null, label);
+    th.scope = "col";
+    headRow.appendChild(th);
+  });
+  head.appendChild(headRow);
+  table.appendChild(head);
+
+  const tbody = el("tbody");
+  orders.forEach(function (order) {
+    const tr = el("tr");
+    const cells = [
+      order.id,
+      order.symbol,
+      prettyToken(order.side),
+      prettyToken(order.orderType),
+      fmtQty(order.filled) + " / " + fmtQty(order.requested),
+      order.limitPrice === null || order.limitPrice === undefined ? "—" : fmtPrice(order.limitPrice),
+      order.stopPrice === null || order.stopPrice === undefined ? "—" : fmtPrice(order.stopPrice),
+      prettyToken(order.state),
+      fmtStamp(order.createdAt)
+    ];
+    cells.forEach(function (value, index) {
+      const td = el("td");
+      td.textContent = value === "" ? "" : value;
+      if (index === 2) td.className = order.side === "buy" ? "pos" : "neg";
+      tr.appendChild(td);
+    });
+    const actionCell = el("td");
+    const button = el("button", "btn small danger", "Cancel");
+    button.type = "button";
+    button.setAttribute("aria-label", "Cancel order " + order.id + " on " + venueLabel(pick(venue, ["venue"])));
+    button.addEventListener("click", function () { cancelOrder(pick(venue, ["venue"]), order); });
+    actionCell.appendChild(button);
+    tr.appendChild(actionCell);
+    tbody.appendChild(tr);
+  });
+  table.appendChild(tbody);
+  holder.appendChild(table);
+  return holder;
+}
+
+async function cancelOrder(venue, order) {
+  const answer = await confirmSheet({
+    title: "Cancel this order?",
+    subtitle: venueLabel(venue) + " · " + order.symbol,
+    message: "The order leaves the book and cannot be undone from here.",
+    details: [
+      "order " + order.id,
+      prettyToken(order.side) + " " + fmtQty(order.requested) + " " + order.symbol + ", " + prettyToken(order.orderType),
+      fmtQty(order.filled) + " already filled"
+    ],
+    confirmLabel: "Cancel order",
+    danger: true
+  });
+  if (!answer) return;
+  const path = "orders/" + encodeURIComponent(asText(venue)) + "/" + encodeURIComponent(order.id);
+  try {
+    await api(path, { method: "DELETE" });
+    showBanner("Cancelled order " + order.id + " on " + venueLabel(venue) + ".", "");
+  } catch (error) {
+    showBanner(describe(error), "error");
+  }
+  await loadOverview();
+}
+
+async function loadOverview() {
+  try {
+    state.overview = await api("overview");
+    state.lastRefresh = new Date();
+    sectionError("desk", null);
+  } catch (error) {
+    sectionError("desk", error);
+    if (error && error.status === 401) markUnreachable(error);
+    return;
+  }
+  if (state.activeTab === "desk") renderDesk();
+  updateStamp();
+}
+
+function updateStamp() {
+  const stamp = $("stamp");
+  if (state.lastRefresh) stamp.textContent = "refreshed " + fmtClock(state.lastRefresh);
+  else stamp.textContent = "not loaded yet";
+}
+
+function markUnreachable(error) {
+  state.unauthorized = true;
+  showBanner("the desk is not reachable from this app", "error");
+  stopPolling();
+}
+
+/* ------------------------------------------------------------------ tabs */
+
+const TAB_LABELS = {
+  desk: "Desk",
+  meter: "Meter",
+  signals: "Signals",
+  proposals: "Proposals",
+  strategies: "Strategies"
+};
+
+function selectTab(id) {
+  state.activeTab = id;
+  Object.keys(TAB_LABELS).forEach(function (key) {
+    const button = $("tab-" + key);
+    const panel = $("panel-" + key);
+    if (!button || !panel) return;
+    const selected = key === id;
+    button.setAttribute("aria-selected", selected ? "true" : "false");
+    button.tabIndex = selected ? 0 : -1;
+    panel.hidden = !selected;
+  });
+  const panel = $("panel-" + id);
+  if (panel && panel.dataset.loaded !== "true" && !state.booting) loadSection(id);
+}
+
+$("tabs").addEventListener("click", function (event) {
+  const button = event.target.closest ? event.target.closest(".tab") : null;
+  if (!button || !button.id) return;
+  selectTab(button.id.slice(4));
+});
+
+$("tabs").addEventListener("keydown", function (event) {
+  const keys = Object.keys(TAB_LABELS);
+  const index = keys.indexOf(state.activeTab);
+  let next = -1;
+  if (event.key === "ArrowRight") next = (index + 1) % keys.length;
+  else if (event.key === "ArrowLeft") next = (index - 1 + keys.length) % keys.length;
+  else if (event.key === "Home") next = 0;
+  else if (event.key === "End") next = keys.length - 1;
+  if (next < 0) return;
+  event.preventDefault();
+  selectTab(keys[next]);
+  const button = $("tab-" + keys[next]);
+  if (button) button.focus();
+});
+
+function markLoaded(id) {
+  const panel = $("panel-" + id);
+  if (panel) panel.dataset.loaded = "true";
+}
+
+async function loadSection(id) {
+  if (id === "desk") await loadOverview();
+  markLoaded(id);
+}
+
+/* --------------------------------------------------------------- refresh */
+
+const REFRESH_MS = 60000;
+let pollHandle = null;
+
+function startPolling() {
+  if (pollHandle) return;
+  pollHandle = setInterval(function () {
+    if (state.unauthorized) return;
+    if (document.visibilityState !== "visible") return;
+    if (sheet.open) return;
+    loadOverview();
+    loadSignals();
+  }, REFRESH_MS);
+}
+
+function stopPolling() {
+  if (pollHandle) { clearInterval(pollHandle); pollHandle = null; }
+}
+
+document.addEventListener("visibilitychange", function () {
+  if (document.visibilityState !== "visible") return;
+  if (state.unauthorized || sheet.open) return;
+  loadOverview();
+  loadSignals();
+});
+
+async function loadSignals() {
+  try {
+    state.signals = await api("signals");
+    sectionError("signals", null);
+  } catch (error) {
+    sectionError("signals", error);
+    if (error && error.status === 401) markUnreachable(error);
+  }
+}
+
+/* ------------------------------------------------------------------ boot */
+
+$("desk-refresh").addEventListener("click", function () { loadOverview(); });
+
+async function boot() {
+  state.booting = true;
+  selectTab("desk");
+  state.booting = false;
+  startPolling();
+  await loadOverview();
+}
+
+boot();
+</script>
+</body>
+</html>
