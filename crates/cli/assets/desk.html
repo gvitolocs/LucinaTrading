@@ -116,6 +116,7 @@
   }
   @media (max-width: 420px) {
     .tab { padding: 8px 11px; font-size: 13px; }
+    .tabs { flex-wrap: wrap; overflow-x: visible; }
   }
 
   /* ---- panels, cards ---- */
@@ -233,6 +234,17 @@
   .field-row { display: flex; flex-wrap: wrap; gap: 12px; }
   .field-row > .field { flex: 1 1 150px; }
   .check { display: flex; align-items: center; gap: 9px; min-height: 44px; font-size: 14px; }
+
+  /* ---- strategies ---- */
+
+  .watch-row {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+    border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin-bottom: 8px;
+  }
+  .watch-row .name { font-weight: 600; font-size: 15px; }
+  .watch-row .chips { display: flex; flex-wrap: wrap; gap: 6px; flex: 1 1 100%; }
+  .watch-row .btn { margin-left: auto; }
+  .id-line { font: 11px var(--mono); color: var(--dim); }
   .check > label { flex: 1 1 auto; }
 
   .segmented { display: inline-flex; border: 1px solid var(--line); border-radius: 9px; overflow: hidden; background: var(--panel); }
@@ -439,6 +451,7 @@
     <button class="tab" id="tab-meter" type="button" role="tab" aria-selected="false" aria-controls="panel-meter" tabindex="-1">Meter</button>
     <button class="tab" id="tab-signals" type="button" role="tab" aria-selected="false" aria-controls="panel-signals" tabindex="-1">Signals</button>
     <button class="tab" id="tab-proposals" type="button" role="tab" aria-selected="false" aria-controls="panel-proposals" tabindex="-1">Proposals</button>
+    <button class="tab" id="tab-strategies" type="button" role="tab" aria-selected="false" aria-controls="panel-strategies" tabindex="-1">Strategies</button>
   </div>
 
   <main id="main">
@@ -519,6 +532,49 @@
         <button class="btn primary" id="proposal-new" type="button">New order</button>
       </div>
       <div id="proposals-body"></div>
+    </section>
+
+    <section class="panel" id="panel-strategies" role="tabpanel" aria-labelledby="tab-strategies" tabindex="0" hidden>
+      <div class="panel-head">
+        <h2>Strategies</h2>
+        <span class="spacer"></span>
+        <button class="btn small" id="strategies-refresh" type="button">Refresh</button>
+      </div>
+      <div class="err-box" id="strategies-error" role="alert" hidden></div>
+      <div class="card">
+        <h3>Backtest by symbol</h3>
+        <div class="field">
+          <label for="strat-symbol">Symbol</label>
+          <select id="strat-symbol"></select>
+          <span class="hint">what the archive says about each rule on this symbol, and which ones the desk trades</span>
+        </div>
+        <div id="backtest-body"></div>
+        <div class="btn-row">
+          <button class="btn primary" id="strat-save" type="button" disabled>Save selection</button>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Watchlist</h3>
+        <div id="watchlist-body"></div>
+        <div class="field-row">
+          <div class="field">
+            <label for="watch-new-symbol">Add a symbol</label>
+            <input id="watch-new-symbol" type="text" autocomplete="off" placeholder="BTC-EUR">
+          </div>
+          <div class="field">
+            <label for="watch-new-venue">Venue</label>
+            <select id="watch-new-venue"></select>
+          </div>
+        </div>
+        <div class="btn-row">
+          <button class="btn primary" id="watch-add" type="button">Add to watchlist</button>
+        </div>
+      </div>
+      <div class="card">
+        <h3>The registry</h3>
+        <p class="muted">every rule the desk knows how to trade</p>
+        <div id="registry-body"></div>
+      </div>
     </section>
 
   </main>
@@ -711,6 +767,7 @@ const state = {
   watchlist: null,
   strategies: null,
   backtests: null,
+  stratChoice: null,
   meter: null,
   signals: null,
   proposals: null,
@@ -2048,6 +2105,281 @@ async function submitNewOrder(refs) {
   }
 }
 
+/* ----------------------------------------------------------- strategies */
+
+function watchItems() {
+  return asArray(pick(state.watchlist, ["items"]));
+}
+
+function watchItemFor(symbol) {
+  return watchItems().filter(function (item) {
+    return asText(item.symbol) === symbol;
+  })[0] || null;
+}
+
+function strategyName(id) {
+  const known = asArray(state.strategies).filter(function (row) {
+    return asText(pick(row, ["id"])) === id;
+  })[0];
+  return known ? asText(pick(known, ["name"])) || prettyToken(id) : prettyToken(id);
+}
+
+function fillStratSymbols() {
+  const select = $("strat-symbol");
+  const previous = select.value;
+  clear(select);
+  const items = watchItems();
+  if (!items.length) {
+    const option = el("option", null, "no symbols");
+    option.value = "";
+    select.appendChild(option);
+    select.disabled = true;
+    return;
+  }
+  select.disabled = false;
+  items.forEach(function (item) {
+    const option = el("option", null, asText(item.symbol));
+    option.value = asText(item.symbol);
+    select.appendChild(option);
+  });
+  if (previous && watchItemFor(previous)) select.value = previous;
+}
+
+function fillVenueOptions() {
+  const select = $("watch-new-venue");
+  if (select.options.length) return;
+  venueOptions().forEach(function (value) {
+    const option = el("option", null, venueLabel(value));
+    option.value = value;
+    select.appendChild(option);
+  });
+}
+
+async function loadStrategies() {
+  const watchlist = await ensureWatchlist();
+  if (!watchlist) return;
+  try {
+    const registry = await api("strategies");
+    state.strategies = asArray(pick(registry, ["strategies"]));
+    sectionError("strategies", null);
+  } catch (error) {
+    sectionError("strategies", error);
+    if (error && error.status === 401) markUnreachable(error);
+    return;
+  }
+  fillStratSymbols();
+  fillVenueOptions();
+  renderRegistry();
+  renderWatchlist();
+  await loadBacktests();
+}
+
+async function loadBacktests() {
+  const symbol = $("strat-symbol").value;
+  clear($("backtest-body"));
+  if (!symbol) {
+    $("backtest-body").appendChild(el("div", "empty", "the watchlist has no symbols yet"));
+    syncSaveButton();
+    return;
+  }
+  try {
+    const answer = await api("strategies?symbol=" + encodeURIComponent(symbol));
+    state.backtests = asArray(pick(answer, ["strategies"]));
+    sectionError("strategies", null);
+  } catch (error) {
+    sectionError("strategies", error);
+    if (error && error.status === 401) markUnreachable(error);
+    return;
+  }
+  const item = watchItemFor(symbol);
+  state.stratChoice = {
+    symbol: symbol,
+    selected: asArray(item && pick(item, ["strategies"])).map(asText)
+  };
+  renderBacktests();
+}
+
+function renderBacktests() {
+  const body = $("backtest-body");
+  clear(body);
+  const rows = asArray(state.backtests);
+  if (!rows.length) {
+    body.appendChild(el("div", "empty", "the archive has not scored any rule on this symbol"));
+    syncSaveButton();
+    return;
+  }
+  const views = rows.map(function (row) {
+    const id = asText(pick(row, ["id", "strategy"]));
+    const nested = pick(row, ["backtest"]);
+    const source = nested && typeof nested === "object" ? nested : row;
+    const box = el("input");
+    box.type = "checkbox";
+    box.checked = state.stratChoice && state.stratChoice.selected.indexOf(id) >= 0;
+    box.setAttribute("aria-label", "trade " + strategyName(id) + " on " + state.stratChoice.symbol);
+    box.addEventListener("change", function () {
+      const list = state.stratChoice.selected;
+      const at = list.indexOf(id);
+      if (box.checked && at < 0) list.push(id);
+      if (!box.checked && at >= 0) list.splice(at, 1);
+      syncSaveButton();
+    });
+    return {
+      id: id,
+      name: strategyName(id),
+      returnText: fmtPct(pick(source, ["totalReturn", "total_return"]), 1),
+      returnTone: toneClass(pick(source, ["totalReturn", "total_return"])),
+      drawdownText: fmtPct(pick(source, ["maxDrawdown", "max_drawdown"]), 1),
+      sharpeText: fmtNum(pick(source, ["sharpe"]), 2),
+      tradesText: asText(pick(source, ["trades"])) || "—",
+      edge: edgePill(pick(source, ["edgeVerdict", "edge_verdict"])),
+      box: box
+    };
+  });
+  body.appendChild(dataTable([
+    { label: "Rule", get: function (row) { return el("span", null, row.name); } },
+    { label: "Return", get: function (row) { return el("span", row.returnTone, row.returnText); } },
+    { label: "Drawdown", get: function (row) { return el("span", null, row.drawdownText); } },
+    { label: "Sharpe", get: function (row) { return el("span", null, row.sharpeText); } },
+    { label: "Trades", get: function (row) { return el("span", null, row.tradesText); } },
+    { label: "Edge", get: function (row) { return row.edge || el("span", "muted", "—"); } },
+    { label: "Trade", get: function (row) { return row.box; } }
+  ], views, "the archive has not scored any rule on this symbol"));
+  syncSaveButton();
+}
+
+function savedSelection() {
+  const item = state.stratChoice ? watchItemFor(state.stratChoice.symbol) : null;
+  return asArray(item && pick(item, ["strategies"])).map(asText);
+}
+
+function sameSet(left, right) {
+  if (left.length !== right.length) return false;
+  return left.every(function (value) { return right.indexOf(value) >= 0; });
+}
+
+function syncSaveButton() {
+  const button = $("strat-save");
+  if (!state.stratChoice) { button.disabled = true; return; }
+  button.disabled = sameSet(state.stratChoice.selected, savedSelection());
+}
+
+async function putWatchlist(items, message) {
+  try {
+    const answer = await api("watchlist", { method: "PUT", body: { items: items } });
+    state.watchlist = answer && asArray(pick(answer, ["items"])).length ? answer : { items: items };
+    sectionError("strategies", null);
+    showBanner(message, "");
+    fillStratSymbols();
+    renderWatchlist();
+    await loadBacktests();
+    $("panel-signals").dataset.loaded = "false";
+    $("panel-meter").dataset.loaded = "false";
+  } catch (error) {
+    showBanner(describe(error), "error");
+  }
+}
+
+async function saveSelection() {
+  const choice = state.stratChoice;
+  if (!choice) return;
+  const items = watchItems().map(function (item) {
+    if (asText(item.symbol) !== choice.symbol) return item;
+    const copy = Object.assign({}, item);
+    copy.strategies = choice.selected.slice();
+    return copy;
+  });
+  await putWatchlist(items, "The desk will now watch " + choice.selected.length +
+    (choice.selected.length === 1 ? " rule" : " rules") + " on " + choice.symbol + ".");
+}
+
+function paramText(value) {
+  if (value === null || value === undefined) return "—";
+  if (typeof value === "object") {
+    return Object.keys(value).map(function (key) {
+      return prettyToken(key) + " " + paramText(value[key]);
+    }).join(", ");
+  }
+  return asText(value);
+}
+
+function renderRegistry() {
+  const body = $("registry-body");
+  clear(body);
+  const rows = asArray(state.strategies);
+  if (!rows.length) {
+    body.appendChild(el("div", "empty", "the registry answered with nothing"));
+    return;
+  }
+  rows.forEach(function (row) {
+    const id = asText(pick(row, ["id"]));
+    const card = el("div", "card");
+    card.appendChild(el("h4", null, asText(pick(row, ["name"])) || prettyToken(id)));
+    card.appendChild(el("div", "id-line", id));
+    const description = asText(pick(row, ["description"]));
+    if (description) card.appendChild(el("p", null, description));
+    const params = pick(row, ["params"]);
+    if (params && typeof params === "object") {
+      const dl = el("dl");
+      Object.keys(params).forEach(function (key) {
+        dl.appendChild(el("dt", null, prettyToken(key)));
+        dl.appendChild(el("dd", null, paramText(params[key])));
+      });
+      card.appendChild(dl);
+    }
+    body.appendChild(card);
+  });
+}
+
+function renderWatchlist() {
+  const body = $("watchlist-body");
+  clear(body);
+  const items = watchItems();
+  if (!items.length) {
+    body.appendChild(el("div", "empty", "nothing on the watchlist yet"));
+    return;
+  }
+  items.forEach(function (item) {
+    const symbol = asText(item.symbol);
+    const row = el("div", "watch-row");
+    row.appendChild(el("span", "name", symbol));
+    row.appendChild(badge(venueMode(asText(item.venue))));
+    row.appendChild(el("span", "muted", venueLabel(asText(item.venue))));
+    const chips = el("div", "chips");
+    const chosen = asArray(pick(item, ["strategies"]));
+    if (!chosen.length) chips.appendChild(el("span", "chip", "no rules chosen"));
+    chosen.forEach(function (id) {
+      chips.appendChild(el("span", "chip", strategyName(asText(id))));
+    });
+    row.appendChild(chips);
+    const remove = el("button", "btn small danger", "Remove");
+    remove.type = "button";
+    remove.addEventListener("click", function () {
+      putWatchlist(watchItems().filter(function (other) {
+        return asText(other.symbol) !== symbol;
+      }), symbol + " left the watchlist.");
+    });
+    row.appendChild(remove);
+    body.appendChild(row);
+  });
+}
+
+async function addWatchSymbol() {
+  const symbolInput = $("watch-new-symbol");
+  const symbol = symbolInput.value.trim();
+  if (!symbol) {
+    showBanner("the symbol is empty", "error");
+    return;
+  }
+  if (watchItemFor(symbol)) {
+    showBanner(symbol + " is already on the watchlist", "error");
+    return;
+  }
+  const venue = $("watch-new-venue").value || "bitvavo";
+  symbolInput.value = "";
+  await putWatchlist(watchItems().concat([{ symbol: symbol, venue: venue, strategies: [] }]),
+    symbol + " joined the watchlist on " + venueLabel(venue) + ".");
+}
+
 /* ------------------------------------------------------------------ tabs */
 
 const TAB_LABELS = {
@@ -2104,6 +2436,7 @@ async function loadSection(id) {
   else if (id === "meter") await loadMeter();
   else if (id === "signals") await loadSignals();
   else if (id === "proposals") await loadProposals();
+  else if (id === "strategies") await loadStrategies();
   markLoaded(id);
 }
 
@@ -2157,6 +2490,10 @@ $("props-all").addEventListener("click", function () { setProposalStatus("all");
 $("proposals-refresh").addEventListener("click", function () { loadProposals(); });
 $("proposal-ask").addEventListener("click", function () { askLucina(); });
 $("proposal-new").addEventListener("click", function () { openNewOrderSheet(); });
+$("strategies-refresh").addEventListener("click", function () { loadStrategies(); });
+$("strat-symbol").addEventListener("change", function () { loadBacktests(); });
+$("strat-save").addEventListener("click", function () { saveSelection(); });
+$("watch-add").addEventListener("click", function () { addWatchSymbol(); });
 
 async function boot() {
   drawGauge();
