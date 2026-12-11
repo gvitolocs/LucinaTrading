@@ -3,6 +3,7 @@
 pub mod backtest;
 pub mod bnf;
 pub mod indicators;
+pub mod meter;
 pub mod registry;
 
 pub use backtest::{
@@ -18,6 +19,10 @@ pub use bnf::{
 };
 // `registry::Signal` stays inside its module: a rule's stance on a bar is a different
 // thing from the decision `bnf::Signal` journals, and one name for both would invite it.
+pub use meter::{
+    consensus, edge_weight, read, regime, technical, Label, MeterComponent, MeterConfig,
+    MeterReading, TechnicalRating, Vote,
+};
 pub use registry::{
     BnfRules, DonchianBreakout, MacdTrend, Registry, Rsi2Reversion, RuleBacktest, RuleCosts,
     SmaCross, Strategy,
