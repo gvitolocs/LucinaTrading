@@ -151,12 +151,16 @@ impl Token {
 /// inputs of the same length, and for lengths that differ only in their last
 /// digit. The length itself is folded into the result rather than tested up
 /// front, so a caller learns nothing about the secret's size from the timing.
+///
+/// The accumulator is a `usize`, not a `u8`: truncating the length difference to
+/// a byte would let two inputs whose lengths differ by a multiple of 256 compare
+/// equal, and a 288 byte token would then be accepted for a 32 byte secret.
 pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    let mut difference = (left.len() ^ right.len()) as u8;
+    let mut difference = (left.len() ^ right.len()) as usize;
     for index in 0..left.len().max(right.len()) {
         let a = left.get(index).copied().unwrap_or(0);
         let b = right.get(index).copied().unwrap_or(0);
-        difference |= a ^ b;
+        difference |= (a ^ b) as usize;
     }
     difference == 0
 }
@@ -755,6 +759,31 @@ mod tests {
         // A different length is reported without a short-circuit on the first byte.
         assert!(!constant_time_eq(left, &left[..31]));
         assert!(!constant_time_eq(b"", b"x"));
+    }
+
+    /// A length difference that is a multiple of 256 used to fold away once the
+    /// difference was truncated to a byte. Padding the secret with NUL bytes is
+    /// what pins it: the byte fold sees nothing there, so only the lengths can
+    /// tell the two apart, and 32 against 288 truncates to zero.
+    #[test]
+    fn a_token_padded_by_a_multiple_of_256_bytes_is_refused() {
+        let scratch = dir();
+        let token = Token::load(&good_token(scratch.path())).expect("the token loads");
+        let secret = std::str::from_utf8(token.bytes())
+            .expect("the token is UTF-8")
+            .to_string();
+        assert_eq!(secret.len(), 32);
+
+        let padded = format!("{secret}{}", "\0".repeat(256));
+        assert_eq!(padded.len(), 32 + 256);
+        assert!(!token.accepts(&padded), "a longer token is not the owner's");
+        assert!(!constant_time_eq(secret.as_bytes(), padded.as_bytes()));
+        assert!(!constant_time_eq(padded.as_bytes(), secret.as_bytes()));
+
+        // Padding a reader can see is refused as well, and for the same reason.
+        let visible = format!("{secret}{}", "z".repeat(256));
+        assert!(!token.accepts(&visible));
+        assert!(!constant_time_eq(secret.as_bytes(), visible.as_bytes()));
     }
 
     #[test]
