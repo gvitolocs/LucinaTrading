@@ -1020,11 +1020,27 @@ mod tests {
         }
     }
 
-    /// The published constant has to be the number the reference names, not merely
+    /// The public constant must be the number the reference names, not merely
     /// a nearby one. Written as text so the literal itself cannot hide a difference.
     #[test]
     fn euler_gamma_carries_the_documented_digits() {
         assert_eq!(format!("{EULER_GAMMA}"), "0.5772156649015329");
+    }
+
+    #[test]
+    fn the_verdicts_say_exactly_what_they_mean() {
+        assert_eq!(Verdict::NoEvidence.as_str(), "no evidence of edge");
+        assert_eq!(Verdict::Promising.as_str(), "promising but unproven");
+        assert_eq!(Verdict::LooksReal.as_str(), "edge looks real");
+        let json =
+            serde_json::to_value([Verdict::NoEvidence, Verdict::Promising, Verdict::LooksReal])
+                .unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!(["no_evidence", "promising", "looks_real"])
+        );
+        let back: Vec<Verdict> = serde_json::from_value(json).unwrap();
+        assert_eq!(back[2], Verdict::LooksReal);
     }
 
     #[test]
