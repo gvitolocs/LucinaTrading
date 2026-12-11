@@ -275,6 +275,9 @@
   .conf-track { height: 6px; border-radius: 3px; background: var(--panel-2); border: 1px solid var(--line); overflow: hidden; max-width: 260px; margin: 6px auto 0; }
   .conf-fill { height: 100%; background: var(--accent); }
 
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 14px; justify-content: center; font-size: 11px; color: var(--dim); margin-top: 10px; }
+  .legend .swatch { width: 10px; height: 10px; border-radius: 3px; display: inline-block; margin-right: 5px; vertical-align: -1px; }
+
   .comp { border-top: 1px solid var(--line-soft); padding: 12px 0 4px; }
   .comp:first-of-type { border-top: 0; }
   .comp-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
@@ -429,6 +432,8 @@
 
   <div class="tabs" role="tablist" aria-label="Desk sections" id="tabs">
     <button class="tab" id="tab-desk" type="button" role="tab" aria-selected="true" aria-controls="panel-desk">Desk</button>
+    <button class="tab" id="tab-meter" type="button" role="tab" aria-selected="false" aria-controls="panel-meter" tabindex="-1">Meter</button>
+    <button class="tab" id="tab-signals" type="button" role="tab" aria-selected="false" aria-controls="panel-signals" tabindex="-1">Signals</button>
   </div>
 
   <main id="main">
@@ -441,6 +446,55 @@
       </div>
       <div class="err-box" id="desk-error" role="alert" hidden></div>
       <div id="desk-body"></div>
+    </section>
+
+    <section class="panel" id="panel-meter" role="tabpanel" aria-labelledby="tab-meter" tabindex="0" hidden>
+      <div class="panel-head">
+        <h2>Meter</h2>
+        <span class="spacer"></span>
+        <button class="btn small" id="meter-refresh" type="button">Refresh</button>
+      </div>
+      <div class="err-box" id="meter-error" role="alert" hidden></div>
+      <div class="card">
+        <div class="field">
+          <label for="meter-symbol">Symbol</label>
+          <select id="meter-symbol"></select>
+          <span class="hint">the watchlist decides what the meter can read</span>
+        </div>
+        <div class="gauge-wrap">
+          <svg class="gauge" viewBox="0 0 220 150" role="img" aria-labelledby="gauge-title">
+            <title id="gauge-title">The Lucina meter, from strong sell to strong buy</title>
+            <g id="gauge-bands"></g>
+            <g id="gauge-ticks"></g>
+            <text class="tick-label" x="18" y="140" text-anchor="middle">−1</text>
+            <text class="tick-label" x="110" y="146" text-anchor="middle">0</text>
+            <text class="tick-label" x="202" y="140" text-anchor="middle">+1</text>
+            <line id="gauge-needle" class="needle" x1="110" y1="120" x2="110" y2="44"></line>
+            <circle class="hub-ring" cx="110" cy="120" r="9"></circle>
+            <circle class="hub" cx="110" cy="120" r="4.5"></circle>
+          </svg>
+          <div class="gauge-reading">
+            <div class="label" id="meter-label">—</div>
+            <div class="score" id="meter-score">score —</div>
+            <div class="conf" id="meter-confidence">confidence —</div>
+            <div class="conf-track" aria-hidden="true"><div class="conf-fill" id="meter-conf-fill" style="width:0%"></div></div>
+          </div>
+          <div class="legend" id="meter-legend"></div>
+        </div>
+        <div class="foot" id="meter-context"></div>
+      </div>
+      <div id="meter-components"></div>
+      <div class="disclaimer" id="meter-disclaimer"></div>
+    </section>
+
+    <section class="panel" id="panel-signals" role="tabpanel" aria-labelledby="tab-signals" tabindex="0" hidden>
+      <div class="panel-head">
+        <h2>Signals</h2>
+        <span class="spacer"></span>
+        <button class="btn small" id="signals-refresh" type="button">Refresh</button>
+      </div>
+      <div class="err-box" id="signals-error" role="alert" hidden></div>
+      <div id="signals-body"></div>
     </section>
 
   </main>
@@ -538,7 +592,7 @@ function fmtPrice(value) {
   const n = Number(value);
   if (!isFinite(n)) return "—";
   const abs = Math.abs(n);
-  const dp = abs >= 1000 ? 2 : abs >= 1 ? 4 : 6;
+  const dp = abs >= 100 ? 2 : abs >= 1 ? 4 : 6;
   return fmtNum(n, dp);
 }
 
@@ -1096,6 +1150,348 @@ function markUnreachable(error) {
   stopPolling();
 }
 
+/* ---------------------------------------------------------------- meter */
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+const GAUGE_CENTER_Y = 120;
+const GAUGE_BANDS = [
+  { from: -1, to: -0.5, color: "var(--band-1)", label: "strong sell" },
+  { from: -0.5, to: -0.1, color: "var(--band-2)", label: "sell" },
+  { from: -0.1, to: 0.1, color: "var(--band-3)", label: "neutral" },
+  { from: 0.1, to: 0.5, color: "var(--band-4)", label: "buy" },
+  { from: 0.5, to: 1, color: "var(--band-5)", label: "strong buy" }
+];
+const DISCLAIMER = "A statistical reading of past prices, not advice. It cannot see news, fees or what happens next.";
+
+function clampScore(value) {
+  const n = Number(value);
+  if (!isFinite(n)) return 0;
+  return Math.max(-1, Math.min(1, n));
+}
+
+function prettyLabel(value) {
+  return asText(value).replace(/[_-]+/g, " ");
+}
+
+function svgEl(tag, attrs) {
+  const node = document.createElementNS(SVG_NS, tag);
+  Object.keys(attrs || {}).forEach(function (key) { node.setAttribute(key, attrs[key]); });
+  return node;
+}
+
+function gaugeAngle(score) {
+  return 90 - clampScore(score) * 90;
+}
+
+function gaugePoint(radius, deg) {
+  const rad = deg * Math.PI / 180;
+  return [110 + radius * Math.cos(rad), GAUGE_CENTER_Y - radius * Math.sin(rad)];
+}
+
+function gaugeArc(radius, fromDeg, toDeg) {
+  const a = gaugePoint(radius, fromDeg);
+  const b = gaugePoint(radius, toDeg);
+  const large = Math.abs(fromDeg - toDeg) > 180 ? 1 : 0;
+  return "M " + a[0].toFixed(2) + " " + a[1].toFixed(2) +
+    " A " + radius + " " + radius + " 0 " + large + " 1 " +
+    b[0].toFixed(2) + " " + b[1].toFixed(2);
+}
+
+function drawGauge() {
+  const bands = clear($("gauge-bands"));
+  GAUGE_BANDS.forEach(function (band) {
+    bands.appendChild(svgEl("path", {
+      "class": "band",
+      d: gaugeArc(92, gaugeAngle(band.from) - 0.7, gaugeAngle(band.to) + 0.7),
+      stroke: band.color
+    }));
+  });
+  const ticks = clear($("gauge-ticks"));
+  [-1, -0.5, -0.1, 0.1, 0.5, 1].forEach(function (score) {
+    const deg = gaugeAngle(score);
+    const inner = gaugePoint(84, deg);
+    const outer = gaugePoint(100, deg);
+    ticks.appendChild(svgEl("line", {
+      "class": "tick",
+      x1: inner[0].toFixed(2), y1: inner[1].toFixed(2),
+      x2: outer[0].toFixed(2), y2: outer[1].toFixed(2)
+    }));
+  });
+  const legend = clear($("meter-legend"));
+  GAUGE_BANDS.forEach(function (band) {
+    const item = el("span");
+    const swatch = el("span", "swatch");
+    swatch.style.background = band.color;
+    item.appendChild(swatch);
+    item.appendChild(document.createTextNode(band.label));
+    legend.appendChild(item);
+  });
+}
+
+async function ensureWatchlist() {
+  if (state.watchlist) return state.watchlist;
+  try {
+    state.watchlist = await api("watchlist");
+    sectionError("strategies", null);
+  } catch (error) {
+    sectionError("strategies", error);
+    if (error && error.status === 401) markUnreachable(error);
+    return null;
+  }
+  return state.watchlist;
+}
+
+function fillMeterSymbols() {
+  const select = $("meter-symbol");
+  const previous = select.value;
+  clear(select);
+  const items = asArray(pick(state.watchlist, ["items"]));
+  if (!items.length) {
+    const option = el("option", null, "no symbols");
+    option.value = "";
+    select.appendChild(option);
+    select.disabled = true;
+    return;
+  }
+  select.disabled = false;
+  items.forEach(function (item) {
+    const option = el("option", null, asText(item.symbol) + " · " + venueLabel(pick(item, ["venue"])));
+    option.value = asText(item.symbol);
+    select.appendChild(option);
+  });
+  const wanted = previous && items.some(function (item) { return asText(item.symbol) === previous; })
+    ? previous
+    : asText(items[0].symbol);
+  select.value = wanted;
+}
+
+async function loadMeter() {
+  await ensureWatchlist();
+  fillMeterSymbols();
+  const symbol = $("meter-symbol").value;
+  if (!symbol) {
+    sectionError("meter", null);
+    resetGauge();
+    clear($("meter-components")).appendChild(el("div", "empty", "the watchlist is empty — add a symbol in Strategies"));
+    $("meter-context").textContent = "";
+    $("meter-disclaimer").textContent = DISCLAIMER;
+    return;
+  }
+  const item = asArray(pick(state.watchlist, ["items"])).filter(function (candidate) {
+    return asText(candidate.symbol) === symbol;
+  })[0];
+  let path = "meter?symbol=" + encodeURIComponent(symbol);
+  const strategies = asArray(item && item.strategies).map(asText).filter(Boolean);
+  if (strategies.length) path += "&strategies=" + encodeURIComponent(strategies.join(","));
+  try {
+    state.meter = await api(path);
+    sectionError("meter", null);
+  } catch (error) {
+    sectionError("meter", error);
+    if (error && error.status === 401) markUnreachable(error);
+    return;
+  }
+  renderMeter();
+}
+
+function resetGauge() {
+  $("gauge-needle").setAttribute("transform", "rotate(0 110 " + GAUGE_CENTER_Y + ")");
+  $("meter-label").textContent = "—";
+  $("meter-label").className = "label";
+  $("meter-score").textContent = "score —";
+  $("meter-confidence").textContent = "confidence —";
+  $("meter-conf-fill").style.width = "0%";
+}
+
+function renderMeter() {
+  const reading = state.meter || {};
+  const score = clampScore(pick(reading, ["score"]));
+  $("gauge-needle").setAttribute("transform", "rotate(" + (score * 90).toFixed(2) + " 110 " + GAUGE_CENTER_Y + ")");
+  const label = asText(pick(reading, ["label"])) || "—";
+  const labelNode = $("meter-label");
+  labelNode.textContent = prettyLabel(label) || "—";
+  labelNode.className = "label " + scoreTone(score);
+  $("meter-score").textContent = "score " + fmtSigned(score, 3);
+  const confidence = Number(pick(reading, ["confidence"]));
+  $("meter-confidence").textContent = isFinite(confidence)
+    ? "confidence " + fmtPct(Math.max(0, Math.min(1, confidence)), 0)
+    : "confidence —";
+  $("meter-conf-fill").style.width = (isFinite(confidence) ? Math.max(0, Math.min(1, confidence)) * 100 : 0) + "%";
+
+  const bits = [];
+  const at = pick(reading, ["as_of", "asOf"]);
+  if (at) bits.push("as of " + fmtStamp(at));
+  const close = pick(reading, ["close"]);
+  if (close !== null && close !== undefined) bits.push("close " + fmtPrice(close));
+  const bars = pick(reading, ["bars_available", "barsAvailable"]);
+  if (bars !== null && bars !== undefined) bits.push(fmtNum(bars, 0) + " bars read");
+  const costs = pick(reading, ["costs"]);
+  if (costs) {
+    bits.push("costs fee " + fmtNum(pick(costs, ["fee_bps", "feeBps"]), 1) +
+      " bps, slippage " + fmtNum(pick(costs, ["slippage_bps", "slippageBps"]), 1) + " bps");
+  }
+  const consulted = asArray(pick(reading, ["strategies_consulted", "strategiesConsulted"]));
+  if (consulted.length) bits.push("rules " + consulted.map(asText).join(", "));
+  $("meter-context").textContent = bits.join(" · ");
+
+  const holder = clear($("meter-components"));
+  const components = asArray(pick(reading, ["components"]));
+  if (!components.length) holder.appendChild(el("div", "empty", "the reading carried no components"));
+  components.forEach(function (component) { holder.appendChild(componentBlock(component)); });
+  $("meter-disclaimer").textContent = asText(pick(reading, ["disclaimer"])) || DISCLAIMER;
+}
+
+function componentBlock(component) {
+  const block = el("div", "card");
+  const score = Number(component.score);
+  const head = el("div", "comp-head");
+  head.appendChild(el("span", "name", asText(component.name)));
+  head.appendChild(el("span", "weight", "weight " + fmtNum(component.weight, 2)));
+  head.appendChild(el("span", "score " + scoreTone(score), fmtSigned(score, 3)));
+  block.appendChild(head);
+
+  const track = el("div", "bar-track");
+  const magnitude = Math.min(1, Math.abs(isFinite(score) ? score : 0)) * 50;
+  const fill = el("div", "bar-fill " + (score > 0 ? "pos" : score < 0 ? "neg" : ""));
+  fill.style.width = magnitude + "%";
+  fill.style.left = (score >= 0 ? 50 : 50 - magnitude) + "%";
+  track.appendChild(fill);
+  block.appendChild(track);
+
+  const scale = el("div", "bar-scale");
+  scale.appendChild(el("span", null, "−1"));
+  scale.appendChild(el("span", null, "0"));
+  scale.appendChild(el("span", null, "+1"));
+  block.appendChild(scale);
+
+  const groups = asArray(component.groups);
+  if (groups.length) {
+    block.appendChild(el("div", "comp-groups",
+      groups.map(function (group) { return asText(group.name) + " " + fmtSigned(group.score, 3); }).join(" · ")));
+  }
+
+  const votes = asArray(component.votes);
+  if (votes.length) {
+    const details = el("details", "votes");
+    details.appendChild(el("summary", null, votes.length + (votes.length === 1 ? " vote" : " votes")));
+    const inner = el("div", "inner");
+    inner.appendChild(dataTable(
+      [
+        { label: "Indicator", get: function (vote) { return asText(vote.indicator); } },
+        {
+          label: "Value",
+          get: function (vote) {
+            if (vote.value === null || vote.value === undefined) return el("span", "muted", "withheld");
+            return fmtNum(vote.value, 4);
+          }
+        },
+        {
+          label: "Vote",
+          get: function (vote) { return fmtSigned(vote.vote, 0); },
+          tone: function (vote) { return toneClass(vote.vote); }
+        },
+        { label: "Reason", get: function (vote) { return asText(vote.reason); }, cellClass: "wrap" }
+      ],
+      votes,
+      "no votes recorded"
+    ));
+    details.appendChild(inner);
+    block.appendChild(details);
+  }
+  return block;
+}
+
+/* -------------------------------------------------------------- signals */
+
+function venueMode(venue) {
+  const venues = asArray(pick(state.overview, ["venues"]));
+  const found = venues.filter(function (candidate) {
+    return asText(pick(candidate, ["venue"])).toLowerCase() === asText(venue).toLowerCase();
+  })[0];
+  return found ? asText(pick(found, ["mode"])) : null;
+}
+
+function meterChip(meter) {
+  const score = clampScore(pick(meter, ["score"]));
+  const label = asText(pick(meter, ["label"])) || "—";
+  const confidence = Number(pick(meter, ["confidence"]));
+  const chip = el("span", "meter-chip " + labelKey(label));
+  chip.appendChild(el("span", "dot"));
+  chip.appendChild(document.createTextNode(
+    prettyLabel(label) + " · " + fmtSigned(score, 2) +
+    (isFinite(confidence) ? " · " + fmtPct(confidence, 0) : "")
+  ));
+  return chip;
+}
+
+function edgePill(value) {
+  const text = asText(value);
+  if (!text) return null;
+  const key = text.toLowerCase().replace(/[\s]+/g, "_");
+  if (key === "looks_real" || key.indexOf("looks real") >= 0) return el("span", "pill real", "looks real");
+  if (key === "promising" || key.indexOf("promising") >= 0) return el("span", "pill promising", "promising");
+  if (key === "no_evidence" || key.indexOf("no evidence") >= 0) return el("span", "pill none", "no evidence");
+  return el("span", "pill none", prettyToken(text));
+}
+
+function strategyChip(strategy) {
+  const signal = asText(strategy.signal).toLowerCase();
+  const chip = el("span", "chip " + (signal === "enter" ? "enter" : signal === "exit" ? "exit" : "hold"));
+  chip.appendChild(document.createTextNode(asText(strategy.id) + " · " + prettyToken(signal)));
+  const pill = edgePill(pick(strategy, ["edgeVerdict", "edge_verdict"]));
+  if (pill) chip.appendChild(pill);
+  return chip;
+}
+
+function holdingLine(holding) {
+  const line = el("div", "sig-holding");
+  if (!holding) {
+    line.appendChild(el("span", "muted", "no holding"));
+    return line;
+  }
+  line.appendChild(el("span", null, "holding " + fmtQty(pick(holding, ["quantity"])) +
+    " at " + fmtPrice(pick(holding, ["entryPrice", "entry_price"]))));
+  const check = pick(holding, ["holdCheck", "hold_check"]);
+  if (!check) return line;
+  const action = asText(check.action);
+  line.appendChild(document.createTextNode(" · hold-check "));
+  line.appendChild(el("span", action === "exit" || action === "stop" ? "neg" : action === "enter" ? "pos" : "muted", prettyToken(action)));
+  const rationale = asText(check.rationale);
+  if (rationale) line.appendChild(el("div", "muted", rationale));
+  const stop = pick(check, ["stop"]);
+  if (stop !== null && stop !== undefined) line.appendChild(el("div", "muted", "stop " + fmtPrice(stop)));
+  return line;
+}
+
+function signalRow(row) {
+  const card = el("div", "card");
+  const top = el("div", "sig-top");
+  top.appendChild(el("span", "symbol", asText(row.symbol)));
+  const mode = venueMode(pick(row, ["venue"]));
+  if (mode) top.appendChild(badge(mode));
+  top.appendChild(el("span", "spacer"));
+  top.appendChild(meterChip(pick(row, ["meter"])));
+  card.appendChild(top);
+
+  const chips = el("div", "sig-chips");
+  const strategies = asArray(row.strategies);
+  if (!strategies.length) chips.appendChild(el("span", "muted", "no strategies selected"));
+  strategies.forEach(function (strategy) { chips.appendChild(strategyChip(strategy)); });
+  card.appendChild(chips);
+  card.appendChild(holdingLine(row.holding));
+  return card;
+}
+
+function renderSignals() {
+  const body = clear($("signals-body"));
+  const list = asArray(pick(state.signals, ["signals"]));
+  if (!list.length) {
+    body.appendChild(el("div", "empty", "the watchlist has no items to signal on"));
+    return;
+  }
+  list.forEach(function (row) { body.appendChild(signalRow(row)); });
+}
+
 /* ------------------------------------------------------------------ tabs */
 
 const TAB_LABELS = {
@@ -1149,6 +1545,8 @@ function markLoaded(id) {
 
 async function loadSection(id) {
   if (id === "desk") await loadOverview();
+  else if (id === "meter") await loadMeter();
+  else if (id === "signals") await loadSignals();
   markLoaded(id);
 }
 
@@ -1186,14 +1584,21 @@ async function loadSignals() {
   } catch (error) {
     sectionError("signals", error);
     if (error && error.status === 401) markUnreachable(error);
+    return;
   }
+  if (state.activeTab === "signals") renderSignals();
 }
 
 /* ------------------------------------------------------------------ boot */
 
 $("desk-refresh").addEventListener("click", function () { loadOverview(); });
+$("meter-refresh").addEventListener("click", function () { loadMeter(); });
+$("meter-symbol").addEventListener("change", function () { loadMeter(); });
+$("signals-refresh").addEventListener("click", function () { loadSignals(); });
 
 async function boot() {
+  drawGauge();
+  $("meter-disclaimer").textContent = DISCLAIMER;
   state.booting = true;
   selectTab("desk");
   state.booting = false;
