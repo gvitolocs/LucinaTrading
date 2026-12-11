@@ -355,18 +355,6 @@ impl DeskError {
     pub fn value(&self) -> Value {
         json!({ "error": { "code": self.code, "message": self.message } })
     }
-
-    /// The HTTP reason phrase this status is normally answered with.
-    pub fn reason(&self) -> &'static str {
-        match self.status {
-            400 => "Bad Request",
-            401 => "Unauthorized",
-            404 => "Not Found",
-            405 => "Method Not Allowed",
-            409 => "Conflict",
-            _ => "Internal Server Error",
-        }
-    }
 }
 
 impl From<anyhow::Error> for DeskError {

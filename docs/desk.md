@@ -7,7 +7,7 @@ config, token and wiring; `api.rs` for the routes; `proposals.rs` for the propos
 approve → confirm → place path; `venues.rs` for Bitvavo and T212).
 
 It never decides on its own. Nothing in it moves money between accounts, withdraws, deposits
-or transfers: the routes are listed at `api.rs:38` and a test asserts none of them contains
+or transfers: the routes are listed at `api.rs:44` and a test asserts none of them contains
 `withdraw`, `deposit` or `transfer`. The meter's own line travels with every proposal —
 "A statistical reading of past prices, not advice."
 
@@ -20,15 +20,20 @@ lucina-trading desk \
 ```
 
 It binds loopback unless `--allow-non-loopback` is given, under the same rule `serve`
-uses (`serve::authorize_bind`), and answers the page and the JSON API in one process.
+uses (`serve::authorize_bind`), and answers the page and the JSON API in one process. The
+bound listener is handed to `axum::serve` (`api.rs:163`), which reads a request's head and its
+body as one stream, so a body that arrives after the head — with `Content-Length` not the
+first header line — is still read. Over every route sit the token gate, a 64 KiB body cap
+(`MAX_REQUEST_BYTES`, `mod.rs:63`, applied as `DefaultBodyLimit::max`) and a 10 s request
+timeout (`REQUEST_TIMEOUT`, `mod.rs:65`).
 
-The proposer's timer (`mod.rs:557`) wakes every 15 minutes (`REFRESH_EVERY`), lets the
+The proposer's timer (`mod.rs:559`) wakes every 15 minutes (`REFRESH_EVERY`), lets the
 expired proposals go, and — only once per new daily bar — refreshes each watchlist item's
-bars through the venue ingest paths and reads the meter (`proposals.rs:365`,
-`proposals.rs:479`). `POST /api/proposals/refresh` runs the same pass on demand. Expiry is
+bars through the venue ingest paths and reads the meter (`proposals.rs:428`,
+`proposals.rs:512`). `POST /api/proposals/refresh` runs the same pass on demand. Expiry is
 also closed whenever proposals are listed, so a stale proposal never reads as open.
 
-Placements are serialised by a per-process mutex (`proposals.rs:1189`): two confirmations
+Placements are serialised by a per-process mutex (`proposals.rs:1208`): two confirmations
 arriving together cannot become two orders.
 
 Proposals, approvals, confirm codes, placements and the watchlist are journalled beside the
@@ -63,11 +68,12 @@ automatically — it is a separate `sell`/`stop` proposal, and only when the own
 
 This is the only path that sends an order.
 
-1. `POST /api/proposals/{id}/approve` re-checks that the proposal is open and unexpired,
-   that the venue is live, and re-evaluates risk at a fresh price. A proposal the risk
-   engine now refuses answers `409` with its reasons. An approval that passes mints a six
-   digit code, valid 60 seconds (`CONFIRM_TTL`, `mod.rs:50`), and moves the proposal to
-   `approved`. **Nothing is sent here.**
+1. `POST /api/proposals/{id}/approve` re-checks that the proposal is open and unexpired — or
+   already `approved` with its code spent or missing, which it hands a fresh code for rather
+   than stranding — that the venue is live, and re-evaluates risk at a fresh price. A
+   proposal the risk engine now refuses answers `409` with its reasons. An approval that
+   passes mints a six digit code, valid 60 seconds (`CONFIRM_TTL`, `mod.rs:50`), and moves the
+   proposal to `approved`. **Nothing is sent here.**
 2. `POST /api/proposals/{id}/confirm` with `{"code": "…"}` spends that code and places the
    order, exactly once.
 
@@ -75,21 +81,22 @@ The rules the path holds to:
 
 | Rule | Where |
 | --- | --- |
-| the code is stored only as a salted SHA-256 digest, never plain | `proposals.rs:1156`–`1166` |
-| codes and the plugin token are compared in constant time | `constant_time_eq`, `mod.rs:154` |
-| the proposal is marked approved *before* the order is sent | `proposals.rs:1244` |
-| a second confirm sends nothing | `proposals.rs:1192` |
-| a wrong or expired code sends nothing | `proposals.rs:1217`, `proposals.rs:1226` |
-| `place_order` is called once; `OrderStateUnknown` becomes `unknown` and is never retried | `proposals.rs:1253` |
-| at most 10 placed orders per UTC day, then `409` (`MAX_PLACED_PER_UTC_DAY`) | `proposals.rs:1235` |
-| three wrong codes spend the approval: it is cleared and the proposal goes back to `open` with the error "three wrong codes: approve again" (`MAX_WRONG_CODES`) | `proposals.rs`, `note_wrong_code` |
-| a confirm that finds the code spent, or never written down, hands the proposal back to `open` with "the confirm code expired: approve again" instead of stranding it approved | `reopen`, `proposals.rs` |
-| `approve` also accepts a proposal already `approved` whose code is spent, and replaces that row rather than issuing a second live code | `approve`, `proposals.rs` |
+| the code is stored only as a salted SHA-256 digest, never plain | `proposals.rs:1181`, `code_hash` at `proposals.rs:1390` |
+| codes and the plugin token are compared in constant time, lengths included | `constant_time_eq`, `mod.rs:165` |
+| the proposal is marked approved *before* the order is sent | `proposals.rs:1274` |
+| a second confirm sends nothing | `proposals.rs:1211` |
+| a wrong or expired code sends nothing | `proposals.rs:1238`, `proposals.rs:1246` |
+| `place_order` is called once; `OrderStateUnknown` becomes `unknown` and is never retried | `proposals.rs:1287` |
+| at most 10 placed orders per UTC day, then `409` (`MAX_PLACED_PER_UTC_DAY`) | `proposals.rs:1265` |
+| three wrong codes spend the approval: it is cleared and the proposal goes back to `open` with the error "three wrong codes: approve again" (`MAX_WRONG_CODES`, `WRONG_CODES_SPENT`) | `proposals.rs:1258`, `note_wrong_code` |
+| a confirm that finds the code spent, or never written down, hands the proposal back to `open` with "the confirm code expired: approve again" instead of stranding it approved (`CODE_GONE`) | `proposals.rs:1238`, `reopen` at `proposals.rs:1370` |
+| `approve` also accepts a proposal already `approved` whose code is spent or missing, and replaces that row rather than issuing a second live code — one `approvals` row per proposal id | `approve` at `proposals.rs:1088` |
 
 ## How live is switched on
 
 Live is a property of the policy and the risk engine, not of a flag on a request. A venue is
-`live` only when all three hold (`venues.rs:277`):
+`live` only when all three hold (`Venue::is_live`, `venues.rs:79`, which also demands a client
+was built):
 
 | Requirement | Why |
 | --- | --- |
@@ -110,14 +117,17 @@ logged.
 carry mode `0600`, be owned by the user this process runs as, and hold at least 32 bytes.
 Anything else is a refusal to start rather than a weaker rule: a world readable token on a
 loopback port is a token every other account on the machine holds, and loopback is not a
-secret (`mod.rs:104`). The metadata is read with `symlink_metadata`, so the link itself is
-what is inspected and a token cannot be moved or swapped somewhere else on the machine.
+secret (`Token::load`, `mod.rs:107`). The metadata is read with `symlink_metadata`, so the link
+itself is what is inspected and a token cannot be moved or swapped somewhere else on the
+machine.
 
 Every route except `GET /plugin.json` and `GET /health` requires the header
 `X-Lucina-Plugin-Token: <token>` to equal the file's contents; otherwise the desk answers
-`401 {"error":{"code":"unauthorized",…}}`. The comparison is in constant time, and there is
-no CORS: the page is served from the same origin as the API, so nothing else needs to be
-allowed.
+`401 {"error":{"code":"unauthorized",…}}`. The gate is one middleware over the whole router
+(`require_token`, `api.rs:207`), and the 404 fallback asks for the token too, so an unknown
+path does not tell an unasked caller what the desk serves. The comparison is in constant time,
+and there is no CORS: the page is served from the same origin as the API, so nothing else needs
+to be allowed.
 
 ## The routes
 
@@ -125,7 +135,7 @@ allowed.
 | --- | --- |
 | `GET /plugin.json` | the manifest, without a token |
 | `GET /health` | liveness, without a token |
-| `GET /ui`, `GET /ui/` | the page (`crates/cli/assets/desk.html`), one self-contained file |
+| `GET /ui`, `GET /ui/` | the page (`crates/cli/assets/desk.html`), one self-contained file; any other `/ui/{asset}` is `404` |
 | `GET /api/overview` | venues, modes, cash, positions, open orders, totals, policy |
 | `GET`/`PUT /api/watchlist` | the watchlist; `PUT` replaces it and validates symbols and strategy ids |
 | `GET /api/strategies[?symbol=S]` | the registry; `symbol` adds each rule's backtest and edge verdict |
@@ -140,5 +150,8 @@ allowed.
 | `DELETE /api/orders/{venue}/{orderId}` | cancel an open order |
 | `GET /api/journal?limit=N` | recent orders, fills and decisions |
 
-Errors are always `{"error":{"code","message"}}`. A known path with the wrong method answers
-`405`.
+Errors are always `{"error":{"code","message"}}`, whatever the status: an unknown path answers
+`404`, a known path with the wrong method `405` and names the methods it does answer, a body
+over the cap `413`, and a request the desk has not answered within `REQUEST_TIMEOUT` `408`.
+The rejections axum writes for itself carry a plain-text line instead, so `contract_errors`
+(`api.rs:264`) replaces any error body that is not already the contract's json.
