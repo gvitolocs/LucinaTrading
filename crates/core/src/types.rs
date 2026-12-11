@@ -155,6 +155,13 @@ pub struct OrderRequest {
     pub created_at: DateTime<Utc>,
 }
 
+/// Extra cost assumed on top of a reference price when sizing a market order.
+///
+/// A market order fixes the quantity and not the price, so the policy must cost the
+/// fill it might actually get: two percent is the worst slippage this engine is
+/// willing to treat as still being the order the strategy asked for.
+pub const MARKET_ORDER_SLIPPAGE: f64 = 0.02;
+
 impl OrderRequest {
     /// New limit order request.
     #[allow(clippy::too_many_arguments)]
@@ -192,6 +199,41 @@ impl OrderRequest {
     /// Worst-case gross value of the order in the instrument currency.
     pub fn gross_value(&self) -> Option<f64> {
         self.limit_price.map(|price| self.quantity * price)
+    }
+
+    /// Worst-case gross value, given what the instrument is currently worth.
+    ///
+    /// Every order type has to be costed, because an order the caps cannot see is an
+    /// order the caps do not apply:
+    ///
+    /// * a resting order (`limit`, `stop_limit`, `take_profit_limit`) can never fill
+    ///   worse than its own limit price, so that is the cost;
+    /// * a `stop` or `take_profit` becomes a market order once the trigger is crossed,
+    ///   and could gap away from it, so the worse of the trigger and the current
+    ///   reference price is the cost;
+    /// * a `market` order either already says how much currency it spends — that amount
+    ///   is the cost, exactly — or is bought at whatever the book offers, costed as the
+    ///   reference price plus [`MARKET_ORDER_SLIPPAGE`].
+    ///
+    /// `None` means the order cannot be costed at all, which is a refusal rather than a
+    /// free pass.
+    pub fn gross_value_with(&self, reference_price: Option<f64>) -> Option<f64> {
+        let usable = |value: Option<f64>| value.filter(|value| value.is_finite() && *value > 0.0);
+        let product = |price: f64| usable(Some(self.quantity * price));
+        match self.order_type {
+            OrderType::Limit | OrderType::StopLimit | OrderType::TakeProfitLimit => {
+                product(usable(self.limit_price)?)
+            }
+            OrderType::Stop | OrderType::TakeProfit => {
+                let trigger = usable(self.stop_price)?;
+                let away = usable(reference_price).unwrap_or(trigger);
+                product(trigger.max(away))
+            }
+            OrderType::Market => match usable(self.amount_quote) {
+                Some(amount_quote) => Some(amount_quote),
+                None => product(usable(reference_price)? * (1.0 + MARKET_ORDER_SLIPPAGE)),
+            },
+        }
     }
 
     /// Structural validity, independent of any policy or market state. Every
@@ -582,6 +624,9 @@ pub enum RejectionCode {
     LongOnlyViolation,
     /// Instrument currency differs from base currency with no rate available.
     FxRateUnavailable,
+    /// Nothing prices the order: no limit, no trigger, no quote amount and no reference
+    /// price, so no cap can be applied to it.
+    NoPriceToSize,
 }
 
 impl RejectionCode {
@@ -602,6 +647,7 @@ impl RejectionCode {
             RejectionCode::SpreadAboveMaximum => "spread_above_maximum",
             RejectionCode::LongOnlyViolation => "long_only_violation",
             RejectionCode::FxRateUnavailable => "fx_rate_unavailable",
+            RejectionCode::NoPriceToSize => "no_price_to_size",
         }
     }
 }
@@ -1340,5 +1386,85 @@ mod tests {
         let back: DailyLogEntry =
             serde_json::from_str(&serde_json::to_string(&entry).unwrap()).unwrap();
         assert_eq!(back, entry);
+    }
+
+    #[test]
+    fn every_order_type_can_be_costed_for_the_risk_engine() {
+        let base = OrderRequest::limit(
+            "cid-1",
+            "VWCEd_EQ",
+            Side::Buy,
+            2.0,
+            10.0,
+            TimeValidity::Day,
+            "EUR",
+            ts(),
+        );
+        let priced = |order_type, limit_price, stop_price, amount_quote, quantity| OrderRequest {
+            order_type,
+            limit_price,
+            stop_price,
+            amount_quote,
+            quantity,
+            ..base.clone()
+        };
+
+        // A resting order is costed at its own limit price, whatever the market says.
+        for order_type in [
+            OrderType::Limit,
+            OrderType::StopLimit,
+            OrderType::TakeProfitLimit,
+        ] {
+            let order = priced(order_type, Some(10.0), Some(11.0), None, 2.0);
+            assert_eq!(
+                order.gross_value_with(Some(10_000.0)),
+                Some(20.0),
+                "a {order_type} fills no worse than its limit price"
+            );
+            assert_eq!(order.gross_value_with(None), Some(20.0));
+            // Without the limit price there is nothing to cost, not even a reference.
+            let order = priced(order_type, None, Some(11.0), None, 2.0);
+            assert_eq!(order.gross_value_with(Some(10.0)), None);
+        }
+
+        // A bare trigger order pays the worse of its trigger and the going price.
+        for order_type in [OrderType::Stop, OrderType::TakeProfit] {
+            let order = priced(order_type, None, Some(10.0), None, 2.0);
+            assert_eq!(
+                order.gross_value_with(Some(12.0)),
+                Some(24.0),
+                "a {order_type} can gap away from its trigger"
+            );
+            assert_eq!(order.gross_value_with(Some(8.0)), Some(20.0));
+            assert_eq!(order.gross_value_with(None), Some(20.0));
+            let order = priced(order_type, None, None, None, 2.0);
+            assert_eq!(order.gross_value_with(Some(10.0)), None);
+        }
+
+        // A market order is either its quote amount, or quantity at reference + buffer.
+        let order = priced(OrderType::Market, None, None, Some(25.12), 0.0);
+        assert_eq!(order.gross_value_with(None), Some(25.12));
+        assert_eq!(order.gross_value_with(Some(10_000.0)), Some(25.12));
+        let order = priced(OrderType::Market, None, None, None, 2.0);
+        let gross = order.gross_value_with(Some(50.0)).expect("costable");
+        assert!(
+            (gross - 102.0).abs() < 1e-9 && gross > 100.0,
+            "the slippage buffer, not spot: {gross}"
+        );
+        assert_eq!(order.gross_value_with(None), None);
+        assert_eq!(order.gross_value_with(Some(f64::NAN)), None);
+        assert!(
+            priced(OrderType::Market, None, None, None, 0.0)
+                .gross_value_with(Some(50.0))
+                .is_none(),
+            "zero quantity is not a costable order"
+        );
+
+        // The old view stays put: it only ever knew limit prices.
+        assert_eq!(base.gross_value(), Some(20.0));
+        assert_eq!(
+            priced(OrderType::Market, None, None, None, 2.0).gross_value(),
+            None
+        );
     }
 }
