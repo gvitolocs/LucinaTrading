@@ -38,8 +38,8 @@ use sha2::Sha256;
 
 use lucina_trading_core::types::is_currency_code;
 use lucina_trading_core::{
-    AccountSummary, Bar, ExecutionMode, MarketObservation, OrderRequest, OrderState, OrderStatus,
-    OrderType, Position, Side, TimeValidity,
+    AccountSummary, Bar, ExecutionMode, Fill, MarketObservation, OrderRequest, OrderState,
+    OrderStatus, OrderType, Position, Side, TimeValidity,
 };
 
 use crate::{Broker, BrokerError, LiveAuthorization, Result};
@@ -83,6 +83,8 @@ pub const CANDLE_INTERVALS: [&str; 13] = [
 
 /// Most candles one request may ask for.
 pub const MAX_CANDLE_LIMIT: usize = 1000;
+/// Largest history page the exchange answers in one call.
+const HISTORY_PAGE_MAX: usize = 1000;
 
 const DEFAULT_RATE_LIMIT_WAIT_SECS: u64 = 60;
 const TICKER_PRICE_PATH: &str = "/ticker/price";
@@ -817,10 +819,14 @@ impl BitvavoClient {
             millis_to_datetime(whole_of(&object, &["updated", "timestampUpdated"])).or(created_at);
         let order_type = match string_of(&object, &["orderType", "type"])
             .as_deref()
-            .map(str::to_ascii_lowercase)
+            .map(|raw| raw.to_ascii_lowercase().replace([' ', '-', '_'], ""))
             .as_deref()
         {
             Some("market") => OrderType::Market,
+            Some("stoploss") => OrderType::Stop,
+            Some("stoplosslimit") => OrderType::StopLimit,
+            Some("takeprofit") => OrderType::TakeProfit,
+            Some("takeprofitlimit") => OrderType::TakeProfitLimit,
             _ => OrderType::Limit,
         };
 
@@ -1209,6 +1215,83 @@ impl Broker for BitvavoClient {
             .await?;
         self.parse_order(value, "/order", Utc::now())
     }
+
+    /// `GET /orders?market=...&limit=...`: orders the exchange still remembers,
+    /// newest first. A read, so `PAPER` may call it too.
+    async fn order_history(&self, symbol: Option<&str>, limit: usize) -> Result<Vec<OrderStatus>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let value = self
+            .get_signed("/orders", &history_query(symbol, limit)?)
+            .await?;
+        let mut orders = list_rows(&value, "/orders")?
+            .into_iter()
+            .map(|row| self.parse_order(row, "/orders", Utc::now()))
+            .collect::<Result<Vec<OrderStatus>>>()?;
+        // The exchange pages by time, but a `market` filter can leave the answer
+        // unordered, so recency is established here rather than trusted.
+        orders.sort_by(|left, right| right.created_at.cmp(&left.created_at));
+        orders.truncate(limit);
+        Ok(orders)
+    }
+
+    /// `GET /trades?market=...&limit=...`: executions with the fee actually charged,
+    /// newest first.
+    async fn trades(&self, symbol: Option<&str>, limit: usize) -> Result<Vec<Fill>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let value = self
+            .get_signed("/trades", &history_query(symbol, limit)?)
+            .await?;
+        let mut fills = list_rows(&value, "/trades")?
+            .into_iter()
+            .filter_map(|row| {
+                let market = string_of(&row, &["market", "term"]).unwrap_or_default();
+                let quantity = decimal_of(&row, &["amount"]).filter(|amount| *amount > 0.0)?;
+                let price = decimal_of(&row, &["price"]).filter(|price| *price > 0.0)?;
+                let side = match string_of(&row, &["side"])
+                    .as_deref()
+                    .map(str::to_ascii_lowercase)
+                    .as_deref()
+                {
+                    Some("buy") => Side::Buy,
+                    Some("sell") => Side::Sell,
+                    _ => return None,
+                };
+                Some(Fill {
+                    fill_id: string_of(&row, &["tradeId", "id"])?,
+                    order_id: string_of(&row, &["orderId"]).unwrap_or_default(),
+                    symbol: market.clone(),
+                    side,
+                    quantity,
+                    price,
+                    commission: decimal_of(&row, &["feeCost"]).unwrap_or(0.0).max(0.0),
+                    // Bitvavo charges the fee in the market's quote asset, so there is
+                    // no conversion to price separately here.
+                    fx_fee: 0.0,
+                    currency: market_quote_currency(&market).unwrap_or("EUR").to_string(),
+                    timestamp: millis_to_datetime(whole_of(&row, &["timestamp"]))
+                        .unwrap_or_else(Utc::now),
+                })
+            })
+            .collect::<Vec<Fill>>();
+        fills.sort_by(|left, right| right.timestamp.cmp(&left.timestamp));
+        fills.truncate(limit);
+        Ok(fills)
+    }
+}
+
+/// Query for the two history routes: the market the caller named, when it named one,
+/// and the page size. A bad market is refused before any request.
+fn history_query(symbol: Option<&str>, limit: usize) -> Result<Vec<(&'static str, String)>> {
+    let mut query = Vec::new();
+    if let Some(symbol) = symbol {
+        query.push(("market", normalize_market(symbol)?));
+    }
+    query.push(("limit", limit.min(HISTORY_PAGE_MAX).to_string()));
+    Ok(query)
 }
 
 /// Bitvavo documents `clientOrderId` as a UUID, so anything else is left out rather
@@ -2106,6 +2189,139 @@ mod tests {
                 request.method,
                 request.url.path()
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn history_and_fills_are_signed_reads_of_their_own_routes() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/orders"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"orderId": "o-2", "market": "BTC-EUR", "side": "buy", "orderType": "stopLossLimit",
+                 "amount": "0.5", "amountRemaining": "0.5", "price": "88000", "status": "awaitingTrigger",
+                 "created": (now() - chrono::Duration::hours(1)).timestamp_millis().to_string()},
+                {"orderId": "o-1", "market": "BTC-EUR", "side": "sell", "orderType": "limit",
+                 "amount": "0.25", "amountRemaining": "0", "price": "90000", "status": "filled",
+                 "created": now().timestamp_millis().to_string()}
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/trades"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"tradeId": "t-1", "orderId": "o-1", "market": "BTC-EUR", "side": "sell",
+                 "amount": "0.25", "price": "89000", "feeCost": "0.09",
+                 "timestamp": (now() - chrono::Duration::hours(2)).timestamp_millis()},
+                {"tradeId": "t-2", "orderId": "o-1", "market": "BTC-EUR", "side": "sell",
+                 "amount": "0.25", "price": "90000", "feeCost": "0.1",
+                 "timestamp": now().timestamp_millis()}
+            ])))
+            .mount(&server)
+            .await;
+
+        let client = paper(&server);
+        let history = client.order_history(Some("BTC-EUR"), 2).await.unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].order_id, "o-1", "the newest order comes first");
+        assert_eq!(history[0].state, OrderState::Filled);
+        assert_eq!(history[1].order_type, OrderType::StopLimit);
+        assert_eq!(history[1].state, OrderState::Pending);
+        assert_eq!(history[1].limit_price, Some(88_000.0));
+
+        let fills = client.trades(Some("BTC-EUR"), 1).await.unwrap();
+        assert_eq!(fills.len(), 1, "the caller asked for one");
+        assert_eq!(fills[0].fill_id, "t-2");
+        assert_eq!(fills[0].order_id, "o-1");
+        assert_eq!(fills[0].quantity, 0.25);
+        assert_eq!(fills[0].price, 90_000.0);
+        assert_eq!(fills[0].commission, 0.1);
+        assert_eq!(fills[0].currency, "EUR");
+        assert_eq!(fills[0].timestamp, now());
+
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 2);
+        assert_eq!(received[0].url.path(), "/orders");
+        assert_eq!(received[1].url.path(), "/trades");
+        for request in &received {
+            let market = request
+                .url
+                .query_pairs()
+                .find(|(key, _)| key == "market")
+                .expect("the named market is part of the query");
+            assert_eq!(&*market.1, "BTC-EUR");
+            assert!(
+                !header_of(request, HEADER_SIGNATURE).is_empty(),
+                "an account history is not public data"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_history_read_refuses_a_market_it_cannot_name_before_any_request() {
+        let server = MockServer::start().await;
+        let client = paper(&server);
+        for symbol in ["BTC;EUR", "BTC EUR", "btc-eur-eur", ""] {
+            let history = client.order_history(Some(symbol), 10).await.unwrap_err();
+            assert!(matches!(history, BrokerError::Refused(_)), "{history}");
+            let trades = client.trades(Some(symbol), 10).await.unwrap_err();
+            assert!(matches!(trades, BrokerError::Refused(_)), "{trades}");
+        }
+        assert!(client.order_history(None, 0).await.unwrap().is_empty());
+        assert!(client.trades(None, 0).await.unwrap().is_empty());
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "a read that cannot be named must not open a socket"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_order_this_client_cannot_place_is_refused_without_a_request() {
+        let server = MockServer::start().await;
+        let req = OrderRequest {
+            order_type: OrderType::Market,
+            ..limit_order(Side::Buy)
+        };
+        let client = paper(&server);
+        let error = client.place_order(&req).await.unwrap_err();
+        assert!(matches!(error, BrokerError::Refused(_)), "{error}");
+        let error = client.place_limit_order(&req).await.unwrap_err();
+        assert!(matches!(error, BrokerError::Refused(_)), "{error}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn money_movement_is_never_a_route_this_client_builds() {
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(|request: &Request| match request.url.path() {
+                "/balance" => ResponseTemplate::new(200).set_body_json(json!([])),
+                "/ordersOpen" => ResponseTemplate::new(200).set_body_json(json!([])),
+                "/orders" => ResponseTemplate::new(200).set_body_json(json!([])),
+                "/trades" => ResponseTemplate::new(200).set_body_json(json!([])),
+                "/ticker/price" => ResponseTemplate::new(200).set_body_json(json!([])),
+                other => ResponseTemplate::new(500).set_body_string(format!("unexpected {other}")),
+            })
+            .mount(&server)
+            .await;
+
+        let client = paper(&server);
+        let _ = client.account_summary().await;
+        let _ = client.positions().await;
+        let _ = client.open_orders().await;
+        let _ = client.order_history(Some("BTC-EUR"), 5).await;
+        let _ = client.trades(Some("BTC-EUR"), 5).await;
+        let _ = client.balances().await;
+        let _ = client.euro_prices().await;
+        let live = live(&server);
+        let _ = live.cancel_order("o-1").await;
+        let _ = live.place_limit_order(&limit_order(Side::Buy)).await;
+
+        for request in server.received_requests().await.unwrap() {
+            let path = request.url.path().to_ascii_lowercase();
+            for banned in ["withdraw", "deposit", "transfer", "cash"] {
+                assert!(!path.contains(banned), "{path} moves money");
+            }
         }
     }
 
