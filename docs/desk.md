@@ -83,6 +83,8 @@ The rules the path holds to:
 | `place_order` is called once; `OrderStateUnknown` becomes `unknown` and is never retried | `proposals.rs:1253` |
 | at most 10 placed orders per UTC day, then `409` (`MAX_PLACED_PER_UTC_DAY`) | `proposals.rs:1235` |
 | three wrong codes spend the approval: it is cleared and the proposal goes back to `open` with the error "three wrong codes: approve again" (`MAX_WRONG_CODES`) | `proposals.rs`, `note_wrong_code` |
+| a confirm that finds the code spent, or never written down, hands the proposal back to `open` with "the confirm code expired: approve again" instead of stranding it approved | `reopen`, `proposals.rs` |
+| `approve` also accepts a proposal already `approved` whose code is spent, and replaces that row rather than issuing a second live code | `approve`, `proposals.rs` |
 
 ## How live is switched on
 

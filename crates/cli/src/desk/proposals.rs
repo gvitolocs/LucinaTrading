@@ -58,6 +58,9 @@ pub const BACKTEST_CAPITAL: f64 = 1_000.0;
 /// The error a proposal carries once its approval is handed back because the code
 /// was spent on guesses.
 const WRONG_CODES_SPENT: &str = "three wrong codes: approve again";
+/// The error a proposal carries once its approval is handed back because the code
+/// it was issued with is spent or was never written down.
+const CODE_GONE: &str = "the confirm code expired: approve again";
 
 // ---------------------------------------------------------------------------
 // Symbols
@@ -1089,10 +1092,23 @@ pub async fn approve(
 ) -> Result<(DeskProposal, Value), DeskError> {
     let mut proposal = load(desk, id)?;
     if proposal.status != "open" {
-        return Err(DeskError::conflict(format!(
-            "proposal {id} is {}, not open",
-            proposal.status
-        )));
+        // An approval whose code is spent, or that was never written down, is not an
+        // approval: the owner can ask again and be issued a fresh one. `save_approval`
+        // keys on the proposal, so one proposal never holds two live codes at once.
+        let spent = proposal.status == "approved"
+            && match desk
+                .with_journal(|journal| journal.load_approval(id))
+                .map_err(DeskError::internal)?
+            {
+                None => true,
+                Some((_, expires)) => expires <= now,
+            };
+        if proposal.status != "open" && !spent {
+            return Err(DeskError::conflict(format!(
+                "proposal {id} is {}, not open",
+                proposal.status
+            )));
+        }
     }
     if proposal.expires_at <= now {
         expire(desk, id)?;
@@ -1213,15 +1229,16 @@ pub async fn confirm(
         )));
     }
 
-    let (stored, code_expires) = desk
+    let pending = desk
         .with_journal(|journal| journal.load_approval(id))
-        .map_err(DeskError::internal)?
-        .ok_or_else(|| DeskError::conflict(format!("proposal {id} has no confirm code pending")))?;
-    if code_expires <= now {
-        desk.with_journal(|journal| journal.clear_approval(id))
-            .map_err(DeskError::internal)?;
-        return Err(DeskError::conflict("the confirm code expired"));
-    }
+        .map_err(DeskError::internal)?;
+    // An approval whose code is spent, or that was never written down, would leave the
+    // proposal approved with nothing able to confirm it. It is handed back instead, so
+    // the owner can approve again and be issued a fresh code.
+    let Some((stored, code_expires)) = pending.filter(|(_, expires)| *expires > now) else {
+        reopen(desk, id, CODE_GONE, now)?;
+        return Err(DeskError::conflict(CODE_GONE));
+    };
     let (salt, digest) = stored.split_once('$').ok_or_else(|| {
         DeskError::conflict("the stored confirm code is not readable; approve the proposal again")
     })?;
@@ -1976,6 +1993,165 @@ operator_id = 4711
         assert_eq!(error.status, 409);
         assert!(error.message.contains("expired"), "{error}");
         assert_eq!(order_posts(&bitvavo).await, 0, "nothing was sent");
+    }
+
+    /// A code that is spent would otherwise leave the proposal approved with nothing
+    /// able to confirm it. The confirm hands it back to open, and the owner can
+    /// approve again and place with the fresh code.
+    #[tokio::test]
+    async fn an_expired_confirm_code_hands_the_proposal_back() {
+        let bitvavo = MockServer::start().await;
+        let t212 = MockServer::start().await;
+        mount_bitvavo(&bitvavo).await;
+        mount_t212(&t212).await;
+
+        let sandbox = Sandbox::new(LIVE_POLICY, true);
+        let desk = sandbox.desk((&bitvavo.uri(), &t212.uri()));
+        seed(&desk, "BTCEUR", &ramp(40));
+
+        let now = Utc::now();
+        let proposal = own_order(&desk, &buy_body(), now).await.expect("proposed");
+        let (_, answer) = approve(&desk, &proposal.id, now).await.expect("approved");
+        let code = answer["code"].as_str().expect("a code").to_string();
+
+        let too_late = now + chrono::Duration::seconds(CONFIRM_TTL.as_secs() as i64 + 1);
+        let error = confirm(&desk, &proposal.id, &code, too_late)
+            .await
+            .expect_err("an expired code is refused");
+        assert_eq!(error.status, 409);
+        assert!(
+            error.message.contains("the confirm code expired"),
+            "{error}"
+        );
+        assert_eq!(order_posts(&bitvavo).await, 0, "nothing was sent");
+
+        let handed = load(&desk, &proposal.id).expect("the proposal reads");
+        assert_eq!(
+            handed.status, "open",
+            "the proposal is not stranded approved"
+        );
+        assert_eq!(
+            handed.error.as_deref(),
+            Some("the confirm code expired: approve again")
+        );
+
+        let (_, again) = approve(&desk, &proposal.id, now)
+            .await
+            .expect("the proposal can be approved again");
+        let fresh = again["code"].as_str().expect("a code").to_string();
+        assert_ne!(fresh, code, "a fresh code is issued");
+        let (placed, _) = confirm(&desk, &proposal.id, &fresh, now)
+            .await
+            .expect("the fresh code places");
+        assert_eq!(
+            placed.status,
+            "placed",
+            "{}",
+            placed.error.unwrap_or_default()
+        );
+        assert_eq!(order_posts(&bitvavo).await, 1);
+    }
+
+    /// An approval row that is gone while the proposal still says approved strands it
+    /// the same way, and the confirm hands it back rather than refusing forever.
+    #[tokio::test]
+    async fn a_confirm_with_no_approval_pending_hands_the_proposal_back() {
+        let bitvavo = MockServer::start().await;
+        let t212 = MockServer::start().await;
+        mount_bitvavo(&bitvavo).await;
+        mount_t212(&t212).await;
+
+        let sandbox = Sandbox::new(LIVE_POLICY, true);
+        let desk = sandbox.desk((&bitvavo.uri(), &t212.uri()));
+        seed(&desk, "BTCEUR", &ramp(40));
+
+        let now = Utc::now();
+        let proposal = own_order(&desk, &buy_body(), now).await.expect("proposed");
+        let (_, answer) = approve(&desk, &proposal.id, now).await.expect("approved");
+        let code = answer["code"].as_str().expect("a code").to_string();
+        desk.with_journal(|journal| journal.clear_approval(&proposal.id))
+            .expect("the approval clears");
+
+        let error = confirm(&desk, &proposal.id, &code, now)
+            .await
+            .expect_err("no code is pending");
+        assert_eq!(error.status, 409);
+        assert!(
+            error.message.contains("the confirm code expired"),
+            "{error}"
+        );
+        assert_eq!(order_posts(&bitvavo).await, 0, "nothing was sent");
+
+        let handed = load(&desk, &proposal.id).expect("the proposal reads");
+        assert_eq!(
+            handed.status, "open",
+            "the proposal is not stranded approved"
+        );
+        assert_eq!(
+            handed.error.as_deref(),
+            Some("the confirm code expired: approve again")
+        );
+    }
+
+    /// An approval the owner cannot use is not an approval. Asking again is allowed
+    /// once its code is spent, and the fresh code replaces the spent one rather than
+    /// sitting beside it: one proposal, one approval row.
+    #[tokio::test]
+    async fn approving_again_replaces_a_spent_confirm_code() {
+        let bitvavo = MockServer::start().await;
+        let t212 = MockServer::start().await;
+        mount_bitvavo(&bitvavo).await;
+        mount_t212(&t212).await;
+
+        let sandbox = Sandbox::new(LIVE_POLICY, true);
+        let desk = sandbox.desk((&bitvavo.uri(), &t212.uri()));
+        seed(&desk, "BTCEUR", &ramp(40));
+
+        let now = Utc::now();
+        let proposal = own_order(&desk, &buy_body(), now).await.expect("proposed");
+        let (_, answer) = approve(&desk, &proposal.id, now).await.expect("approved");
+        let first = answer["code"].as_str().expect("a code").to_string();
+
+        // While that code is live the proposal is approved and a second approval is
+        // refused, so one approval never yields two codes the owner can spend.
+        let error = approve(&desk, &proposal.id, now)
+            .await
+            .expect_err("a live approval is not approved twice");
+        assert_eq!(error.status, 409);
+        assert!(error.message.contains("not open"), "{error}");
+
+        let too_late = now + chrono::Duration::seconds(CONFIRM_TTL.as_secs() as i64 + 1);
+        let (_, again) = approve(&desk, &proposal.id, too_late)
+            .await
+            .expect("a spent code leaves the proposal approvable again");
+        let fresh = again["code"].as_str().expect("a code").to_string();
+        assert_ne!(fresh, first, "a fresh code is issued");
+
+        let pending = desk
+            .with_journal(|journal| journal.load_approval(&proposal.id))
+            .expect("the approval reads")
+            .expect("one approval is pending");
+        let (salt, digest) = pending.0.split_once('$').expect("a salt and a hash");
+        assert_eq!(
+            digest,
+            code_hash(salt, &fresh),
+            "the row holds the fresh code, not the spent one"
+        );
+        assert!(
+            pending.1 > too_late,
+            "the live code is the fresh one, not the spent one"
+        );
+
+        let (placed, _) = confirm(&desk, &proposal.id, &fresh, too_late)
+            .await
+            .expect("the fresh code places");
+        assert_eq!(
+            placed.status,
+            "placed",
+            "{}",
+            placed.error.unwrap_or_default()
+        );
+        assert_eq!(order_posts(&bitvavo).await, 1);
     }
 
     /// A second confirm finds the proposal placed rather than approved, so the
