@@ -379,8 +379,11 @@ impl RiskEngine {
             ));
         }
 
-        if let Err(detail) = req.validate() {
-            reasons.push(RejectionReason::new(RejectionCode::InvalidOrder, detail));
+        if let Err(details) = req.validate() {
+            reasons.push(RejectionReason::new(
+                RejectionCode::InvalidOrder,
+                details.join("; "),
+            ));
         }
 
         if ctx.symbol.trim() != req.symbol.trim() {
@@ -491,22 +494,32 @@ impl RiskEngine {
             }
         }
 
-        // Worst-case gross value at the limit price, expressed in base currency.
-        let notional = match req
-            .gross_value()
-            .and_then(|gross| ctx.to_base(gross, policy.base_currency()))
-        {
+        // Worst-case gross value at the prices the order itself declares, or at the
+        // market's reference price when the order declares none, in base currency.
+        let gross = req.gross_value_with(ctx.reference_price);
+        let notional = match gross.and_then(|gross| ctx.to_base(gross, policy.base_currency())) {
             Some(notional) if notional.is_finite() && notional > 0.0 => Some(notional),
             _ => None,
         };
         let Some(notional) = notional else {
-            if req.gross_value().is_some() {
+            if gross.is_some() {
                 reasons.push(RejectionReason::new(
                     RejectionCode::FxRateUnavailable,
                     format!(
                         "no conversion rate from '{}' to '{}'",
                         ctx.currency,
                         policy.base_currency().unwrap_or("base")
+                    ),
+                ));
+            } else {
+                // Fail closed: an order that cannot be costed is an order the exposure
+                // caps would silently let through, so it is refused instead.
+                reasons.push(RejectionReason::new(
+                    RejectionCode::NoPriceToSize,
+                    format!(
+                        "a {} order on '{}' has no price to size it with: no limit price, no \
+                         trigger, no quote amount and no reference price",
+                        req.order_type, req.symbol
                     ),
                 ));
             }
@@ -611,6 +624,9 @@ mod tests {
             order_type: OrderType::Limit,
             quantity,
             limit_price: Some(price),
+            stop_price: None,
+            amount_quote: None,
+            post_only: false,
             time_validity: TimeValidity::Day,
             currency: "EUR".to_string(),
             created_at: now(),
@@ -1516,5 +1532,216 @@ authorized_instruments = ["BTCEUR"]
         // The step is sizing, not a risk limit: LIVE still asks for the eight
         // monetary parameters and nothing more.
         assert_eq!(policy.numeric_limits().len(), 8);
+    }
+
+    /// An order that names whichever prices its type uses, so the sizing rules can be
+    /// exercised one order type at a time.
+    fn sized(
+        symbol: &str,
+        order_type: OrderType,
+        quantity: f64,
+        limit_price: Option<f64>,
+        stop_price: Option<f64>,
+        amount_quote: Option<f64>,
+    ) -> OrderRequest {
+        OrderRequest {
+            client_order_id: "c-sizing".to_string(),
+            symbol: symbol.to_string(),
+            side: Side::Buy,
+            order_type,
+            quantity,
+            limit_price,
+            stop_price,
+            amount_quote,
+            post_only: false,
+            time_validity: TimeValidity::Day,
+            currency: "EUR".to_string(),
+            created_at: now(),
+        }
+    }
+
+    fn reference(symbol: &str, price: Option<f64>) -> MarketContext {
+        MarketContext {
+            reference_price: price,
+            ..context(symbol)
+        }
+    }
+
+    #[test]
+    fn a_market_order_is_costed_with_slippage_and_the_caps_apply() {
+        let state = PortfolioState::default();
+        // Two units of a 50 EUR reference price is exactly the 100 EUR ceiling, and a
+        // market order is not filled at the reference price: the slippage buffer is what
+        // makes this order over budget.
+        let decision = engine().evaluate_order(
+            ExecutionMode::Paper,
+            &sized("VWCEd_EQ", OrderType::Market, 2.0, None, None, None),
+            &state,
+            &context("VWCEd_EQ"),
+        );
+        assert_eq!(
+            rejection_codes(&decision),
+            vec![RejectionCode::PositionSizeLimit]
+        );
+        assert!(
+            decision.rejections()[0].detail.contains("102.00"),
+            "{}",
+            decision.rejections()[0].detail
+        );
+        // A little less quantity is inside the ceiling even with the buffer on top.
+        let decision = engine().evaluate_order(
+            ExecutionMode::Paper,
+            &sized("VWCEd_EQ", OrderType::Market, 1.9, None, None, None),
+            &state,
+            &context("VWCEd_EQ"),
+        );
+        assert!(decision.is_approved(), "{:?}", decision.rejections());
+    }
+
+    #[test]
+    fn an_order_that_cannot_be_costed_is_refused_rather_than_skipped() {
+        let state = PortfolioState::default();
+        // A market order with neither a quote amount nor a reference price has no cost
+        // the engine can name, so it is refused instead of sailing past the caps.
+        let decision = engine().evaluate_order(
+            ExecutionMode::Paper,
+            &sized("VWCEd_EQ", OrderType::Market, 1.0, None, None, None),
+            &state,
+            &reference("VWCEd_EQ", None),
+        );
+        assert!(!decision.is_approved(), "an uncostable order must not pass");
+        assert_eq!(
+            rejection_codes(&decision),
+            vec![RejectionCode::NoPriceToSize],
+            "{:?}",
+            decision.rejections()
+        );
+        assert!(
+            decision.rejections()[0]
+                .detail
+                .contains(&format!("{}", OrderType::Market)),
+            "{}",
+            decision.rejections()[0].detail
+        );
+        // The same hole in a trigger order is refused too, next to the structural error.
+        let decision = engine().evaluate_order(
+            ExecutionMode::Paper,
+            &sized("VWCEd_EQ", OrderType::Stop, 1.0, None, None, None),
+            &state,
+            &reference("VWCEd_EQ", None),
+        );
+        assert!(!decision.is_approved());
+        assert!(
+            rejection_codes(&decision).contains(&RejectionCode::NoPriceToSize),
+            "{:?}",
+            decision.rejections()
+        );
+    }
+
+    #[test]
+    fn a_trigger_order_is_costed_at_the_worse_of_its_trigger_and_the_reference() {
+        let state = PortfolioState::default();
+        for order_type in [OrderType::Stop, OrderType::TakeProfit] {
+            // Trigger 40 while the instrument trades at 60: the order turns into a
+            // market order when it fires, so 60 is the cost and 2 units exceed 100.
+            let decision = engine().evaluate_order(
+                ExecutionMode::Paper,
+                &sized("SAPd_EQ", order_type, 2.0, None, Some(40.0), None),
+                &state,
+                &reference("SAPd_EQ", Some(60.0)),
+            );
+            assert_eq!(
+                rejection_codes(&decision),
+                vec![RejectionCode::PositionSizeLimit],
+                "{order_type} should be costed at the reference price"
+            );
+            // A trigger above the reference price is the worse case on its own.
+            let decision = engine().evaluate_order(
+                ExecutionMode::Paper,
+                &sized("SAPd_EQ", order_type, 2.0, None, Some(60.0), None),
+                &state,
+                &reference("SAPd_EQ", Some(20.0)),
+            );
+            assert_eq!(
+                rejection_codes(&decision),
+                vec![RejectionCode::PositionSizeLimit],
+                "{order_type} should be costed at the trigger price"
+            );
+            // Both prices inside the ceiling, and the order is approved.
+            let decision = engine().evaluate_order(
+                ExecutionMode::Paper,
+                &sized("SAPd_EQ", order_type, 2.0, None, Some(40.0), None),
+                &state,
+                &reference("SAPd_EQ", Some(30.0)),
+            );
+            assert!(
+                decision.is_approved(),
+                "{order_type}: {:?}",
+                decision.rejections()
+            );
+        }
+    }
+
+    #[test]
+    fn a_quote_amount_sizes_a_market_order_exactly() {
+        let state = PortfolioState::default();
+        // The strategy already said how much currency it spends, so that number is the
+        // cost and the ceiling bites even with no reference price in the context.
+        let decision = engine().evaluate_order(
+            ExecutionMode::Paper,
+            &sized("VWCEd_EQ", OrderType::Market, 0.0, None, None, Some(150.0)),
+            &state,
+            &reference("VWCEd_EQ", None),
+        );
+        assert_eq!(
+            rejection_codes(&decision),
+            vec![RejectionCode::PositionSizeLimit]
+        );
+        assert!(
+            decision.rejections()[0].detail.contains("150.00"),
+            "{}",
+            decision.rejections()[0].detail
+        );
+        // Inside the ceiling the same shape is approved with no reference price at all.
+        let decision = engine().evaluate_order(
+            ExecutionMode::Paper,
+            &sized("VWCEd_EQ", OrderType::Market, 0.0, None, None, Some(90.0)),
+            &state,
+            &reference("VWCEd_EQ", None),
+        );
+        assert!(decision.is_approved(), "{:?}", decision.rejections());
+    }
+
+    #[test]
+    fn a_limit_order_is_still_costed_at_its_limit_price_alone() {
+        let state = PortfolioState::default();
+        // Regression guard for the orders the engine already sized: a resting order can
+        // never fill worse than its own limit price, so the reference price — and its
+        // absence — must not move the answer.
+        for price in [None, Some(0.01), Some(50.0), Some(100_000.0)] {
+            let ctx = reference("VWCEd_EQ", price);
+            let decision = engine().evaluate_order(
+                ExecutionMode::Paper,
+                &buy("VWCEd_EQ", 2.0, 60.0),
+                &state,
+                &ctx,
+            );
+            assert_eq!(
+                rejection_codes(&decision),
+                vec![RejectionCode::PositionSizeLimit],
+                "reference price {price:?} must not change a limit order's cost"
+            );
+            let decision = engine().evaluate_order(
+                ExecutionMode::Paper,
+                &buy("VWCEd_EQ", 2.0, 50.0),
+                &state,
+                &ctx,
+            );
+            assert!(
+                decision.is_approved(),
+                "reference price {price:?}: {:?}",
+                decision.rejections()
+            );
+        }
     }
 }

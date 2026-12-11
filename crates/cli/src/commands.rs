@@ -349,11 +349,10 @@ pub fn ingest_csv(
         ));
     }
 
-    let before = book.bar_count(symbol).unwrap_or(0);
-    let stored = book
-        .upsert_bars(symbol, &bars)
+    let report = book
+        .upsert_daily_bars(symbol, &bars)
         .with_context(|| format!("cannot archive {symbol} into MyBook"))?;
-    let added = stored.saturating_sub(before);
+    let stored = book.bar_count(symbol).unwrap_or(0);
     let target = book.bar_file(symbol)?;
     let first = bars
         .first()
@@ -371,7 +370,9 @@ pub fn ingest_csv(
             "input": input,
             "currency": bars.first().and_then(|bar| bar.currency.clone()),
             "rows_parsed": bars.len(),
-            "bars_added": added,
+            "bars_added": report.added,
+            "bars_updated": report.updated,
+            "bars_collapsed": report.collapsed,
             "bars_now_stored": stored,
             "first_bar": first,
             "last_bar": last,
@@ -384,7 +385,8 @@ pub fn ingest_csv(
         input.display()
     ));
     out.line(format!(
-        "archived       {symbol}: {added} new bars, {stored} now stored"
+        "archived       {symbol}: {} new bars, {} updated, {} collapsed, {} now stored",
+        report.added, report.updated, report.collapsed, stored
     ));
     out.line(format!("parquet        {}", target.display()));
     out.line(format!("range          {first} .. {last}"));
@@ -424,8 +426,22 @@ pub async fn refresh_eu_bars(
     instruments: &[yahoo::EuInstrument],
     range: &str,
 ) -> Result<(Vec<IngestSummary>, Vec<String>)> {
+    let (summaries, failures, _) =
+        refresh_eu_bars_with_collapsed(client, book, instruments, range).await?;
+    Ok((summaries, failures))
+}
+
+/// The daily refresh that also counts how many same-date duplicates it
+/// collapsed, so `ingest-eu` can report them next to added and stored.
+pub async fn refresh_eu_bars_with_collapsed(
+    client: &yahoo::YahooClient,
+    book: &MyBook,
+    instruments: &[yahoo::EuInstrument],
+    range: &str,
+) -> Result<(Vec<IngestSummary>, Vec<String>, usize)> {
     let mut summaries = Vec::with_capacity(instruments.len());
     let mut failures = Vec::new();
+    let mut collapsed_total = 0usize;
     for instrument in instruments {
         let base = yahoo::EuInstrument::clone(instrument);
         let mut summary = IngestSummary {
@@ -442,26 +458,24 @@ pub async fn refresh_eu_bars(
             error: None,
         };
         match client.fetch(instrument, range).await {
-            Ok(payload) => {
-                let before = book.bar_count(&instrument.ticker).unwrap_or(0);
-                match book.upsert_bars(&instrument.ticker, &payload.bars) {
-                    Ok(stored) => {
-                        let span = payload.span();
-                        summary.bars_fetched = payload.bars.len();
-                        summary.bars_skipped = payload.skipped;
-                        summary.bars_added = stored.saturating_sub(before);
-                        summary.bars_stored = stored;
-                        summary.first_bar =
-                            span.map(|(first, _)| first.to_rfc3339_opts(SecondsFormat::Secs, true));
-                        summary.last_bar =
-                            span.map(|(_, last)| last.to_rfc3339_opts(SecondsFormat::Secs, true));
-                    }
-                    Err(error) => {
-                        summary.error = Some(error.to_string());
-                        failures.push(format!("{}: {error}", instrument.ticker));
-                    }
+            Ok(payload) => match book.upsert_daily_bars(&instrument.ticker, &payload.bars) {
+                Ok(report) => {
+                    let span = payload.span();
+                    summary.bars_fetched = payload.bars.len();
+                    summary.bars_skipped = payload.skipped;
+                    summary.bars_added = report.added;
+                    summary.bars_stored = book.bar_count(&instrument.ticker).unwrap_or(0);
+                    collapsed_total += report.collapsed;
+                    summary.first_bar =
+                        span.map(|(first, _)| first.to_rfc3339_opts(SecondsFormat::Secs, true));
+                    summary.last_bar =
+                        span.map(|(_, last)| last.to_rfc3339_opts(SecondsFormat::Secs, true));
                 }
-            }
+                Err(error) => {
+                    summary.error = Some(error.to_string());
+                    failures.push(format!("{}: {error}", instrument.ticker));
+                }
+            },
             Err(error) => {
                 summary.error = Some(error.to_string());
                 failures.push(format!("{}: {error}", instrument.ticker));
@@ -469,7 +483,7 @@ pub async fn refresh_eu_bars(
         }
         summaries.push(summary);
     }
-    Ok((summaries, failures))
+    Ok((summaries, failures, collapsed_total))
 }
 
 /// Fetch EU daily bars from the chart host and merge them into MyBook.
@@ -494,8 +508,8 @@ pub async fn ingest_eu(run: &IngestEuRun) -> Result<Rendered> {
         ));
     }
 
-    let (summaries, failures) =
-        refresh_eu_bars(&run.client, &book, &run.instruments, &range).await?;
+    let (summaries, failures, collapsed_total) =
+        refresh_eu_bars_with_collapsed(&run.client, &book, &run.instruments, &range).await?;
     let mut out = Rendered::new(
         "ingest-eu",
         json!({
@@ -538,6 +552,9 @@ pub async fn ingest_eu(run: &IngestEuRun) -> Result<Rendered> {
         }
     }
     out.line(format!(
+        "collapsed      {collapsed_total} same-date duplicates"
+    ));
+    out.line(format!(
         "archive        {}/{}",
         health.root.display(),
         MARKET_DATA_SUBDIR
@@ -554,6 +571,7 @@ pub async fn ingest_eu(run: &IngestEuRun) -> Result<Rendered> {
         "bars_skipped",
         json!(summaries.iter().map(|s| s.bars_skipped).sum::<usize>()),
     );
+    out.set("bars_collapsed", json!(collapsed_total));
     out.set("failures", json!(failures.len()));
 
     let usable = summaries
@@ -671,12 +689,12 @@ pub async fn ingest_bitvavo(run: &IngestBitvavoRun) -> Result<Rendered> {
         bar.symbol = symbol.clone();
     }
 
-    let before = book.bar_count(&symbol).unwrap_or(0);
-    let stored = book
-        .upsert_bars(&symbol, &bars)
+    let report = book
+        .upsert_daily_bars(&symbol, &bars)
         .with_context(|| format!("cannot archive {symbol} into MyBook"))?;
-    let added = stored.saturating_sub(before);
-    let updated = bars.len().saturating_sub(added);
+    let stored = book.bar_count(&symbol).unwrap_or(0);
+    let added = report.added;
+    let updated = report.updated;
     let target = book.bar_file(&symbol)?;
     let stamp = |bar: &Bar| bar.timestamp.to_rfc3339_opts(SecondsFormat::Secs, true);
     let first = bars.first().map(&stamp).unwrap_or_default();
@@ -705,6 +723,7 @@ pub async fn ingest_bitvavo(run: &IngestBitvavoRun) -> Result<Rendered> {
             "bars_archived": bars.len(),
             "bars_added": added,
             "bars_updated": updated,
+            "bars_collapsed": report.collapsed,
             "bars_stored": stored,
             "first_bar": first,
             "last_bar": last,
@@ -724,9 +743,84 @@ pub async fn ingest_bitvavo(run: &IngestBitvavoRun) -> Result<Rendered> {
         run.now.date_naive()
     ));
     out.line(format!(
-        "archived       {symbol}: {added} added, {updated} updated, {stored} now stored"
+        "archived       {symbol}: {added} added, {updated} updated, {stored} now stored, {} collapsed",
+        report.collapsed
     ));
     out.line(format!("range          {first_date} .. {last_date}"));
+    out.line(format!("parquet        {}", target.display()));
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// mybook-repair
+// ---------------------------------------------------------------------------
+
+/// Collapse the same-date duplicate daily bars in one symbol's archive. Without
+/// `apply` it is a dry run that reports what would collapse and writes nothing;
+/// with `apply` it rewrites the archive, keeping one bar per calendar day by the
+/// rule `upsert_daily_bars` uses (midnight UTC wins, else the later stamp).
+pub fn mybook_repair(symbol: &str, paths: &Paths, apply: bool) -> Result<Rendered> {
+    let book = paths.mybook();
+    let health = book.check_health();
+    let report = book
+        .repair_daily(symbol, !apply)
+        .with_context(|| format!("cannot inspect {symbol} in MyBook"))?;
+    let target = book.bar_file(symbol)?;
+    let mode = if apply { "applied" } else { "dry run" };
+
+    let mut out = Rendered::new(
+        "mybook-repair",
+        json!({
+            "symbol": symbol,
+            "mode": mode,
+            "bars_before": report.bars_before,
+            "bars_after": report.bars_after,
+            "dates_collapsed": report.dates_collapsed,
+            "first_date": report.first_date.map(|date| date.to_string()),
+            "last_date": report.last_date.map(|date| date.to_string()),
+            "sample": report
+                .sample
+                .iter()
+                .map(|(date, stamps)| {
+                    json!({
+                        "date": date.to_string(),
+                        "timestamps": stamps.iter()
+                            .map(|moment| moment.to_rfc3339_opts(SecondsFormat::Secs, true))
+                            .collect::<Vec<_>>(),
+                    })
+                })
+                .collect::<Vec<_>>(),
+            "parquet": target,
+            "mybook": health,
+        }),
+    );
+    out.line(format!(
+        "symbol         {symbol} ({})",
+        if apply {
+            "apply, archive rewritten"
+        } else {
+            "dry run, nothing written"
+        }
+    ));
+    out.line(format!(
+        "bars           {} before, {} after",
+        report.bars_before, report.bars_after
+    ));
+    out.line(format!(
+        "collapsed      {} dates carried more than one bar",
+        report.dates_collapsed
+    ));
+    if let (Some(first), Some(last)) = (report.first_date, report.last_date) {
+        out.line(format!("range          {first} .. {last}"));
+    }
+    for (date, stamps) in &report.sample {
+        let stamps = stamps
+            .iter()
+            .map(|moment| moment.format("%H:%M:%S").to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.line(format!("duplicate      {date}  {stamps}"));
+    }
     out.line(format!("parquet        {}", target.display()));
     Ok(out)
 }
@@ -3512,6 +3606,7 @@ VWCEd_EQ = "global-equities"
             requested_quantity: 5.0,
             filled_quantity: filled,
             limit_price: Some(100.0),
+            stop_price: None,
             average_fill_price: (filled > 0.0).then_some(99.5),
             state,
             status_message: None,

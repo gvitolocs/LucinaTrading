@@ -113,6 +113,18 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         mybook: Option<PathBuf>,
     },
+    /// Collapse same-date duplicate daily bars in one symbol's MyBook archive.
+    MybookRepair {
+        /// Instrument key as archived in MyBook, e.g. BTCEUR.
+        #[arg(long)]
+        symbol: String,
+        /// MyBook archive root. Defaults to $LUCINA_MYBOOK_ROOT or the host mount.
+        #[arg(long, value_name = "PATH")]
+        mybook: Option<PathBuf>,
+        /// Rewrite the archive; without it this is a dry run that writes nothing.
+        #[arg(long)]
+        apply: bool,
+    },
     /// Run the BNF baseline over archived or synthetic bars and journal the audit trail.
     Backtest {
         #[arg(long)]
@@ -403,6 +415,17 @@ async fn dispatch(cli: &Cli) -> Result<commands::Rendered> {
                 now,
             };
             commands::ingest_bitvavo(&run).await
+        }
+        Command::MybookRepair {
+            symbol,
+            mybook,
+            apply,
+        } => {
+            let paths = Paths {
+                mybook: mybook.clone(),
+                journal: None,
+            };
+            commands::mybook_repair(symbol, &paths, *apply)
         }
         Command::Backtest {
             symbol,

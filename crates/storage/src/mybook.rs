@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use arrow_array::{Array, Float64Array, RecordBatch, StringArray, TimestampMillisecondArray};
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, NaiveDate, NaiveTime, SecondsFormat, Utc};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
@@ -89,6 +89,32 @@ pub struct ReplicationOutcome {
     pub trades_export: PathBuf,
     pub experience_export: PathBuf,
     pub exported_rows: usize,
+}
+
+/// How a daily upsert changed the archive, keyed by the bars' UTC calendar date.
+///
+/// `added` counts dates that were not in the archive before, `updated` counts
+/// dates an incoming bar replaced, and `collapsed` counts stored same-date
+/// duplicate bars removed while reading the archive back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpsertReport {
+    pub added: usize,
+    pub updated: usize,
+    pub collapsed: usize,
+}
+
+/// What collapsing same-date duplicates in an existing daily archive would do.
+///
+/// `sample` holds up to ten collapsed dates with every timestamp that was
+/// stored for them, so an operator can see the defect before it is repaired.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RepairReport {
+    pub bars_before: usize,
+    pub bars_after: usize,
+    pub dates_collapsed: usize,
+    pub first_date: Option<NaiveDate>,
+    pub last_date: Option<NaiveDate>,
+    pub sample: Vec<(NaiveDate, Vec<DateTime<Utc>>)>,
 }
 
 /// Handle to one MyBook root directory.
@@ -253,6 +279,124 @@ impl MyBook {
         let count = bars.len();
         write_bars_parquet(&path, &bars)?;
         Ok(count)
+    }
+
+    /// Merge daily bars into the archive, keyed by the bar's UTC calendar date.
+    ///
+    /// [`MyBook::upsert_bars`] dedupes by exact timestamp, which lets two feeds
+    /// of the same day (a CSV stamped 08:00 UTC and an exchange candle stamped
+    /// 00:00 UTC) both survive. A daily archive holds one bar per calendar day
+    /// instead: incoming bars replace stored bars of the same date, and
+    /// same-date duplicates — within one batch or already in the archive —
+    /// collapse to the bar stamped exactly 00:00:00 UTC, else the later
+    /// timestamp. The kept bar keeps its own timestamp. The result is sorted
+    /// ascending and written atomically, the way `upsert_bars` writes.
+    pub fn upsert_daily_bars(&self, symbol: &str, bars: &[Bar]) -> Result<UpsertReport> {
+        let symbol = validate_incoming_bars(symbol, bars)?;
+        let path = self.bar_file(&symbol)?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| MyBookError::InvalidSymbol(symbol.clone()))?;
+        std::fs::create_dir_all(parent)?;
+
+        let stored = if path.exists() {
+            self.read_parquet(&path)?
+        } else {
+            Vec::new()
+        };
+        // Reading the archive back also collapses any same-date duplicates the
+        // old timestamp-only upsert left behind.
+        let (stored_kept, collapsed) = collapse_by_date(&stored);
+
+        let mut merged: BTreeMap<NaiveDate, Bar> = BTreeMap::new();
+        for bar in stored_kept {
+            merged.insert(bar.timestamp.date_naive(), bar);
+        }
+
+        let (incoming_kept, _) = collapse_by_date(bars);
+        let mut added = 0usize;
+        let mut updated = 0usize;
+        for bar in incoming_kept {
+            let date = bar.timestamp.date_naive();
+            if merged.contains_key(&date) {
+                updated += 1;
+            } else {
+                added += 1;
+            }
+            merged.insert(date, bar);
+        }
+
+        let mut result: Vec<Bar> = merged.into_values().collect();
+        result.sort_by_key(|bar| bar.timestamp);
+        write_bars_parquet(&path, &result)?;
+        Ok(UpsertReport {
+            added,
+            updated,
+            collapsed,
+        })
+    }
+
+    /// Collapse same-date duplicates already stored in a daily archive.
+    ///
+    /// Applies the same rule as [`MyBook::upsert_daily_bars`] to what is on
+    /// disk: one bar per UTC calendar day, keeping the midnight-stamped bar, else
+    /// the later timestamp. With `dry_run` the archive is left untouched and only
+    /// the report is returned; otherwise the collapsed archive is written
+    /// atomically. The sample lists up to ten collapsed dates with every
+    /// timestamp that was stored for them.
+    pub fn repair_daily(&self, symbol: &str, dry_run: bool) -> Result<RepairReport> {
+        let symbol = validate_symbol(symbol)?;
+        let path = self.bar_file(&symbol)?;
+        let stored = if path.exists() {
+            self.read_parquet(&path)?
+        } else {
+            Vec::new()
+        };
+
+        let bars_before = stored.len();
+        let first_date = stored.iter().map(|bar| bar.timestamp.date_naive()).min();
+        let last_date = stored.iter().map(|bar| bar.timestamp.date_naive()).max();
+
+        let mut kept: BTreeMap<NaiveDate, Bar> = BTreeMap::new();
+        let mut stamps: BTreeMap<NaiveDate, Vec<DateTime<Utc>>> = BTreeMap::new();
+        for bar in &stored {
+            let date = bar.timestamp.date_naive();
+            stamps.entry(date).or_default().push(bar.timestamp);
+            match kept.get_mut(&date) {
+                Some(current) => {
+                    if daily_bar_wins(bar, current) {
+                        *current = bar.clone();
+                    }
+                }
+                None => {
+                    kept.insert(date, bar.clone());
+                }
+            }
+        }
+
+        let bars_after = kept.len();
+        let dates_collapsed = stamps.values().filter(|group| group.len() > 1).count();
+        let sample: Vec<(NaiveDate, Vec<DateTime<Utc>>)> = stamps
+            .iter()
+            .filter(|(_, group)| group.len() > 1)
+            .take(10)
+            .map(|(date, group)| (*date, group.clone()))
+            .collect();
+
+        if !dry_run && dates_collapsed > 0 {
+            let mut result: Vec<Bar> = kept.into_values().collect();
+            result.sort_by_key(|bar| bar.timestamp);
+            write_bars_parquet(&path, &result)?;
+        }
+
+        Ok(RepairReport {
+            bars_before,
+            bars_after,
+            dates_collapsed,
+            first_date,
+            last_date,
+            sample,
+        })
     }
 
     /// Load stored bars, ascending by timestamp. Empty when nothing is stored.
@@ -434,6 +578,64 @@ fn validate_symbol(symbol: &str) -> Result<String> {
         return Err(MyBookError::InvalidSymbol(symbol.to_string()));
     }
     Ok(trimmed.to_string())
+}
+
+/// Validate a batch of incoming bars against the symbol they are written under,
+/// the way `upsert_bars` does, and return the trimmed symbol.
+fn validate_incoming_bars(symbol: &str, bars: &[Bar]) -> Result<String> {
+    let symbol = validate_symbol(symbol)?;
+    for (index, bar) in bars.iter().enumerate() {
+        bar.validate()
+            .map_err(|reason| MyBookError::InvalidBar { index, reason })?;
+        if bar.symbol.trim() != symbol.trim() {
+            return Err(MyBookError::InvalidBar {
+                index,
+                reason: format!("bar is for '{}' but writing to '{symbol}'", bar.symbol),
+            });
+        }
+    }
+    Ok(symbol)
+}
+
+/// True when a daily bar is stamped exactly at UTC midnight (00:00:00.000).
+fn is_utc_midnight(moment: DateTime<Utc>) -> bool {
+    moment.time() == NaiveTime::MIN
+}
+
+/// True when `candidate` should replace `current` for the same UTC date: the
+/// midnight-stamped bar wins, otherwise the later timestamp wins.
+fn daily_bar_wins(candidate: &Bar, current: &Bar) -> bool {
+    let candidate_midnight = is_utc_midnight(candidate.timestamp);
+    let current_midnight = is_utc_midnight(current.timestamp);
+    if candidate_midnight != current_midnight {
+        candidate_midnight
+    } else {
+        candidate.timestamp > current.timestamp
+    }
+}
+
+/// Collapse bars by UTC calendar date, keeping the bar the daily rule prefers.
+/// Returns the kept bars in ascending timestamp order and how many were dropped.
+fn collapse_by_date(bars: &[Bar]) -> (Vec<Bar>, usize) {
+    let mut kept: BTreeMap<NaiveDate, Bar> = BTreeMap::new();
+    let mut dropped = 0usize;
+    for bar in bars {
+        let date = bar.timestamp.date_naive();
+        match kept.get_mut(&date) {
+            Some(current) => {
+                if daily_bar_wins(bar, current) {
+                    *current = bar.clone();
+                }
+                dropped += 1;
+            }
+            None => {
+                kept.insert(date, bar.clone());
+            }
+        }
+    }
+    let mut result: Vec<Bar> = kept.into_values().collect();
+    result.sort_by_key(|bar| bar.timestamp);
+    (result, dropped)
 }
 
 fn bar_schema() -> Schema {
@@ -1063,6 +1265,269 @@ mod tests {
         // The journal itself survived the outage untouched.
         assert_eq!(journal.load_fills().unwrap().len(), 1);
         assert!(journal.health().healthy);
+    }
+
+    fn jan_day(day: u32) -> chrono::NaiveDate {
+        chrono::NaiveDate::from_ymd_opt(2026, 1, day).unwrap()
+    }
+
+    /// A bar stamped at `hour` UTC on `date`, valid OHLC around `close`.
+    fn bar_at(symbol: &str, date: chrono::NaiveDate, hour: u32, close: f64) -> Bar {
+        Bar::new(
+            symbol,
+            Utc.with_ymd_and_hms(date.year(), date.month(), date.day(), hour, 0, 0)
+                .unwrap(),
+            close - 0.1,
+            close + 0.5,
+            close - 0.5,
+            close,
+            10_000.0,
+            Some("EUR"),
+        )
+    }
+
+    fn time_of(bar: &Bar) -> String {
+        bar.timestamp.format("%H:%M:%S").to_string()
+    }
+
+    #[test]
+    fn daily_upsert_keeps_one_bar_per_day_when_two_feeds_share_a_date() {
+        // The exact defect: an older CSV feed stamped 08:00 UTC and Bitvavo daily
+        // candles stamped 00:00 UTC for the same twenty days. The daily upsert
+        // must end with twenty bars, the midnight ones kept.
+        let temp = root();
+        let book = MyBook::new(temp.path());
+        let symbol = "BTCEUR";
+        let days: Vec<u32> = (1..=20).collect();
+        let csv: Vec<Bar> = days
+            .iter()
+            .map(|day| bar_at(symbol, jan_day(*day), 8, 100.0 + f64::from(*day)))
+            .collect();
+        let bitvavo: Vec<Bar> = days
+            .iter()
+            .map(|day| bar_at(symbol, jan_day(*day), 0, 200.0 + f64::from(*day)))
+            .collect();
+
+        let first = book.upsert_daily_bars(symbol, &csv).unwrap();
+        assert_eq!((first.added, first.updated, first.collapsed), (20, 0, 0));
+        let second = book.upsert_daily_bars(symbol, &bitvavo).unwrap();
+        assert_eq!(
+            (second.added, second.updated, second.collapsed),
+            (0, 20, 0),
+            "the exchange feed restates the same twenty days"
+        );
+
+        let loaded = book.load_bars(symbol).unwrap();
+        assert_eq!(loaded.len(), 20, "one bar per calendar day, never two");
+        assert!(
+            loaded.iter().all(|bar| time_of(bar) == "00:00:00"),
+            "the 00:00 UTC bars are the ones kept"
+        );
+        assert_eq!(loaded[0].close, 201.0, "the kept bar keeps its own values");
+    }
+
+    #[test]
+    fn daily_upsert_replaces_the_stored_bar_of_the_same_date() {
+        let temp = root();
+        let book = MyBook::new(temp.path());
+        let symbol = "VWCEd_EQ";
+        let day = jan_day(5);
+        book.upsert_daily_bars(symbol, &[bar_at(symbol, day, 8, 100.0)])
+            .unwrap();
+
+        // A corrected bar for the same day, stamped at a different hour, replaces
+        // the stored one even though it is not the midnight bar.
+        let report = book
+            .upsert_daily_bars(symbol, &[bar_at(symbol, day, 12, 150.0)])
+            .unwrap();
+        assert_eq!((report.added, report.updated, report.collapsed), (0, 1, 0));
+
+        let loaded = book.load_bars(symbol).unwrap();
+        assert_eq!(loaded.len(), 1, "the same date never doubles");
+        assert_eq!(loaded[0].close, 150.0, "the incoming bar wins");
+        assert_eq!(
+            time_of(&loaded[0]),
+            "12:00:00",
+            "the kept bar keeps its stamp"
+        );
+    }
+
+    #[test]
+    fn daily_upsert_is_idempotent_when_the_same_batch_is_reingested() {
+        let temp = root();
+        let book = MyBook::new(temp.path());
+        let symbol = "SAPd_EQ";
+        let bars: Vec<Bar> = (1..=10)
+            .map(|day| bar_at(symbol, jan_day(day), 0, 10.0 + f64::from(day)))
+            .collect();
+
+        let first = book.upsert_daily_bars(symbol, &bars).unwrap();
+        assert_eq!((first.added, first.updated, first.collapsed), (10, 0, 0));
+        let second = book.upsert_daily_bars(symbol, &bars).unwrap();
+        assert_eq!((second.added, second.updated, second.collapsed), (0, 10, 0));
+        let third = book.upsert_daily_bars(symbol, &bars).unwrap();
+        assert_eq!((third.added, third.updated, third.collapsed), (0, 10, 0));
+
+        assert_eq!(book.load_bars(symbol).unwrap().len(), 10);
+    }
+
+    #[test]
+    fn daily_upsert_collapses_within_one_batch_preferring_midnight() {
+        let temp = root();
+        let book = MyBook::new(temp.path());
+        let symbol = "BTCEUR";
+        let day = jan_day(4);
+        let report = book
+            .upsert_daily_bars(
+                symbol,
+                &[bar_at(symbol, day, 8, 100.0), bar_at(symbol, day, 0, 200.0)],
+            )
+            .unwrap();
+        assert_eq!((report.added, report.updated), (1, 0));
+
+        let loaded = book.load_bars(symbol).unwrap();
+        assert_eq!(loaded.len(), 1, "two bars of one date collapse to one");
+        assert_eq!(
+            loaded[0].close, 200.0,
+            "the midnight bar wins within a batch"
+        );
+        assert_eq!(time_of(&loaded[0]), "00:00:00");
+    }
+
+    #[test]
+    fn daily_upsert_prefers_the_later_timestamp_when_neither_is_midnight() {
+        let temp = root();
+        let book = MyBook::new(temp.path());
+        let symbol = "BTCEUR";
+        let day = jan_day(6);
+        book.upsert_daily_bars(
+            symbol,
+            &[
+                bar_at(symbol, day, 8, 100.0),
+                bar_at(symbol, day, 12, 150.0),
+            ],
+        )
+        .unwrap();
+
+        let loaded = book.load_bars(symbol).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].close, 150.0, "the later timestamp wins");
+        assert_eq!(time_of(&loaded[0]), "12:00:00");
+    }
+
+    #[test]
+    fn daily_upsert_reports_collapsed_stored_duplicates() {
+        let temp = root();
+        let book = MyBook::new(temp.path());
+        let symbol = "BTCEUR";
+        let day = jan_day(7);
+        // Seed the archive with the defect: both feeds survive the intraday upsert.
+        book.upsert_bars(symbol, &[bar_at(symbol, day, 8, 100.0)])
+            .unwrap();
+        book.upsert_bars(symbol, &[bar_at(symbol, day, 0, 200.0)])
+            .unwrap();
+        assert_eq!(book.bar_count(symbol).unwrap(), 2);
+
+        // A daily upsert for the same day collapses the stored duplicate and lets
+        // the incoming bar win.
+        let report = book
+            .upsert_daily_bars(symbol, &[bar_at(symbol, day, 0, 300.0)])
+            .unwrap();
+        assert_eq!((report.added, report.updated, report.collapsed), (0, 1, 1));
+
+        let loaded = book.load_bars(symbol).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].close, 300.0);
+    }
+
+    #[test]
+    fn repair_daily_dry_run_reports_duplicates_without_writing() {
+        let temp = root();
+        let book = MyBook::new(temp.path());
+        let symbol = "BTCEUR";
+        let days: Vec<u32> = (1..=20).collect();
+        let csv: Vec<Bar> = days
+            .iter()
+            .map(|day| bar_at(symbol, jan_day(*day), 8, 100.0 + f64::from(*day)))
+            .collect();
+        let bitvavo: Vec<Bar> = days
+            .iter()
+            .map(|day| bar_at(symbol, jan_day(*day), 0, 200.0 + f64::from(*day)))
+            .collect();
+        book.upsert_bars(symbol, &csv).unwrap();
+        book.upsert_bars(symbol, &bitvavo).unwrap();
+        assert_eq!(
+            book.bar_count(symbol).unwrap(),
+            40,
+            "the old upsert kept both"
+        );
+
+        let report = book.repair_daily(symbol, true).unwrap();
+        assert_eq!(report.bars_before, 40);
+        assert_eq!(report.bars_after, 20);
+        assert_eq!(report.dates_collapsed, 20);
+        assert_eq!(report.first_date, Some(jan_day(1)));
+        assert_eq!(report.last_date, Some(jan_day(20)));
+        assert_eq!(report.sample.len(), 10, "at most ten examples");
+        assert_eq!(report.sample[0].0, jan_day(1));
+        assert_eq!(report.sample[0].1.len(), 2, "both stamps of the date");
+
+        // The dry run wrote nothing.
+        assert_eq!(
+            book.bar_count(symbol).unwrap(),
+            40,
+            "dry run must not rewrite"
+        );
+        assert_eq!(book.load_bars(symbol).unwrap().len(), 40);
+    }
+
+    #[test]
+    fn repair_daily_apply_collapses_same_date_duplicates() {
+        let temp = root();
+        let book = MyBook::new(temp.path());
+        let symbol = "BTCEUR";
+        let days: Vec<u32> = (1..=20).collect();
+        let csv: Vec<Bar> = days
+            .iter()
+            .map(|day| bar_at(symbol, jan_day(*day), 8, 100.0 + f64::from(*day)))
+            .collect();
+        let bitvavo: Vec<Bar> = days
+            .iter()
+            .map(|day| bar_at(symbol, jan_day(*day), 0, 200.0 + f64::from(*day)))
+            .collect();
+        book.upsert_bars(symbol, &csv).unwrap();
+        book.upsert_bars(symbol, &bitvavo).unwrap();
+        assert_eq!(book.bar_count(symbol).unwrap(), 40);
+
+        let report = book.repair_daily(symbol, false).unwrap();
+        assert_eq!(report.bars_before, 40);
+        assert_eq!(report.bars_after, 20);
+        assert_eq!(report.dates_collapsed, 20);
+
+        let loaded = book.load_bars(symbol).unwrap();
+        assert_eq!(loaded.len(), 20, "apply collapses to one bar per day");
+        assert!(
+            loaded.iter().all(|bar| time_of(bar) == "00:00:00"),
+            "the midnight bars are kept"
+        );
+        assert_eq!(loaded[0].close, 201.0, "the exchange feed's values survive");
+    }
+
+    #[test]
+    fn intraday_upsert_bars_still_dedupes_by_exact_timestamp() {
+        // The intraday path is untouched: two different timestamps on one day both
+        // survive, which is exactly the defect the daily upsert now prevents.
+        let temp = root();
+        let book = MyBook::new(temp.path());
+        let symbol = "BTCEUR";
+        let day = jan_day(3);
+        book.upsert_bars(symbol, &[bar_at(symbol, day, 8, 100.0)])
+            .unwrap();
+        let count = book
+            .upsert_bars(symbol, &[bar_at(symbol, day, 0, 200.0)])
+            .unwrap();
+        assert_eq!(count, 2, "upsert_bars dedupes by timestamp, not by day");
+        assert_eq!(book.load_bars(symbol).unwrap().len(), 2);
     }
 
     fn observation() -> MarketObservation {
