@@ -22,6 +22,9 @@ use lucina_trading_core::{
 };
 use serde::{Deserialize, Serialize};
 
+pub mod edge;
+
+use self::edge::{check_returns, EdgeConfig, EdgeReport};
 use crate::bnf::{Action, BnfStrategy, Holding, Signal};
 
 /// Trading days per year used to annualise the Sharpe ratio of a daily series.
@@ -38,6 +41,8 @@ pub struct BacktestSetup {
     /// engine still has the final say.
     pub position_budget: f64,
     pub sim: SimConfig,
+    /// Tuning for the statistical edge check carried by every report.
+    pub edge: EdgeConfig,
     /// Assumed quoted spread for the liquidity checks, in basis points.
     pub spread_bps: f64,
     /// Conversion from `currency` into the policy base currency; only consulted
@@ -57,6 +62,7 @@ impl BacktestSetup {
             starting_capital,
             position_budget: starting_capital,
             sim: SimConfig::default(),
+            edge: EdgeConfig::default(),
             spread_bps: 0.0,
             fx_rate_to_base: None,
             mybook_durable_available: true,
@@ -66,6 +72,11 @@ impl BacktestSetup {
 
     pub fn with_sim(mut self, sim: SimConfig) -> Self {
         self.sim = sim;
+        self
+    }
+
+    pub fn with_edge(mut self, edge: EdgeConfig) -> Self {
+        self.edge = edge;
         self
     }
 
@@ -170,6 +181,12 @@ pub struct BacktestReport {
     pub max_drawdown: f64,
     /// Annualised from the daily equity curve; zero when undefined.
     pub sharpe_ratio: f64,
+    /// Statistical verdict on that same curve, present whenever the check accepted it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge: Option<EdgeReport>,
+    /// Why `edge` is absent, in the check's own words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_unavailable: Option<String>,
     pub trade_count: usize,
     pub winning_trades: usize,
     pub win_rate: f64,
@@ -194,7 +211,7 @@ pub struct BacktestReport {
 impl BacktestReport {
     /// One-line verdict for logs and CLI output.
     pub fn headline(&self) -> String {
-        format!(
+        let mut line = format!(
             "{} {} over {} bars: {:.2}% vs benchmark {:.2}% (excess {:.2}%), {} trades, {:.2}% won, max drawdown {:.2}%, Sharpe {:.2}, costs {:.4}",
             self.mode.as_str(),
             self.symbol,
@@ -207,7 +224,12 @@ impl BacktestReport {
             self.max_drawdown * 100.0,
             self.sharpe_ratio,
             self.total_costs
-        )
+        );
+        if let Some(edge) = &self.edge {
+            line.push_str(", ");
+            line.push_str(&edge.summary());
+        }
+        line
     }
 }
 
@@ -488,6 +510,11 @@ pub fn run(
     let winning_trades = trades.iter().filter(|trade| trade.win).count();
     let benchmark_return = buy_and_hold(benchmark.unwrap_or(bars));
     let total_return = ending_capital / setup.starting_capital - 1.0;
+    let (edge, edge_unavailable) = match check_returns(&period_returns(&equity_curve), &setup.edge)
+    {
+        Ok(report) => (Some(report), None),
+        Err(error) => (None, Some(error.to_string())),
+    };
     let report = BacktestReport {
         mode: ExecutionMode::Backtest,
         symbol: setup.symbol.clone(),
@@ -502,6 +529,8 @@ pub fn run(
         total_return,
         max_drawdown: max_drawdown(&equity_curve),
         sharpe_ratio: sharpe_ratio(&equity_curve),
+        edge,
+        edge_unavailable,
         trade_count: trades.len(),
         winning_trades,
         win_rate: if trades.is_empty() {
@@ -722,13 +751,18 @@ pub fn max_drawdown(curve: &[f64]) -> f64 {
     worst
 }
 
-/// Annualised Sharpe ratio of a daily equity curve; zero when undefined.
-pub fn sharpe_ratio(curve: &[f64]) -> f64 {
-    let returns: Vec<f64> = curve
+/// Period returns of an equity curve, skipping any window that cannot form one.
+fn period_returns(curve: &[f64]) -> Vec<f64> {
+    curve
         .windows(2)
         .filter(|pair| positive(pair[0]) && pair[1].is_finite())
         .map(|pair| pair[1] / pair[0] - 1.0)
-        .collect();
+        .collect()
+}
+
+/// Annualised Sharpe ratio of a daily equity curve; zero when undefined.
+pub fn sharpe_ratio(curve: &[f64]) -> f64 {
+    let returns = period_returns(curve);
     if returns.len() < 2 {
         return 0.0;
     }

@@ -26,6 +26,7 @@ use lucina_trading_core::{
     RejectionReason, RiskDecision, RiskEngine, Side, TimeValidity, TradeCandidate,
 };
 use lucina_trading_storage::{Journal, JournalHealth, MyBook, MyBookHealth, MARKET_DATA_SUBDIR};
+use lucina_trading_strategy::backtest::edge::EdgeConfig;
 use lucina_trading_strategy::{
     synthetic_bars, Action, BacktestOutcome, BacktestSetup, BnfParams, BnfProfile, BnfStrategy,
     Holding, Signal, ATR_WINDOW,
@@ -870,6 +871,7 @@ pub fn backtest(run: &BacktestRun) -> Result<Rendered> {
             fractional_instruments: policy.fractional_instruments.clone(),
             fractional_quantity_step: policy.fractional_quantity_step,
         },
+        edge: EdgeConfig::default(),
         spread_bps: run.costs.spread_bps,
         fx_rate_to_base: None,
         mybook_durable_available: health.available,
