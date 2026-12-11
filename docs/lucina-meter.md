@@ -5,7 +5,7 @@ visible underneath. It lives in `crates/strategy/src/meter.rs` and reads archive
 it informs a decision, it never places one. Nothing in it touches the broker, the network or
 the journal, and each subcommand ends with that statement on its own line.
 
-The blend happens in `meter.rs:878` (`read`). The rules it consults live in
+The blend happens in `meter.rs:892` (`read`). The rules it consults live in
 `crates/strategy/src/registry.rs` — the trait at `registry.rs:86`, the registry at
 `registry.rs:459`, the tester at `registry.rs:590`.
 
@@ -28,7 +28,7 @@ score = Σ component.score × component.weight
 ```
 
 so dropping one component to zero weight rescales the rest instead of silently damping the
-gauge. The label follows TradingView's published bands (`meter.rs:147`):
+gauge. The label follows TradingView's published bands (`meter.rs:160`):
 
 | Score | Label |
 | --- | --- |
@@ -70,19 +70,37 @@ The oscillator group holds eleven votes with the published thresholds:
 
 Each selected rule states its stance on the last bar — `enter` (+1), `hold` (0), `stay out`
 (−1) — and the weight of its voice comes from the edge check run over that rule's own
-backtest on this symbol (`meter.rs:692`): a verdict of `looks_real` counts 1.0, `promising`
+backtest on this symbol (`meter.rs:706`): a verdict of `looks_real` counts 1.0, `promising`
 0.5, `no_evidence` 0.1. So a rule whose numbers are strong moves the gauge, and a rule that
 has never proved anything barely speaks.
 
 A rule is also only allowed to speak at all when it has something behind the claim
-(`meter.rs:708`): either its backtest could be judged on these bars, or it is asking to be in.
+(`meter.rs:722`): either its backtest could be judged on these bars, or it is asking to be in.
 A `stay out` from a rule too short in history to have traded is not an opinion about the
 market — counting it would turn ignorance into a sell signal, amplified by the renormalised
 mean. It is left out, and the reading's confidence falls instead.
 
+## What the consensus is charged
+
+Every consensus backtest pays a venue fee and slippage, because a rule judged at zero cost is
+judged in a market that does not exist. The defaults are documented constants —
+`DEFAULT_FEE_BPS` 25.0 and `DEFAULT_SLIPPAGE_BPS` 5.0 (`meter.rs:64`, `meter.rs:69`), per side
+— carried by `MeterConfig::default()` and by both subcommands' `--fee-bps` and
+`--slippage-bps`, so an ordinary call is a priced call and the report prints what it charged.
+
+Zero is still available and still means exactly what it says, but only when it is asked for:
+passing `--fee-bps 0 --slippage-bps 0` buys a frictionless backtest, and the report then says
+out loud that it granted one, since a free curve flatters every rule on the page.
+
+The charge is not decoration. On the 320-bar market below, the baseline's single trade earns
+3.5% at 25+5 bps a side instead of 4.0% at 10 bps and no slippage, the MACD rule's four trades
+fall from 2.2% to 0.4%, and Donchian's five from −8.0% to −10.0% — two of its ten points of
+loss are friction alone. A rule whose edge lives inside that gap has no edge; it has a fee
+assumption.
+
 ## The regime
 
-Two votes, and they must agree (`meter.rs:768`): +1 when the close is above its 200-bar
+Two votes, and they must agree (`meter.rs:782`): +1 when the close is above its 200-bar
 average and ADX is over 20, −1 when the close is below it and ADX is over 20, 0 otherwise.
 A market can be above its average and still be directionless; the meter says so rather than
 calling that a buy.
@@ -107,26 +125,27 @@ One subtlety is worth naming, because it was found by a test rather than by read
 exponential average of a flat series lands around 1e-16 above itself, and voting on that hair
 of rounding moves a group by 0.07 over nothing while printing "ema(30) of 100.00 is above the
 close of 100.00" as the reason. Comparisons against a price therefore ignore a tolerance of
-1e-12 × price (`meter.rs:233`), which is far below any tick a market can make and far above
+1e-12 × price (`meter.rs:247`), which is far below any tick a market can make and far above
 any float noise.
 
 ## From the command line
 
 ```
-lucina-trading meter --symbol SAMPLEd_EQ --mybook <path> --fee-bps 10
+lucina-trading meter --symbol SAMPLEd_EQ --mybook <path>
 ```
 
 ```
 SAMPLEd_EQ  neutral  [----------+*---------]  score +0.088  confidence 93%
 as of          2025-11-16, close 117.0248, 320 bars read
+costs          consensus backtests charged fee 25.0 bps and slippage 5.0 bps per side (--fee-bps, --slippage-bps)
 technical rating  +0.388  weight 0.40  (moving averages +0.867, oscillators -0.091)
   sma(10)          +1  sma(10) of 115.01 is below the close of 117.02
   sma(20)          +1  sma(20) of 111.98 is below the close of 117.02
   sma(30)          +1  sma(30) of 110.96 is below the close of 117.02
 strategy consensus -0.667  weight 0.40
-  bnf-baseline     -1  BNF baseline says stay out; the check calls it promising but unproven, so the vote counts 0.5: 4.0% return over 1 trades, Sharpe 1.21
-  sma-cross        -1  Moving-average cross says stay out; the check calls it no evidence of edge, so the vote counts 0.1: -6.6% return over 3 trades, Sharpe -1.41
-  rsi2-reversion   -1  Two-day washout reversion says stay out; the check calls it no evidence of edge, so the vote counts 0.1: -6.8% return over 2 trades, Sharpe -1.36
+  bnf-baseline     -1  BNF baseline says stay out; the check calls it promising but unproven, so the vote counts 0.5: 3.5% return over 1 trades, Sharpe 1.06
+  sma-cross        -1  Moving-average cross says stay out; the check calls it no evidence of edge, so the vote counts 0.1: -7.7% return over 3 trades, Sharpe -1.67
+  rsi2-reversion   -1  Two-day washout reversion says stay out; the check calls it no evidence of edge, so the vote counts 0.1: -7.6% return over 2 trades, Sharpe -1.50
 regime            +1.000  weight 0.20
   sma(200)         +1  the close of 117.02 is above the 200-bar average of 108.01
   adx(14)          +1  ADX at 34.8 says this is a rising trend
@@ -143,27 +162,26 @@ measure nothing at all. `--json` prints every vote, including the withheld ones
 (`"value": null` and the reason it could not answer).
 
 `--strategies sma-cross,macd-trend` narrows the consensus to the rules you name and refuses
-an id the registry does not hold, listing the ones it does. `--fee-bps` and `--slippage-bps`
-price the consensus backtests; both default to zero, and the report warns when they do,
-because a free backtest flatters every rule.
+an id the registry does not hold, listing the ones it does.
 
 `lucina-trading strategies` lists the registry, and with `--symbol` plays every rule over the
 archived bars:
 
 ```
-SAMPLEd_EQ: 6 rules over 320 bars, fee 10.0 bps, slippage 0.0 bps
+SAMPLEd_EQ: 6 rules over 320 bars, fee 25.0 bps, slippage 5.0 bps
 rule              return     maxDD  Sharpe  trades      now  edge
-bnf-baseline        4.0%      1.6%    1.21       1 stay out  promising but unproven
+bnf-baseline        3.5%      1.8%    1.06       1 stay out  promising but unproven
 bnf-crypto          0.0%      0.0%    0.00       0 stay out  the series never moves, so no Sharpe can be measured
-sma-cross          -6.6%     11.0%   -1.41       3 stay out  no evidence of edge
-rsi2-reversion     -6.8%     10.7%   -1.36       2 stay out  no evidence of edge
-donchian           -8.0%     18.6%   -0.48       5 hold  no evidence of edge
-macd-trend          2.2%      6.4%    0.33       4 enter  no evidence of edge
+sma-cross          -7.7%     11.9%   -1.67       3 stay out  no evidence of edge
+rsi2-reversion     -7.6%     11.1%   -1.50       2 stay out  no evidence of edge
+donchian          -10.0%     20.2%   -0.63       5 hold  no evidence of edge
+macd-trend          0.4%      7.7%    0.09       4 enter  no evidence of edge
 ```
 
 The tester is deliberately plain: long-only, all-in/all-out, one position at a time, a stance
 formed at bar *t*'s close filled at bar *t + 1*'s open, so no curve contains a profit the
-rule could not have had. Annualisation comes from the cadence the bars themselves show
+rule could not have had. Fee and slippage are charged on both sides of every round trip.
+Annualisation comes from the cadence the bars themselves show
 (`backtest::periods_per_year_of`), and the edge column is the same check `backtest` reports —
 see [the edge check](edge-check.md).
 
@@ -184,3 +202,9 @@ It is a statistical reading of past prices, which is what its own disclaimer say
 A high score is not a reason to buy. The gauge cannot see an announcement, a delisting, a fee
 schedule or a regime that changed last week; it cannot see that a rule was fitted to the very
 bars it is scored on. Read the reasons, not the label.
+
+The disclaimer's "cannot see fees" is meant precisely. The technical rating and the regime read
+closes, highs, lows and volume and nothing else, so they are blind to every cost. The consensus
+does charge the costs above — but it charges an assumption, not the venue's real schedule: your
+tier, your fill and your FX conversion will differ from 25 and 5 bps, and `--fee-bps` and
+`--slippage-bps` exist so the reading can be made with your numbers instead of these.

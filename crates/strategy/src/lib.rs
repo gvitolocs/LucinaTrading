@@ -21,7 +21,7 @@ pub use bnf::{
 // thing from the decision `bnf::Signal` journals, and one name for both would invite it.
 pub use meter::{
     consensus, edge_weight, read, regime, technical, Label, MeterComponent, MeterConfig,
-    MeterReading, TechnicalRating, Vote,
+    MeterReading, TechnicalRating, Vote, DEFAULT_FEE_BPS, DEFAULT_SLIPPAGE_BPS,
 };
 pub use registry::{
     BnfRules, DonchianBreakout, MacdTrend, Registry, Rsi2Reversion, RuleBacktest, RuleCosts,

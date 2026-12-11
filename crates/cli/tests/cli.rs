@@ -2936,3 +2936,95 @@ fn the_new_subcommands_document_their_own_flags() {
     assert!(out.contains("meter"), "{out}");
     assert!(out.contains("strategies"), "{out}");
 }
+
+#[test]
+fn omitting_the_cost_flags_charges_the_costs_a_venue_actually_asks_for() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mybook = dir.path().join("mybook");
+    std::fs::create_dir_all(&mybook).unwrap();
+    let mybook = mybook.to_string_lossy().into_owned();
+    archive(dir.path(), &mybook, "UPX", 300, 0.15);
+
+    let (out, err, ok) = stdout(
+        dir.path(),
+        &["meter", "--symbol", "UPX", "--mybook", &mybook],
+    );
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("fee 25.0 bps and slippage 5.0 bps"),
+        "the meter has to say what it charged:\n{out}"
+    );
+    assert!(
+        !out.contains("charge no fee"),
+        "the default is not free, so no warning is owed:\n{out}"
+    );
+
+    let (out, err, ok) = stdout(
+        dir.path(),
+        &["--json", "meter", "--symbol", "UPX", "--mybook", &mybook],
+    );
+    assert!(ok, "{err}");
+    let report: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+    assert_eq!(report["costs"]["fee_bps"], 25.0);
+    assert_eq!(report["costs"]["slippage_bps"], 5.0);
+
+    let (out, err, ok) = stdout(
+        dir.path(),
+        &["strategies", "--symbol", "UPX", "--mybook", &mybook],
+    );
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("fee 25.0 bps, slippage 5.0 bps"),
+        "a listing with a symbol backtests, so it names its costs:\n{out}"
+    );
+}
+
+#[test]
+fn a_frictionless_market_is_still_available_to_anyone_who_asks_for_one() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mybook = dir.path().join("mybook");
+    std::fs::create_dir_all(&mybook).unwrap();
+    let mybook = mybook.to_string_lossy().into_owned();
+    archive(dir.path(), &mybook, "UPX", 300, 0.15);
+
+    let (out, err, ok) = stdout(
+        dir.path(),
+        &[
+            "meter",
+            "--symbol",
+            "UPX",
+            "--mybook",
+            &mybook,
+            "--fee-bps",
+            "0",
+            "--slippage-bps",
+            "0",
+        ],
+    );
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("fee 0.0 bps and slippage 0.0 bps"),
+        "an override has to be visible on the page:\n{out}"
+    );
+    assert!(
+        out.contains("charge no fee"),
+        "a free market is a favour the meter granted, and it should say so:\n{out}"
+    );
+
+    let read = |extra: &[&str]| -> serde_json::Value {
+        let mut args = vec!["--json", "meter", "--symbol", "UPX", "--mybook", &mybook];
+        args.extend_from_slice(extra);
+        let (out, err, ok) = stdout(dir.path(), &args);
+        assert!(ok, "{err}");
+        serde_json::from_str(&out).expect("valid json")
+    };
+    let priced = read(&[]);
+    let free = read(&["--fee-bps", "0", "--slippage-bps", "0"]);
+    assert_eq!(free["costs"]["fee_bps"], 0.0);
+    assert_eq!(free["costs"]["slippage_bps"], 0.0);
+    assert_ne!(
+        priced["components"][1]["votes"].to_string(),
+        free["components"][1]["votes"].to_string(),
+        "the returns a rule votes on must be the returns after the costs it was charged"
+    );
+}

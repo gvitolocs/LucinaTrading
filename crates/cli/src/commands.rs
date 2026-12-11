@@ -1405,6 +1405,11 @@ pub fn meter(run: &MeterRun) -> Result<Rendered> {
         bars.last().map_or(0.0, |bar| bar.close),
         bars.len(),
     ));
+    out.line(format!(
+        "costs          consensus backtests charged fee {:.1} bps and slippage {:.1} bps per \
+         side (--fee-bps, --slippage-bps)",
+        run.fee_bps, run.slippage_bps,
+    ));
     for part in &reading.components {
         let split = if part.groups.is_empty() {
             String::new()
@@ -1438,8 +1443,8 @@ pub fn meter(run: &MeterRun) -> Result<Rendered> {
     out.line(format!("disclaimer     {}", reading.disclaimer));
     if run.fee_bps == 0.0 && run.slippage_bps == 0.0 {
         out.line(
-            "warning        the consensus backtests charge no fee and no slippage; pass \
-             --fee-bps and --slippage-bps to judge the rules the way a broker would",
+            "warning        the consensus backtests charge no fee and no slippage because they \
+             were asked to; a rule that only works free is not a rule",
         );
     }
     out.line("note           read-only: no order placed or prepared, no network, no journal write");

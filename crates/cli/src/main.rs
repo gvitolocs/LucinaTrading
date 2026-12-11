@@ -27,6 +27,7 @@ use chrono::{NaiveDate, Utc};
 use clap::{Parser, Subcommand};
 
 use lucina_trading_broker::BitvavoClient;
+use lucina_trading_strategy::{DEFAULT_FEE_BPS, DEFAULT_SLIPPAGE_BPS};
 
 use commands::{
     BacktestRun, CostModel, IngestBitvavoRun, IngestEuRun, PaperCycleRun, Paths,
@@ -201,11 +202,12 @@ enum Command {
         /// Defaults to every rule the registry holds.
         #[arg(long, value_delimiter = ',', value_name = "IDS")]
         strategies: Vec<String>,
-        /// Venue fee the consensus backtests charge, in basis points.
-        #[arg(long, value_name = "BPS", default_value_t = 0.0)]
+        /// Venue fee the consensus backtests charge per side, in basis points. Zero is
+        /// allowed, but only when asked for: a rule that works free works nowhere.
+        #[arg(long, value_name = "BPS", default_value_t = DEFAULT_FEE_BPS)]
         fee_bps: f64,
         /// Adverse price moved against every simulated fill, in basis points.
-        #[arg(long, value_name = "BPS", default_value_t = 0.0)]
+        #[arg(long, value_name = "BPS", default_value_t = DEFAULT_SLIPPAGE_BPS)]
         slippage_bps: f64,
         #[arg(long, value_name = "PATH")]
         mybook: Option<PathBuf>,
@@ -216,10 +218,10 @@ enum Command {
         #[arg(long)]
         symbol: Option<String>,
         /// Venue fee on every fill, buy and sell, in basis points.
-        #[arg(long, value_name = "BPS", default_value_t = 0.0)]
+        #[arg(long, value_name = "BPS", default_value_t = DEFAULT_FEE_BPS)]
         fee_bps: f64,
         /// Adverse price moved against every simulated fill, in basis points.
-        #[arg(long, value_name = "BPS", default_value_t = 0.0)]
+        #[arg(long, value_name = "BPS", default_value_t = DEFAULT_SLIPPAGE_BPS)]
         slippage_bps: f64,
         #[arg(long, value_name = "PATH")]
         mybook: Option<PathBuf>,

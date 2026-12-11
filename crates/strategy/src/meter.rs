@@ -54,6 +54,19 @@ pub const EDGE_NO_EVIDENCE: f64 = 0.1;
 pub const REGIME_TREND_WINDOW: usize = 200;
 /// The average TradingView's stochastic-RSI downtrend test uses.
 pub const STOCH_RSI_TREND_WINDOW: usize = 50;
+/// What a consensus backtest charges a venue for one side of a trade, in basis points.
+///
+/// A rule judged at zero cost is judged in a market that does not exist: a European crypto
+/// listing pays a mid-single-digit-tenths-of-a-percent taker fee to the venue, then the
+/// spread, then the FX conversion the quote currency demands. Twenty-five is the ordinary
+/// retail side of that, and it is the number that decides whether a rule is worth trading —
+/// an edge that survives only when the ticket is free was never an edge.
+pub const DEFAULT_FEE_BPS: f64 = 25.0;
+/// What a consensus backtest assumes the market moves against one order, in basis points.
+///
+/// Five is a thin margin: it prices the fill a market order on a liquid daily bar typically
+/// gets, not the one a size that moves the book gets.
+pub const DEFAULT_SLIPPAGE_BPS: f64 = 5.0;
 
 /// The sentence every reading carries. It is not a preamble to be skimmed: the meter is a
 /// statistical transform of past prices and nothing more.
@@ -181,7 +194,8 @@ pub struct MeterConfig {
     pub technical: f64,
     pub consensus: f64,
     pub regime: f64,
-    /// Venue fee the consensus backtests charge, in basis points.
+    /// Venue fee the consensus backtests charge, in basis points. [`Self::default`] starts at
+    /// [`DEFAULT_FEE_BPS`]; a caller who wants a frictionless market has to say so.
     pub fee_bps: f64,
     /// Slippage the consensus backtests charge, in basis points.
     pub slippage_bps: f64,
@@ -193,8 +207,8 @@ impl Default for MeterConfig {
             technical: WEIGHT_TECHNICAL,
             consensus: WEIGHT_CONSENSUS,
             regime: WEIGHT_REGIME,
-            fee_bps: 0.0,
-            slippage_bps: 0.0,
+            fee_bps: DEFAULT_FEE_BPS,
+            slippage_bps: DEFAULT_SLIPPAGE_BPS,
         }
     }
 }
@@ -1420,6 +1434,42 @@ mod tests {
         let empty = consensus(&bars, &[], &MeterConfig::default());
         assert_eq!(empty.score, 0.0);
         assert!(empty.votes.is_empty());
+    }
+
+    #[test]
+    fn friction_is_charged_at_the_default_rather_than_assumed_away() {
+        let config = MeterConfig::default();
+        assert_eq!(config.fee_bps, DEFAULT_FEE_BPS);
+        assert_eq!(config.slippage_bps, DEFAULT_SLIPPAGE_BPS);
+        assert!(
+            DEFAULT_FEE_BPS > 0.0 && DEFAULT_SLIPPAGE_BPS > 0.0,
+            "a default that charges nothing would be the old behaviour under a new name"
+        );
+        // Zero stays available: a caller who wants a frictionless market has to ask for it.
+        let free = MeterConfig {
+            fee_bps: 0.0,
+            slippage_bps: 0.0,
+            ..Default::default()
+        };
+        assert_eq!(free.fee_bps, 0.0);
+        assert_eq!(free.slippage_bps, 0.0);
+
+        // The charge has to reach the backtest, not sit beside it as a caption. The same rules
+        // over the same bars may not read identically at 25 bps a side and at none.
+        let library = registry::Registry::builtin();
+        let bars = climbing(300);
+        let priced = consensus(&bars, &library.strategies(), &config);
+        let unpriced = consensus(&bars, &library.strategies(), &free);
+        assert_eq!(priced.votes.len(), unpriced.votes.len());
+        let differs = priced
+            .votes
+            .iter()
+            .zip(unpriced.votes.iter())
+            .any(|(one, other)| one.reason != other.reason || one.vote != other.vote);
+        assert!(
+            differs,
+            "the returns the consensus quotes must move with the costs it was given"
+        );
     }
 
     // -- the blend -------------------------------------------------------------
