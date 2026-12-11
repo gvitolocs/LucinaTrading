@@ -152,6 +152,10 @@ enum Command {
         /// volatility-scaled starting values documented in the strategy crate.
         #[arg(long, value_name = "NAME", default_value = "baseline")]
         profile: String,
+        /// Override the annualisation; default 365 when the bars trade on weekends
+        /// (crypto), else 252.
+        #[arg(long, value_name = "N")]
+        periods_per_year: Option<f64>,
     },
     /// Report what the book is worth, up or down by how much, and why.
     Report {
@@ -368,6 +372,7 @@ async fn dispatch(cli: &Cli) -> Result<commands::Rendered> {
             fx_fee_bps,
             fee_bps,
             profile,
+            periods_per_year,
         } => {
             let paths = Paths {
                 mybook: mybook.clone(),
@@ -408,7 +413,8 @@ async fn dispatch(cli: &Cli) -> Result<commands::Rendered> {
                 paths,
                 now,
             };
-            commands::backtest(&run).context("backtest cycle failed")
+            commands::backtest_with_periods_per_year(&run, *periods_per_year)
+                .context("backtest cycle failed")
         }
         Command::Report {
             policy,

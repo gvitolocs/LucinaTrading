@@ -29,7 +29,7 @@ use lucina_trading_storage::{Journal, JournalHealth, MyBook, MyBookHealth, MARKE
 use lucina_trading_strategy::backtest::edge::EdgeConfig;
 use lucina_trading_strategy::{
     synthetic_bars, Action, BacktestOutcome, BacktestSetup, BnfParams, BnfProfile, BnfStrategy,
-    Holding, Signal, ATR_WINDOW,
+    Holding, Signal, ATR_WINDOW, CALENDAR_DAYS_PER_YEAR,
 };
 
 use crate::csv::read_bars;
@@ -796,8 +796,18 @@ fn bnf_summary(params: &BnfParams) -> String {
     )
 }
 
-/// Run the BNF baseline over archived (or synthetic) bars and journal the result.
+/// `backtest` without an annualisation override, so the bars decide it.
+#[cfg(test)]
 pub fn backtest(run: &BacktestRun) -> Result<Rendered> {
+    backtest_with_periods_per_year(run, None)
+}
+
+/// Run the BNF baseline over archived (or synthetic) bars and journal the result,
+/// annualising with the periods the operator named or the ones the bars imply.
+pub fn backtest_with_periods_per_year(
+    run: &BacktestRun,
+    periods_per_year: Option<f64>,
+) -> Result<Rendered> {
     let policy = CapitalPolicy::load(&run.policy_path)
         .with_context(|| format!("cannot load policy {}", run.policy_path.display()))?;
     let engine = RiskEngine::new(policy.clone());
@@ -872,6 +882,7 @@ pub fn backtest(run: &BacktestRun) -> Result<Rendered> {
             fractional_quantity_step: policy.fractional_quantity_step,
         },
         edge: EdgeConfig::default(),
+        periods_per_year,
         spread_bps: run.costs.spread_bps,
         fx_rate_to_base: None,
         mybook_durable_available: health.available,
@@ -935,6 +946,18 @@ pub fn backtest(run: &BacktestRun) -> Result<Rendered> {
     );
     out.set("journal_health", serde_json::to_value(&journal_health)?);
     out.line(report.headline());
+    let annualisation = match periods_per_year {
+        Some(value) => format!("{value} periods/yr (--periods-per-year)"),
+        None => {
+            let why = if report.periods_per_year == CALENDAR_DAYS_PER_YEAR {
+                "bars trade every day"
+            } else {
+                "trading days"
+            };
+            format!("{:.0} periods/yr ({why})", report.periods_per_year)
+        }
+    };
+    out.line(format!("annualised     {annualisation}"));
     out.line(format!(
         "profile        {} ({})",
         run.profile,
