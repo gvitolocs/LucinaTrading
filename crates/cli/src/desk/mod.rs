@@ -422,6 +422,30 @@ impl Desk {
             bitvavo_operator_id,
             config.secrets_dir.as_deref(),
         )?;
+        Self::assemble(config, token, bind_addr, policy, engine, venues)
+    }
+
+    /// The same desk over venues a test already built, so a placement can be aimed
+    /// at a local mock server and counted. Nothing outside `#[cfg(test)]` calls it.
+    #[cfg(test)]
+    pub fn new_mocked(config: &DeskConfig, venues: Venues) -> Result<Self> {
+        let token = Token::load(&config.token_file)?;
+        let bind_addr = serve::authorize_bind(&config.bind, config.allow_non_loopback)
+            .map_err(|error| anyhow!("desk: {error}"))?;
+        let LoadedPolicy { policy, .. } = load_policy(&config.policy_path)?;
+        let engine = RiskEngine::new(policy.clone());
+        Self::assemble(config, token, bind_addr, policy, engine, venues)
+    }
+
+    /// Everything the desk keeps after its policy, token, bind and venues are known.
+    fn assemble(
+        config: &DeskConfig,
+        token: Token,
+        bind_addr: SocketAddr,
+        policy: CapitalPolicy,
+        engine: RiskEngine,
+        venues: Venues,
+    ) -> Result<Self> {
         let journal_path = config.paths.journal_path();
         let journal = Journal::open(&journal_path)
             .with_context(|| format!("cannot open the journal {}", journal_path.display()))?;

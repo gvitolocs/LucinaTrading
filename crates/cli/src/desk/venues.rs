@@ -239,6 +239,51 @@ pub fn build(
     operator_id: Option<i64>,
     secrets_dir: Option<&Path>,
 ) -> Result<Venues> {
+    assemble(policy, authorization, operator_id, secrets_dir, None)
+}
+
+/// The same venues, with each client pointed at a host a test chose instead of the
+/// one the adapter ships with. A test can therefore count the orders the desk
+/// would send without sending any to a venue.
+#[cfg(test)]
+pub fn build_mocked(
+    policy: &CapitalPolicy,
+    authorization: Option<LiveAuthorization>,
+    operator_id: Option<i64>,
+    secrets_dir: Option<&Path>,
+    endpoints: (&str, &str),
+) -> Result<Venues> {
+    assemble(
+        policy,
+        authorization,
+        operator_id,
+        secrets_dir,
+        Some(endpoints),
+    )
+}
+
+/// One client, aimed at a test's mock server when the caller named one. On the
+/// shipped path `endpoints` is always `None`, so this hands the client back as it
+/// was built.
+fn retarget(client: Client, endpoints: Option<(&str, &str)>) -> Client {
+    match (client, endpoints) {
+        (Client::Bitvavo(client), Some((bitvavo, _))) => {
+            Client::Bitvavo(client.with_base_url(bitvavo))
+        }
+        (Client::T212(client), Some((_, t212))) => Client::T212(client.with_base_url(t212)),
+        (client, None) => client,
+    }
+}
+
+/// Decide every venue's mode and build the client that mode allows. `endpoints` is
+/// `None` on the shipped path; a test passes its own hosts here.
+fn assemble(
+    policy: &CapitalPolicy,
+    authorization: Option<LiveAuthorization>,
+    operator_id: Option<i64>,
+    secrets_dir: Option<&Path>,
+    endpoints: Option<(&str, &str)>,
+) -> Result<Venues> {
     let bitvavo_reason = not_live_reason(policy, authorization.is_some())
         .or_else(|| (operator_id.is_none()).then(|| {
             "the policy names no [venues.bitvavo] operator_id, which Bitvavo requires on every order"
@@ -257,7 +302,8 @@ pub fn build(
                 ))
             } else {
                 Some(Client::Bitvavo(BitvavoClient::paper(credentials)))
-            };
+            }
+            .map(|client| retarget(client, endpoints));
             Venue {
                 name: BITVAVO,
                 mode: if live {
@@ -288,7 +334,8 @@ pub fn build(
                 ))
             } else {
                 Some(Client::T212(Trading212Client::paper(credentials)))
-            };
+            }
+            .map(|client| retarget(client, endpoints));
             Venue {
                 name: T212,
                 mode: if live {

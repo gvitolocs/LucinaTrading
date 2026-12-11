@@ -1359,6 +1359,15 @@ pub async fn cancel(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::{Path, PathBuf};
+
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use lucina_trading_broker::LiveAuthorization;
+    use lucina_trading_core::{CapitalPolicy, RiskEngine};
+
+    use crate::desk::{load_policy, DeskConfig, LoadedPolicy};
 
     fn bar(symbol: &str, day: i64, close: f64) -> Bar {
         Bar {
@@ -1428,5 +1437,820 @@ mod tests {
         // compared against another proposal's.
         assert_ne!(hash, code_hash(&hex(&[8u8; 16]), "042813"));
         assert_eq!(hash, code_hash(&salt, "042813"));
+    }
+
+    // -- a desk a test can run ---------------------------------------------------
+
+    /// A policy written for real money: every limit LIVE demands, one authorized
+    /// instrument per venue, and the operator id Bitvavo requires on every order.
+    const LIVE_POLICY: &str = r#"base_currency = "EUR"
+experimental_capital = 1000.0
+maximum_position_size = 250.0
+maximum_daily_loss = 50.0
+maximum_total_loss = 200.0
+maximum_portfolio_exposure = 800.0
+maximum_sector_exposure = 400.0
+maximum_order_frequency_per_day = 20
+minimum_liquidity_daily_volume = 1000.0
+maximum_spread_bps = 50.0
+live_authorized = true
+authorized_instruments = ["BTC-EUR", "VWCEd_EQ"]
+
+[venues.bitvavo]
+operator_id = 4711
+"#;
+
+    /// The same policy with a position ceiling too small for the order these tests
+    /// place, so the risk engine refuses it.
+    const TIGHT_POLICY: &str = r#"base_currency = "EUR"
+experimental_capital = 1000.0
+maximum_position_size = 10.0
+maximum_daily_loss = 50.0
+maximum_total_loss = 200.0
+maximum_portfolio_exposure = 800.0
+maximum_sector_exposure = 400.0
+maximum_order_frequency_per_day = 20
+minimum_liquidity_daily_volume = 1000.0
+maximum_spread_bps = 50.0
+live_authorized = true
+authorized_instruments = ["BTC-EUR"]
+
+[venues.bitvavo]
+operator_id = 4711
+"#;
+
+    fn dir() -> tempfile::TempDir {
+        tempfile::tempdir().expect("a temporary directory")
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .expect("the mode applies");
+    }
+
+    #[cfg(not(unix))]
+    fn set_mode(_path: &Path, _mode: u32) {}
+
+    fn good_token(directory: &Path) -> PathBuf {
+        let path = directory.join("desk-token");
+        std::fs::write(&path, "0123456789abcdef0123456789abcdef\n").expect("the token writes");
+        set_mode(&path, 0o600);
+        path
+    }
+
+    /// The four credential files, in a directory a test owns. Writing them is what
+    /// keeps a venue out of `off`, and the explicit directory is the last place the
+    /// loader looks, so no test depends on what the machine running it happens to hold.
+    fn secrets(directory: &Path) -> PathBuf {
+        let dir = directory.join("secrets");
+        std::fs::create_dir_all(&dir).expect("the secrets directory is made");
+        for (name, value) in [
+            ("bitvavo-api-key", "desk-test-key"),
+            ("bitvavo-api-secret", "desk-test-secret"),
+            ("trading212-api-key", "desk-test-key"),
+            ("trading212-api-secret", "desk-test-secret"),
+        ] {
+            std::fs::write(dir.join(name), value).expect("a credential file writes");
+        }
+        dir
+    }
+
+    /// A desk's worth of temporary files. The directory is held so that dropping
+    /// the sandbox removes all of it, even when a test panics on the way out.
+    struct Sandbox {
+        _temp: tempfile::TempDir,
+        config: DeskConfig,
+    }
+
+    impl Sandbox {
+        fn new(policy: &str, with_secrets: bool) -> Sandbox {
+            let temp = dir();
+            let policy_path = temp.path().join("policy.toml");
+            std::fs::write(&policy_path, policy).expect("the policy writes");
+            let config = DeskConfig {
+                policy_path,
+                bind: "127.0.0.1:0".to_string(),
+                token_file: good_token(temp.path()),
+                secrets_dir: with_secrets.then(|| secrets(temp.path())),
+                paths: commands::Paths {
+                    mybook: Some(temp.path().join("mybook")),
+                    journal: Some(temp.path().join("journal.db")),
+                },
+                allow_non_loopback: false,
+                json: false,
+            };
+            Sandbox {
+                _temp: temp,
+                config,
+            }
+        }
+
+        fn loaded(&self) -> LoadedPolicy {
+            load_policy(&self.config.policy_path).expect("the policy parses")
+        }
+
+        /// The desk over venues aimed at the two hosts a test chose.
+        fn desk(&self, endpoints: (&str, &str)) -> Desk {
+            let LoadedPolicy {
+                policy,
+                bitvavo_operator_id,
+            } = self.loaded();
+            let authorization =
+                LiveAuthorization::from_engine(&RiskEngine::new(policy.clone())).ok();
+            self.assemble(&policy, authorization, bitvavo_operator_id, endpoints)
+        }
+
+        /// The same venues with the live proof withheld, so both are paper: reads
+        /// work and proposals can be made, but an approval is refused.
+        fn paper_desk(&self, endpoints: (&str, &str)) -> Desk {
+            let LoadedPolicy {
+                policy,
+                bitvavo_operator_id,
+            } = self.loaded();
+            self.assemble(&policy, None, bitvavo_operator_id, endpoints)
+        }
+
+        fn assemble(
+            &self,
+            policy: &CapitalPolicy,
+            authorization: Option<LiveAuthorization>,
+            operator_id: Option<i64>,
+            endpoints: (&str, &str),
+        ) -> Desk {
+            let venues = venues::build_mocked(
+                policy,
+                authorization,
+                operator_id,
+                self.config.secrets_dir.as_deref(),
+                endpoints,
+            )
+            .expect("the venues build");
+            Desk::new_mocked(&self.config, venues).expect("the desk builds")
+        }
+    }
+
+    /// Hosts nothing listens on, so a desk built without credentials cannot reach
+    /// the network even if the machine running the tests happens to hold them.
+    const NOWHERE: (&str, &str) = ("http://127.0.0.1:9", "http://127.0.0.1:9");
+
+    /// One bar per day under the MyBook key the proposer reads. A risk decision is
+    /// never taken on an empty book, and the liquidity floor comes from the last
+    /// bar's volume.
+    fn seed(desk: &Desk, key: &str, closes: &[f64]) {
+        let bars: Vec<Bar> = closes
+            .iter()
+            .enumerate()
+            .map(|(index, close)| bar(key, index as i64, *close))
+            .collect();
+        desk.book().upsert_bars(key, &bars).expect("the bars write");
+    }
+
+    /// A clean climb: enough trend for the gauge to take a side.
+    fn ramp(count: usize) -> Vec<f64> {
+        (0..count).map(|index| 100.0 + 2.0 * index as f64).collect()
+    }
+
+    /// A market that climbs with a little noise around the trend: enough trend for
+    /// the gauge and the regime to take a side, without every oscillator reading
+    /// the same thing a clean ramp does.
+    fn climb(count: usize) -> Vec<f64> {
+        (0..count)
+            .map(|index| {
+                let mid = 100.0 + 0.6 * index as f64;
+                if index % 2 == 0 {
+                    mid + 0.8
+                } else {
+                    mid - 0.8
+                }
+            })
+            .collect()
+    }
+
+    /// The watchlist row a buy is proposed on. The consensus is the mean of the
+    /// rules the row names, so naming one is what makes the gauge able to speak.
+    fn buy_item() -> WatchlistItem {
+        WatchlistItem {
+            symbol: "BTC-EUR".to_string(),
+            venue: venues::BITVAVO.to_string(),
+            strategies: vec!["sma-cross".to_string()],
+        }
+    }
+
+    /// The owner's own order, in the body `POST /api/proposals` carries.
+    fn buy_body() -> Value {
+        json!({
+            "symbol": "BTC-EUR",
+            "venue": "bitvavo",
+            "side": "buy",
+            "orderType": "market",
+            "amountQuote": 100.0
+        })
+    }
+
+    /// The two Bitvavo calls a live market order makes: the precision table, then
+    /// the order itself.
+    async fn mount_bitvavo(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/markets"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "symbol": "BTC-EUR",
+                    "pricePrecision": null,
+                    "tickSize": "0.01",
+                    "quantityDecimals": 8,
+                    "notionalDecimals": 8
+                }
+            ])))
+            .mount(server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/order"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "orderId": "o-12",
+                "market": "BTC-EUR",
+                "side": "buy",
+                "orderType": "market",
+                "amount": "0.001",
+                "amountRemaining": "0",
+                "status": "new"
+            })))
+            .mount(server)
+            .await;
+    }
+
+    /// The one Trading 212 call a live limit order makes.
+    async fn mount_t212(server: &MockServer) {
+        Mock::given(method("POST"))
+            .and(path("/equity/orders/limit"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "o-42",
+                "clientId": "prop-1",
+                "ticker": "VWCEd_EQ",
+                "type": "Limit",
+                "quantity": 9.0,
+                "limitPrice": 11.0,
+                "filledQuantity": 0.0,
+                "averageFillPrice": 0.0,
+                "status": "Placed",
+                "timeValidity": "DAY",
+                "created": "2026-01-15T10:00:00.000Z",
+                "lastModified": "2026-01-15T10:05:00.000Z"
+            })))
+            .mount(server)
+            .await;
+    }
+
+    /// How many order posts reached one venue. A read is not an order.
+    async fn order_posts(server: &MockServer) -> usize {
+        server
+            .received_requests()
+            .await
+            .expect("the recorded requests")
+            .iter()
+            .filter(|request| request.method.as_str() == "POST")
+            .count()
+    }
+
+    /// The whole path end to end: the owner's idea, an approval, a confirm code,
+    /// and exactly one order post at the venue.
+    #[tokio::test]
+    async fn an_approved_bitvavo_proposal_places_exactly_one_order() {
+        let bitvavo = MockServer::start().await;
+        let t212 = MockServer::start().await;
+        mount_bitvavo(&bitvavo).await;
+        mount_t212(&t212).await;
+
+        let sandbox = Sandbox::new(LIVE_POLICY, true);
+        let desk = sandbox.desk((&bitvavo.uri(), &t212.uri()));
+        seed(&desk, "BTCEUR", &ramp(40));
+
+        let now = Utc::now();
+        let proposal = own_order(&desk, &buy_body(), now)
+            .await
+            .expect("the owner's order is proposed");
+        assert_eq!(
+            proposal.risk_decision,
+            "accept",
+            "{}",
+            proposal.risk_reasons.join("; ")
+        );
+
+        let (_, answer) = approve(&desk, &proposal.id, now)
+            .await
+            .expect("an accepted proposal on a live venue is approvable");
+        let code = answer["code"].as_str().expect("a six digit code");
+        assert_eq!(code.len(), 6);
+        assert_eq!(order_posts(&bitvavo).await, 0, "an approval sends nothing");
+
+        let (placed, order) = confirm(&desk, &proposal.id, code, now)
+            .await
+            .expect("the right code places the order");
+        assert_eq!(
+            placed.status,
+            "placed",
+            "{}",
+            placed.error.unwrap_or_default()
+        );
+        assert!(order.is_some(), "the venue answered with an order");
+        assert_eq!(order_posts(&bitvavo).await, 1, "exactly one order post");
+        assert_eq!(
+            desk.with_journal(|journal| journal.load_orders())
+                .expect("the journal reads")
+                .len(),
+            1,
+            "the placed order is journaled"
+        );
+        assert_eq!(
+            desk.with_journal(|journal| journal.load_approval(&proposal.id))
+                .expect("the journal reads"),
+            None,
+            "the code is spent"
+        );
+    }
+
+    /// The same path on the equity venue, which takes a limit order rather than a
+    /// market one.
+    #[tokio::test]
+    async fn an_approved_t212_proposal_places_exactly_one_order() {
+        let bitvavo = MockServer::start().await;
+        let t212 = MockServer::start().await;
+        mount_bitvavo(&bitvavo).await;
+        mount_t212(&t212).await;
+
+        let sandbox = Sandbox::new(LIVE_POLICY, true);
+        let desk = sandbox.desk((&bitvavo.uri(), &t212.uri()));
+        seed(&desk, "VWCEd_EQ", &ramp(40));
+
+        let now = Utc::now();
+        let proposal = own_order(
+            &desk,
+            &json!({
+                "symbol": "VWCEd_EQ",
+                "venue": "t212",
+                "side": "buy",
+                "orderType": "limit",
+                "quantity": 9.0,
+                "limitPrice": 11.0
+            }),
+            now,
+        )
+        .await
+        .expect("the owner's order is proposed");
+        let (_, answer) = approve(&desk, &proposal.id, now).await.expect("approvable");
+        let code = answer["code"].as_str().expect("a six digit code");
+
+        let (placed, _) = confirm(&desk, &proposal.id, code, now)
+            .await
+            .expect("the right code places the order");
+        assert_eq!(
+            placed.status,
+            "placed",
+            "{}",
+            placed.error.unwrap_or_default()
+        );
+        assert_eq!(placed.order_type, "limit");
+        assert_eq!(order_posts(&t212).await, 1, "exactly one order post");
+        assert_eq!(
+            order_posts(&bitvavo).await,
+            0,
+            "the other venue is untouched"
+        );
+    }
+
+    /// A code that is not the one issued places nothing, and does not spend the
+    /// approval either: the owner can still place with the right code.
+    #[tokio::test]
+    async fn a_wrong_confirm_code_sends_nothing() {
+        let bitvavo = MockServer::start().await;
+        let t212 = MockServer::start().await;
+        mount_bitvavo(&bitvavo).await;
+        mount_t212(&t212).await;
+
+        let sandbox = Sandbox::new(LIVE_POLICY, true);
+        let desk = sandbox.desk((&bitvavo.uri(), &t212.uri()));
+        seed(&desk, "BTCEUR", &ramp(40));
+
+        let now = Utc::now();
+        let proposal = own_order(&desk, &buy_body(), now).await.expect("proposed");
+        let (_, answer) = approve(&desk, &proposal.id, now).await.expect("approved");
+        let issued = answer["code"].as_str().expect("a code").to_string();
+        let wrong = format!(
+            "{:06}",
+            (issued.parse::<u64>().expect("digits") + 1) % 1_000_000
+        );
+
+        let error = confirm(&desk, &proposal.id, &wrong, now)
+            .await
+            .expect_err("a wrong code is refused");
+        assert_eq!(error.status, 409);
+        assert_eq!(order_posts(&bitvavo).await, 0, "nothing was sent");
+
+        let (placed, _) = confirm(&desk, &proposal.id, &issued, now)
+            .await
+            .expect("the right code still places");
+        assert_eq!(
+            placed.status,
+            "placed",
+            "{}",
+            placed.error.unwrap_or_default()
+        );
+        assert_eq!(order_posts(&bitvavo).await, 1);
+    }
+
+    /// A code older than its minute is spent without sending anything.
+    #[tokio::test]
+    async fn an_expired_confirm_code_sends_nothing() {
+        let bitvavo = MockServer::start().await;
+        let t212 = MockServer::start().await;
+        mount_bitvavo(&bitvavo).await;
+        mount_t212(&t212).await;
+
+        let sandbox = Sandbox::new(LIVE_POLICY, true);
+        let desk = sandbox.desk((&bitvavo.uri(), &t212.uri()));
+        seed(&desk, "BTCEUR", &ramp(40));
+
+        let now = Utc::now();
+        let proposal = own_order(&desk, &buy_body(), now).await.expect("proposed");
+        let (_, answer) = approve(&desk, &proposal.id, now).await.expect("approved");
+        let code = answer["code"].as_str().expect("a code").to_string();
+
+        let too_late = now + chrono::Duration::seconds(CONFIRM_TTL.as_secs() as i64 + 1);
+        let error = confirm(&desk, &proposal.id, &code, too_late)
+            .await
+            .expect_err("an expired code is refused");
+        assert_eq!(error.status, 409);
+        assert!(error.message.contains("expired"), "{error}");
+        assert_eq!(order_posts(&bitvavo).await, 0, "nothing was sent");
+    }
+
+    /// A second confirm finds the proposal placed rather than approved, so the
+    /// venue is never asked twice for one approval.
+    #[tokio::test]
+    async fn a_double_confirm_places_nothing_a_second_time() {
+        let bitvavo = MockServer::start().await;
+        let t212 = MockServer::start().await;
+        mount_bitvavo(&bitvavo).await;
+        mount_t212(&t212).await;
+
+        let sandbox = Sandbox::new(LIVE_POLICY, true);
+        let desk = sandbox.desk((&bitvavo.uri(), &t212.uri()));
+        seed(&desk, "BTCEUR", &ramp(40));
+
+        let now = Utc::now();
+        let proposal = own_order(&desk, &buy_body(), now).await.expect("proposed");
+        let (_, answer) = approve(&desk, &proposal.id, now).await.expect("approved");
+        let code = answer["code"].as_str().expect("a code").to_string();
+
+        let (placed, _) = confirm(&desk, &proposal.id, &code, now)
+            .await
+            .expect("the first confirm places");
+        assert_eq!(
+            placed.status,
+            "placed",
+            "{}",
+            placed.error.unwrap_or_default()
+        );
+
+        let error = confirm(&desk, &proposal.id, &code, now)
+            .await
+            .expect_err("a second confirm is refused");
+        assert_eq!(error.status, 409);
+        assert!(error.message.contains("not approved"), "{error}");
+        assert_eq!(order_posts(&bitvavo).await, 1, "one proposal, one order");
+    }
+
+    /// Credentials without the live proof make a paper venue: the proposal stands
+    /// and the approval is refused, because there is no live endpoint to send to.
+    #[tokio::test]
+    async fn a_paper_venue_refuses_the_approval() {
+        let bitvavo = MockServer::start().await;
+        let t212 = MockServer::start().await;
+        mount_bitvavo(&bitvavo).await;
+        mount_t212(&t212).await;
+
+        let sandbox = Sandbox::new(LIVE_POLICY, true);
+        let desk = sandbox.paper_desk((&bitvavo.uri(), &t212.uri()));
+        seed(&desk, "BTCEUR", &ramp(40));
+
+        let now = Utc::now();
+        let proposal = own_order(&desk, &buy_body(), now)
+            .await
+            .expect("a paper venue still takes proposals");
+        let error = approve(&desk, &proposal.id, now)
+            .await
+            .expect_err("paper is not live");
+        assert_eq!(error.status, 409);
+        assert!(error.message.contains("venue is not live"), "{error}");
+        assert_eq!(order_posts(&bitvavo).await, 0);
+        assert_eq!(order_posts(&t212).await, 0);
+    }
+
+    /// A proposal the risk engine refused is refused again at approval, with the
+    /// reasons, and nothing is sent.
+    #[tokio::test]
+    async fn a_risk_rejected_proposal_sends_nothing() {
+        let bitvavo = MockServer::start().await;
+        let t212 = MockServer::start().await;
+        mount_bitvavo(&bitvavo).await;
+        mount_t212(&t212).await;
+
+        let sandbox = Sandbox::new(TIGHT_POLICY, true);
+        let desk = sandbox.desk((&bitvavo.uri(), &t212.uri()));
+        seed(&desk, "BTCEUR", &ramp(40));
+
+        let now = Utc::now();
+        let proposal = own_order(&desk, &buy_body(), now)
+            .await
+            .expect("the idea is journalled even when the engine refuses it");
+        assert_eq!(proposal.risk_decision, "reject");
+        assert!(!proposal.risk_reasons.is_empty());
+
+        let error = approve(&desk, &proposal.id, now)
+            .await
+            .expect_err("a refused proposal stays refused");
+        assert_eq!(error.status, 409);
+        assert!(error.message.contains("risk engine"), "{error}");
+        assert_eq!(order_posts(&bitvavo).await, 0, "nothing was sent");
+    }
+
+    /// Ten orders in one UTC day is the cap, however many the owner approved. The
+    /// cap is enforced before the venue, so the eleventh order is never posted.
+    #[tokio::test]
+    async fn the_daily_cap_stops_the_eleventh_order() {
+        let bitvavo = MockServer::start().await;
+        let t212 = MockServer::start().await;
+        mount_bitvavo(&bitvavo).await;
+        mount_t212(&t212).await;
+
+        let sandbox = Sandbox::new(LIVE_POLICY, true);
+        let desk = sandbox.desk((&bitvavo.uri(), &t212.uri()));
+        seed(&desk, "BTCEUR", &ramp(40));
+
+        let now = Utc::now();
+        desk.with_journal(|journal| {
+            for index in 0..MAX_PLACED_PER_UTC_DAY {
+                journal.record_placement(&DeskPlacement {
+                    proposal_id: format!("prop-{index}"),
+                    placed_at: now,
+                    outcome: "placed".to_string(),
+                    order: None,
+                })?;
+            }
+            Ok(())
+        })
+        .expect("the day's placements are recorded");
+
+        let proposal = own_order(&desk, &buy_body(), now).await.expect("proposed");
+        let (_, answer) = approve(&desk, &proposal.id, now).await.expect("approved");
+        let code = answer["code"].as_str().expect("a code");
+
+        let error = confirm(&desk, &proposal.id, code, now)
+            .await
+            .expect_err("the cap holds");
+        assert_eq!(error.status, 409);
+        assert!(
+            error.message.contains(&MAX_PLACED_PER_UTC_DAY.to_string()),
+            "{error}"
+        );
+        assert_eq!(order_posts(&bitvavo).await, 0, "the cap is enforced first");
+    }
+
+    // -- the proposer -----------------------------------------------------------
+
+    /// Lucina wants to buy when the gauge reads at or above +0.5 and nothing is
+    /// held, and Bitvavo is asked for a quote amount rather than a quantity.
+    #[tokio::test]
+    async fn a_strong_meter_with_nothing_held_proposes_a_buy() {
+        let sandbox = Sandbox::new(LIVE_POLICY, false);
+        let desk = sandbox.desk(NOWHERE);
+        let closes = climb(300);
+        seed(&desk, "BTCEUR", &closes);
+
+        let item = buy_item();
+        let bars = desk
+            .book()
+            .load_bars("BTCEUR")
+            .expect("the bars were written");
+        let reading = {
+            let registry = Registry::builtin();
+            let picked = registry.select(&item.strategies).expect("the rules exist");
+            meter_reading(&item.symbol, &bars, &picked)
+        };
+        assert!(
+            reading.score >= BUY_SCORE,
+            "a clean climb must read buyable, found {}",
+            reading.score
+        );
+
+        let made = propose_item(
+            &desk,
+            &item,
+            &empty_book(),
+            Utc::now(),
+            RefreshOptions::default(),
+        )
+        .await
+        .expect("the item is read");
+        assert_eq!(made.len(), 1, "one buy, and nothing else");
+        assert_eq!(made[0].side, "buy");
+        assert_eq!(made[0].order_type, "market");
+        let budget = 250.0f64.min(1000.0 * BUY_CAP_SHARE);
+        let spent = made[0].amount_quote.expect("Bitvavo spends a quote amount");
+        assert!(
+            (spent - budget).abs() < 1e-9,
+            "the buy spends {spent}, the budget is {budget}"
+        );
+        assert!(
+            made[0].rationale.iter().any(|line| line == DISCLAIMER),
+            "every proposal carries the disclaimer: {:?}",
+            made[0].rationale
+        );
+        assert!(
+            made[0].stop_price.is_none(),
+            "a protective stop is only proposed when the owner asks for one"
+        );
+    }
+
+    /// The owner asking for a protective stop is the only thing that makes one, and
+    /// it arrives as its own proposal beside the buy.
+    #[tokio::test]
+    async fn a_protective_stop_is_proposed_only_when_the_owner_asks() {
+        let sandbox = Sandbox::new(LIVE_POLICY, false);
+        let desk = sandbox.desk(NOWHERE);
+        let closes = climb(300);
+        seed(&desk, "BTCEUR", &closes);
+        let item = buy_item();
+
+        let made = propose_item(
+            &desk,
+            &item,
+            &empty_book(),
+            Utc::now(),
+            RefreshOptions {
+                with_protective_stop: true,
+            },
+        )
+        .await
+        .expect("the item is read");
+        assert_eq!(made.len(), 2, "the buy and its stop");
+        assert_eq!(made[0].side, "buy");
+        assert_eq!(made[0].order_type, "market");
+        assert_eq!(made[1].side, "sell", "a stop is the other side of the buy");
+        assert_eq!(made[1].order_type, "stop");
+        assert!(made[1].stop_price.is_some(), "the stop names its own price");
+        assert!(
+            made[1]
+                .rationale
+                .iter()
+                .any(|line| line.contains("asked for by the owner")),
+            "the stop says whose idea it was: {:?}",
+            made[1].rationale
+        );
+    }
+
+    /// A gauge that takes no side proposes nothing at all: nothing else speaks.
+    #[tokio::test]
+    async fn a_meter_that_takes_no_side_proposes_nothing() {
+        let sandbox = Sandbox::new(LIVE_POLICY, false);
+        let desk = sandbox.desk(NOWHERE);
+        seed(&desk, "BTCEUR", &vec![100.0; 60]);
+        let item = WatchlistItem {
+            symbol: "BTC-EUR".to_string(),
+            venue: venues::BITVAVO.to_string(),
+            strategies: Vec::new(),
+        };
+
+        let made = propose_item(
+            &desk,
+            &item,
+            &empty_book(),
+            Utc::now(),
+            RefreshOptions::default(),
+        )
+        .await
+        .expect("the item is read");
+        assert!(
+            made.is_empty(),
+            "a flat market is not a proposal, found {:?}",
+            made.iter().map(|entry| &entry.side).collect::<Vec<_>>()
+        );
+    }
+
+    /// A holding whose close is through the stop is sold in whole, whatever the
+    /// gauge reads.
+    #[tokio::test]
+    async fn a_hold_check_exit_proposes_a_sell_of_the_whole_holding() {
+        let sandbox = Sandbox::new(LIVE_POLICY, false);
+        let desk = sandbox.desk(NOWHERE);
+        // Fifty-nine flat bars at 100 and a last one through the flat 7% stop.
+        let mut closes = vec![100.0; 59];
+        closes.push(90.0);
+        seed(&desk, "BTCEUR", &closes);
+
+        let bars = desk
+            .book()
+            .load_bars("BTCEUR")
+            .expect("the bars were written");
+        let check = hold_check(&bars, 0.5, 100.0, BnfProfile::Baseline).expect("the rules answer");
+        assert!(
+            check.stop_breached,
+            "the close is through the stop: {check:?}"
+        );
+        assert!(check.exit, "a breached stop wants the position gone");
+
+        let item = WatchlistItem {
+            symbol: "BTC-EUR".to_string(),
+            venue: venues::BITVAVO.to_string(),
+            strategies: Vec::new(),
+        };
+        let mut book = empty_book();
+        book.holdings.insert(
+            "BTC-EUR".to_string(),
+            Held {
+                quantity: 0.5,
+                average_price: 100.0,
+            },
+        );
+
+        let made = propose_item(&desk, &item, &book, Utc::now(), RefreshOptions::default())
+            .await
+            .expect("the item is read");
+        assert_eq!(made.len(), 1, "one sell, and nothing else");
+        assert_eq!(made[0].side, "sell");
+        assert_eq!(made[0].quantity, Some(0.5), "the whole holding");
+        assert_eq!(made[0].order_type, "market", "Bitvavo sells at market");
+        assert!(
+            made[0].rationale.iter().any(|line| line == DISCLAIMER),
+            "{:?}",
+            made[0].rationale
+        );
+    }
+
+    /// One open proposal per symbol, venue and side: a second pass on the same bar
+    /// does not make a second one.
+    #[tokio::test]
+    async fn one_open_proposal_per_symbol_venue_and_side() {
+        let sandbox = Sandbox::new(LIVE_POLICY, false);
+        let desk = sandbox.desk(NOWHERE);
+        seed(&desk, "BTCEUR", &climb(300));
+        let item = buy_item();
+        let now = Utc::now();
+
+        let first = propose_item(&desk, &item, &empty_book(), now, RefreshOptions::default())
+            .await
+            .expect("the item is read");
+        assert_eq!(first.len(), 1);
+        let second = propose_item(&desk, &item, &empty_book(), now, RefreshOptions::default())
+            .await
+            .expect("the item is read again");
+        assert!(second.is_empty(), "the open buy is still open");
+        assert_eq!(
+            list(&desk, Some("open"), 10).expect("the list reads").len(),
+            1,
+            "one open proposal, not two"
+        );
+    }
+
+    /// A proposal stops being answerable six hours after it was made.
+    #[tokio::test]
+    async fn a_proposal_expires_six_hours_after_it_was_made() {
+        let sandbox = Sandbox::new(LIVE_POLICY, false);
+        let desk = sandbox.desk(NOWHERE);
+        seed(&desk, "BTCEUR", &ramp(40));
+
+        let now = Utc::now();
+        let proposal = own_order(&desk, &buy_body(), now).await.expect("proposed");
+        assert_eq!(proposal.expires_at, later(now, PROPOSAL_TTL));
+
+        let too_late = proposal.expires_at + chrono::Duration::seconds(1);
+        let error = approve(&desk, &proposal.id, too_late)
+            .await
+            .expect_err("an expired proposal is not answerable");
+        assert_eq!(error.status, 409);
+        assert!(error.message.contains("expired"), "{error}");
+        assert!(
+            list(&desk, Some("open"), 10)
+                .expect("the list reads")
+                .is_empty(),
+            "reading the list closed the expired one"
+        );
+        assert_eq!(
+            load(&desk, &proposal.id)
+                .expect("the proposal still reads")
+                .status,
+            "expired"
+        );
+    }
+
+    /// The book a risk decision starts from when no venue reports a position.
+    fn empty_book() -> BookState {
+        BookState {
+            mybook_available: true,
+            positions: Vec::new(),
+            holdings: BTreeMap::new(),
+            fills: Vec::new(),
+        }
     }
 }

@@ -1656,6 +1656,66 @@ mod tests {
         assert_eq!(journal.load_orders().unwrap().len(), 1);
     }
 
+    /// A journal written before the desk existed still opens. The proposal,
+    /// approval, placement and watchlist tables are added in place around the
+    /// orders already kept, and nothing that was written is lost or rewritten.
+    #[test]
+    fn a_journal_written_before_the_desk_is_upgraded_in_place() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("old.db");
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection.execute_batch(SCHEMA).unwrap();
+            // What a journal looked like before the desk kept its own record.
+            for table in ["proposals", "approvals", "placements", "watchlist"] {
+                connection
+                    .execute_batch(&format!("DROP TABLE {table}"))
+                    .unwrap();
+            }
+            let rows = connection
+                .prepare("SELECT 1 FROM pragma_table_info('proposals') WHERE name = 'id'")
+                .unwrap()
+                .exists([])
+                .unwrap();
+            assert!(!rows, "the fixture must not already have the table");
+            connection
+                .execute(
+                    r#"INSERT INTO orders (
+                       order_id, client_order_id, symbol, side, order_type, time_validity,
+                       requested_quantity, filled_quantity, limit_price, average_fill_price,
+                       state, status_message, currency, mode, created_at, updated_at
+                   ) VALUES ('o-1',NULL,'VWCEd_EQ','buy','limit','DAY',2.0,2.0,11.0,10.9,
+                             'filled',NULL,'EUR','paper',?1,?2)"#,
+                    params![Journal::text(ts()), Journal::text(ts())],
+                )
+                .unwrap();
+        }
+
+        let journal = Journal::open(&path).expect("a journal from before the desk opens");
+        assert_eq!(journal.load_orders().unwrap().len(), 1);
+        assert!(journal.load_proposals(None, 10).unwrap().is_empty());
+        assert!(journal.load_approval("prop-1").unwrap().is_none());
+        assert_eq!(journal.placements_since(ts()).unwrap(), 0);
+        assert!(journal.load_watchlist().unwrap().is_empty());
+
+        // The desk's own record is writable in the upgraded journal, and the order
+        // written before the upgrade is still there beside it.
+        journal
+            .replace_watchlist(&[WatchlistItem {
+                symbol: "BTC-EUR".to_string(),
+                venue: "bitvavo".to_string(),
+                strategies: vec!["sma-cross".to_string()],
+            }])
+            .unwrap();
+        assert_eq!(journal.load_orders().unwrap().len(), 1);
+        assert_eq!(journal.load_watchlist().unwrap().len(), 1);
+
+        // The upgrade is durable: reopening does not do it twice.
+        let journal = Journal::open(&path).expect("the upgraded journal reopens");
+        assert_eq!(journal.load_orders().unwrap().len(), 1);
+        assert_eq!(journal.load_watchlist().unwrap().len(), 1);
+    }
+
     /// The whole order vocabulary, trigger price included, is what a journal must be able
     /// to answer years later: a stored order that cannot be read back as the order that
     /// was placed is an audit trail with a hole in it.
