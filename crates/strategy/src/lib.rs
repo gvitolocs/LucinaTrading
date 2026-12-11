@@ -3,6 +3,7 @@
 pub mod backtest;
 pub mod bnf;
 pub mod indicators;
+pub mod registry;
 
 pub use backtest::{
     buy_and_hold, copenhagen_day, max_drawdown, periods_per_year_of, run, sharpe_ratio,
@@ -14,4 +15,10 @@ pub use bnf::{
     CRYPTO_ATR_STOP_MULTIPLE, CRYPTO_ENTRY_SIGMA, CRYPTO_EXIT_SIGMA, CRYPTO_SMA_WINDOW,
     CRYPTO_TREND_WINDOW, DEFAULT_ENTRY_DIVERGENCE, DEFAULT_EXIT_DIVERGENCE,
     DEFAULT_MAX_HOLDING_DAYS, DEFAULT_SMA_WINDOW, DEFAULT_STOP_LOSS_PCT,
+};
+// `registry::Signal` stays inside its module: a rule's stance on a bar is a different
+// thing from the decision `bnf::Signal` journals, and one name for both would invite it.
+pub use registry::{
+    BnfRules, DonchianBreakout, MacdTrend, Registry, Rsi2Reversion, RuleBacktest, RuleCosts,
+    SmaCross, Strategy,
 };
