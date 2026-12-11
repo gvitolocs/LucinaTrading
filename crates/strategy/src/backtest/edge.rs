@@ -26,11 +26,11 @@ pub const MIN_OBS: usize = 60;
 /// Two-sided significance level the t-statistic is read against.
 pub const SIGNIFICANCE: f64 = 0.05;
 /// Euler-Mascheroni constant, used by the expected maximum of `n` draws.
-pub const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
+pub const EULER_GAMMA: f64 = std::f64::consts::EULER_GAMMA;
 
-const SQRT_2: f64 = 1.414_213_562_373_095_1;
+const SQRT_2: f64 = std::f64::consts::SQRT_2;
 const SQRT_2PI: f64 = 2.506_628_274_631_000_2;
-const TWO_OVER_SQRT_PI: f64 = 1.128_379_167_095_512_6;
+const TWO_OVER_SQRT_PI: f64 = std::f64::consts::FRAC_2_SQRT_PI;
 const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
 /// Above this argument `erfc` switches from the `erf` power series to Laplace's
 /// continued fraction (2.5 standard deviations). Both branches agree there to
@@ -399,6 +399,364 @@ fn variance_of_sr(sr: f64, skew: f64, kurtosis: f64) -> f64 {
     1.0 - skew * sr + (kurtosis - 1.0) / 4.0 * sr * sr
 }
 
+/// Everything the check measured about one return series.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EdgeReport {
+    pub n_obs: usize,
+    pub n_trials: u32,
+    pub ann_return: f64,
+    pub cagr: f64,
+    pub ann_vol: f64,
+    /// Annualised Sharpe of the series.
+    pub sharpe: f64,
+    /// t-statistic of the mean, `sharpe * sqrt(n / periods_per_year)`.
+    pub sharpe_t: f64,
+    pub sharpe_p: f64,
+    pub psr: f64,
+    pub dsr: Option<f64>,
+    pub min_track_record: Option<f64>,
+    pub max_drawdown: f64,
+    pub longest_drawdown_periods: usize,
+    pub confidence: f64,
+    pub var_historical: f64,
+    pub es_historical: f64,
+    pub var_parametric: f64,
+    pub es_parametric: f64,
+    pub skew: f64,
+    /// Raw kurtosis, 3 for a normal distribution.
+    pub kurtosis: f64,
+    pub kelly_full: f64,
+    pub kelly_half: f64,
+    pub verdict: Verdict,
+    pub reasons: Vec<String>,
+}
+
+/// Shortest series the check is willing to look at.
+const SHORTEST_SERIES: usize = 10;
+
+/// Judge a period-by-period return series: is there an edge here, or is this what
+/// noise looks like?
+pub fn check_returns(returns: &[f64], cfg: &EdgeConfig) -> Result<EdgeReport, EdgeError> {
+    let n = returns.len();
+    if n < SHORTEST_SERIES {
+        return Err(EdgeError::TooShort);
+    }
+    if !returns.iter().all(|value| value.is_finite()) {
+        return Err(EdgeError::NonFinite);
+    }
+    if returns.iter().any(|value| *value <= -1.0) {
+        return Err(EdgeError::Ruin);
+    }
+    if !cfg.periods_per_year.is_finite() || cfg.periods_per_year <= 0.0 {
+        return Err(EdgeError::BadConfig("periods_per_year must be positive"));
+    }
+    if cfg.n_trials < 1 {
+        return Err(EdgeError::BadConfig("n_trials must be at least 1"));
+    }
+    if !(0.0 < cfg.confidence && cfg.confidence < 1.0) {
+        return Err(EdgeError::BadConfig("confidence must lie inside (0, 1)"));
+    }
+    if !cfg.risk_free.is_finite() {
+        return Err(EdgeError::BadConfig("risk_free must be finite"));
+    }
+    if let Some(std) = cfg.trials_sharpe_std {
+        if !std.is_finite() || std < 0.0 {
+            return Err(EdgeError::BadConfig(
+                "trials_sharpe_std must be finite and non-negative",
+            ));
+        }
+    }
+    let low = returns
+        .iter()
+        .fold(f64::INFINITY, |best, value| best.min(*value));
+    let high = returns
+        .iter()
+        .fold(f64::NEG_INFINITY, |best, value| best.max(*value));
+    if high == low {
+        return Err(EdgeError::ZeroVolatility);
+    }
+
+    let ppy = cfg.periods_per_year;
+    let nf = n as f64;
+    let mean = returns.iter().sum::<f64>() / nf;
+    let mut sum_sq = 0.0;
+    let mut sum_cube = 0.0;
+    let mut sum_quad = 0.0;
+    for value in returns {
+        let deviation = value - mean;
+        let square = deviation * deviation;
+        sum_sq += square;
+        sum_cube += square * deviation;
+        sum_quad += square * square;
+    }
+    let sd = (sum_sq / (nf - 1.0)).sqrt();
+    if sd <= 0.0 {
+        return Err(EdgeError::ZeroVolatility);
+    }
+    let m2 = sum_sq / nf;
+    let m3 = sum_cube / nf;
+    let m4 = sum_quad / nf;
+
+    let rf_period = cfg.risk_free / ppy;
+    let sr_period = (mean - rf_period) / sd;
+    let sharpe = sr_period * ppy.sqrt();
+    let sharpe_t = sr_period * nf.sqrt();
+    let sharpe_p = (2.0 * norm_sf(sharpe_t.abs())).min(1.0);
+
+    // Adjusted Fisher-Pearson G1 and the unbiased raw kurtosis, matching
+    // scipy's skew(bias=False) and kurtosis(fisher=False, bias=False).
+    let skew = if n > 2 {
+        (nf * (nf - 1.0)).sqrt() / (nf - 2.0) * m3 / m2.powf(1.5)
+    } else {
+        0.0
+    };
+    let kurtosis = if n > 3 {
+        let excess = m4 / (m2 * m2) - 3.0;
+        3.0 + ((nf + 1.0) * excess + 6.0) * (nf - 1.0) / ((nf - 2.0) * (nf - 3.0))
+    } else {
+        3.0
+    };
+
+    let psr = match probabilistic_sharpe_ratio(sr_period, 0.0, n, skew, kurtosis) {
+        Ok(value) => value,
+        // Degenerate moments: fall back to the normal-shape assumption.
+        Err(EdgeError::BadConfig(_)) => probabilistic_sharpe_ratio(sr_period, 0.0, n, 0.0, 3.0)?,
+        Err(error) => return Err(error),
+    };
+
+    let sd_trials = cfg
+        .trials_sharpe_std
+        .map_or(1.0 / (nf - 1.0).sqrt(), |value| value / ppy.sqrt());
+    let (dsr, benchmark_period) = if cfg.n_trials > 1 {
+        let luck = expected_max_sharpe(cfg.n_trials, sd_trials)?;
+        let dsr = match deflated_sharpe_ratio(sr_period, cfg.n_trials, sd_trials, n, skew, kurtosis)
+        {
+            Ok(value) => value,
+            Err(EdgeError::BadConfig(_)) => {
+                deflated_sharpe_ratio(sr_period, cfg.n_trials, sd_trials, n, 0.0, 3.0)?
+            }
+            Err(error) => return Err(error),
+        };
+        (Some(dsr), luck)
+    } else {
+        (None, 0.0)
+    };
+    let min_track_record =
+        min_track_record_length(sr_period, benchmark_period, skew, kurtosis, cfg.confidence);
+
+    let mut equity = Vec::with_capacity(n + 1);
+    let mut compound = 1.0f64;
+    equity.push(compound);
+    for value in returns {
+        compound *= 1.0 + value;
+        equity.push(compound);
+    }
+    let mut peak = 1.0f64;
+    let mut max_drawdown = 0.0f64;
+    let mut longest_drawdown_periods = 0usize;
+    let mut under_water = 0usize;
+    for (index, value) in equity.iter().enumerate() {
+        if index > 0 {
+            if value < &peak {
+                under_water += 1;
+                longest_drawdown_periods = longest_drawdown_periods.max(under_water);
+            } else {
+                under_water = 0;
+            }
+        }
+        if value > &peak {
+            peak = *value;
+        }
+        if peak > 0.0 {
+            max_drawdown = max_drawdown.max((peak - value) / peak);
+        }
+    }
+
+    let mut sorted = returns.to_vec();
+    sorted.sort_unstable_by(|a, b| a.total_cmp(b));
+    let var_historical = (0.0f64).max(-quantile_linear(&sorted, 1.0 - cfg.confidence));
+    let tail: Vec<f64> = returns
+        .iter()
+        .filter(|value| **value <= -var_historical)
+        .map(|value| -value)
+        .collect();
+    let es_historical = if var_historical > 0.0 && !tail.is_empty() {
+        tail.iter().sum::<f64>() / tail.len() as f64
+    } else {
+        var_historical
+    };
+    let z_confidence = norm_ppf(cfg.confidence);
+    let var_parametric = z_confidence * sd;
+    let es_parametric = sd * norm_pdf(z_confidence) / (1.0 - cfg.confidence);
+
+    let ann_return = mean * ppy;
+    let ann_vol = sd * ppy.sqrt();
+    let cagr = compound.powf(ppy / nf) - 1.0;
+    let kelly_full = (ann_return - cfg.risk_free) / (ann_vol * ann_vol);
+    let kelly_half = kelly_full / 2.0;
+
+    let gate = dsr.unwrap_or(psr);
+    let verdict = if sr_period > 0.0
+        && psr >= REAL_PROB
+        && gate >= REAL_PROB
+        && n >= MIN_OBS
+        && min_track_record.is_some_and(|needed| needed <= nf)
+    {
+        Verdict::LooksReal
+    } else if sr_period > 0.0 && gate >= PROMISING_PROB {
+        Verdict::Promising
+    } else {
+        Verdict::NoEvidence
+    };
+
+    let span = span_periods(nf, ppy);
+    let mut reasons = Vec::new();
+    if sr_period < 0.0 && sharpe_p < SIGNIFICANCE {
+        reasons.push(format!(
+            "Sharpe {sharpe:.2} over {span} is significantly NEGATIVE (t={sharpe_t:.1}, \
+             p={sharpe_p:.3})."
+        ));
+    } else {
+        let one_sided = norm_sf(sharpe_t);
+        let word = if one_sided < SIGNIFICANCE {
+            "is"
+        } else {
+            "is not"
+        };
+        reasons.push(format!(
+            "Sharpe {sharpe:.2} over {span} {word} significant at 5% (t={sharpe_t:.1}, \
+             one-sided p={one_sided:.3})."
+        ));
+    }
+    reasons.push(format!(
+        "Probabilistic Sharpe: {:.0}% chance the true Sharpe is above zero (need 97.5%).",
+        psr * 100.0
+    ));
+    if let Some(dsr) = dsr {
+        reasons.push(format!(
+            "After {} trials the luckiest worthless strategy would show a Sharpe near {:.2}; \
+             deflated probability is {:.0}%.",
+            cfg.n_trials,
+            benchmark_period * ppy.sqrt(),
+            dsr * 100.0
+        ));
+    }
+    if n < MIN_OBS {
+        reasons.push(format!(
+            "Only {n} observations; fewer than {} can never count as a real edge.",
+            MIN_OBS
+        ));
+    }
+    match min_track_record {
+        None => reasons.push(
+            "Sharpe is not above the luck benchmark, so no track record length would be enough."
+                .to_string(),
+        ),
+        Some(needed) if needed > nf => reasons.push(format!(
+            "You need about {} of data ({needed:.0} periods) at this Sharpe; you have {span}.",
+            span_periods(needed, ppy)
+        )),
+        Some(needed) => reasons.push(format!(
+            "Track record is long enough: about {needed:.0} periods needed, you have {n}."
+        )),
+    }
+    reasons.push(format!(
+        "Max drawdown {:.1}%; longest time under water {longest_drawdown_periods} periods.",
+        max_drawdown * 100.0
+    ));
+    if kurtosis > 5.0 || skew < -1.0 {
+        reasons.push(format!(
+            "Fat left tail (skew {skew:.2}, kurtosis {kurtosis:.1}): normal VaR {:.1}% \
+             understates the historical {:.1}%.",
+            var_parametric * 100.0,
+            var_historical * 100.0
+        ));
+    }
+    if kelly_full <= 0.0 {
+        reasons.push(
+            "Kelly leverage is zero or negative: the sample mean does not justify any bet."
+                .to_string(),
+        );
+    } else {
+        reasons.push(format!(
+            "Full Kelly is {kelly_full:.1}x, but it assumes your measured mean is exact; \
+             half Kelly ({kelly_half:.1}x) is the usual ceiling."
+        ));
+    }
+
+    Ok(EdgeReport {
+        n_obs: n,
+        n_trials: cfg.n_trials,
+        ann_return,
+        cagr,
+        ann_vol,
+        sharpe,
+        sharpe_t,
+        sharpe_p,
+        psr,
+        dsr,
+        min_track_record,
+        max_drawdown,
+        longest_drawdown_periods,
+        confidence: cfg.confidence,
+        var_historical,
+        es_historical,
+        var_parametric,
+        es_parametric,
+        skew,
+        kurtosis,
+        kelly_full,
+        kelly_half,
+        verdict,
+        reasons,
+    })
+}
+
+/// "1.5 years" once the count reaches a year of periods, periods below that.
+fn span_periods(count: f64, periods_per_year: f64) -> String {
+    let years = count / periods_per_year;
+    if years >= 1.0 {
+        format!("{years:.1} years")
+    } else {
+        format!("{count:.0} periods")
+    }
+}
+
+/// Quantile of an ascending series, with numpy's default linear interpolation.
+fn quantile_linear(sorted: &[f64], q: f64) -> f64 {
+    let n = sorted.len();
+    if n == 0 {
+        return f64::NAN;
+    }
+    if n == 1 {
+        return sorted[0];
+    }
+    let h = (n as f64 - 1.0) * q;
+    let low = h.floor() as usize;
+    let high = (low + 1).min(n - 1);
+    sorted[low] + (h - low as f64) * (sorted[high] - sorted[low])
+}
+
+impl EdgeReport {
+    /// One-line verdict for the backtest headline.
+    pub fn summary(&self) -> String {
+        let dsr = match self.dsr {
+            Some(value) => format!("{:.0}%", value * 100.0),
+            None => "n/a".to_string(),
+        };
+        let track_record = match self.min_track_record {
+            Some(needed) => format!("{needed:.0} of {} periods", self.n_obs),
+            None => "unreachable".to_string(),
+        };
+        format!(
+            "edge: {} (PSR {:.0}%, DSR {dsr}, min track record {track_record}, half Kelly {:.1}x)",
+            self.verdict.as_str(),
+            self.psr * 100.0,
+            self.kelly_half
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -481,7 +839,7 @@ mod tests {
             (1.0, 0.841_344_746_068_543),
             (1.5, 0.933_192_798_731_141_5),
             (2.0, 0.977_249_868_051_820_8),
-            (2.5, 0.993_790_334_674_223_9),
+            (2.5, 0.993_790_334_674_224),
             (3.0, 0.998_650_101_968_369_9),
             (4.0, 0.999_968_328_758_166_9),
             (5.0, 0.999_999_713_348_428_1),
@@ -507,7 +865,7 @@ mod tests {
             (2.0, 0.004_677_734_981_047_266),
             (3.0, 2.209_049_699_858_544_5e-5),
             (4.0, 1.541_725_790_027_996_4e-8),
-            (-1.0, 1.842_700_792_949_714_9),
+            (-1.0, 1.842_700_792_949_715),
         ] {
             let got = erfc(x);
             assert!(
@@ -605,7 +963,7 @@ mod tests {
         let mut previous = -1.0;
         while x <= 8.0 {
             let p = norm_cdf(x);
-            assert!(p >= 0.0 && p <= 1.0, "cdf({x}) = {p}");
+            assert!((0.0..=1.0).contains(&p), "cdf({x}) = {p}");
             assert!(p >= previous, "cdf must not decrease at {x}");
             assert!((p + norm_sf(x) - 1.0).abs() <= 2.3e-16, "at {x}");
             assert!((norm_sf(x) - norm_cdf(-x)).abs() <= 1e-30, "sf({x})");
@@ -660,5 +1018,343 @@ mod tests {
                 assert!((norm_ppf(1.0 - p) + x).abs() < 1e-6, "asymmetry at {p:e}");
             }
         }
+    }
+
+    /// The published constant has to be the number the reference names, not merely
+    /// a nearby one. Written as text so the literal itself cannot hide a difference.
+    #[test]
+    fn euler_gamma_carries_the_documented_digits() {
+        assert_eq!(format!("{EULER_GAMMA}"), "0.5772156649015329");
+    }
+
+    #[test]
+    fn the_quantile_follows_numpys_linear_rule() {
+        let series: Vec<f64> = (1..=10).map(|i| i as f64).collect();
+        assert!((quantile_linear(&series, 0.05) - 1.45).abs() < 1e-12);
+        assert!((quantile_linear(&series, 0.5) - 5.5).abs() < 1e-12);
+        assert!((quantile_linear(&series, 0.95) - 9.55).abs() < 1e-12);
+        assert_eq!(quantile_linear(&series, 0.0), 1.0);
+        assert_eq!(quantile_linear(&series, 1.0), 10.0);
+    }
+
+    /// splitmix64 feeding Box-Muller, then rescaled so the sample mean and sample
+    /// standard deviation are exactly what the test asked for. The check's thresholds
+    /// are all about those two numbers, so pinning them makes every expectation below
+    /// a claim about the statistics rather than about the generator's luck.
+    fn next_unit(state: &mut u64) -> f64 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        (z >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    fn gaussian_series(n: usize, mean: f64, sd: f64, seed: u64) -> Vec<f64> {
+        let mut state = seed;
+        let mut draws = Vec::with_capacity(n);
+        while draws.len() < n {
+            let u1 = next_unit(&mut state);
+            let u2 = next_unit(&mut state);
+            let radius = (-2.0 * (1.0 - u1).ln()).sqrt();
+            draws.push(radius * (2.0 * std::f64::consts::PI * u2).cos());
+        }
+        let sample_mean = draws.iter().sum::<f64>() / draws.len() as f64;
+        let spread = (draws
+            .iter()
+            .map(|value| (value - sample_mean).powi(2))
+            .sum::<f64>()
+            / (draws.len() as f64 - 1.0))
+            .sqrt();
+        draws
+            .iter()
+            .map(|value| mean + (value - sample_mean) * sd / spread)
+            .collect()
+    }
+
+    #[test]
+    fn a_short_or_poisoned_series_is_refused() {
+        let cfg = EdgeConfig::default();
+        assert_eq!(check_returns(&[0.01; 5], &cfg), Err(EdgeError::TooShort));
+        let mut nan = vec![0.01; 9];
+        nan.push(f64::NAN);
+        assert_eq!(check_returns(&nan, &cfg), Err(EdgeError::NonFinite));
+        let mut ruin = vec![0.01; 9];
+        ruin.push(-1.0);
+        assert_eq!(check_returns(&ruin, &cfg), Err(EdgeError::Ruin));
+        assert_eq!(
+            check_returns(&[0.01; 20], &cfg),
+            Err(EdgeError::ZeroVolatility)
+        );
+        // Too short is reported before the config is even looked at.
+        let mut hostile = cfg;
+        hostile.n_trials = 0;
+        assert_eq!(
+            check_returns(&[0.01; 5], &hostile),
+            Err(EdgeError::TooShort)
+        );
+    }
+
+    #[test]
+    fn a_bad_config_is_named_rather_than_mumbled() {
+        let series = gaussian_series(120, 0.001, 0.01, 3);
+        for bad in [
+            |cfg: &mut EdgeConfig| cfg.periods_per_year = 0.0,
+            |cfg: &mut EdgeConfig| cfg.periods_per_year = -252.0,
+            |cfg: &mut EdgeConfig| cfg.n_trials = 0,
+            |cfg: &mut EdgeConfig| cfg.confidence = 1.0,
+            |cfg: &mut EdgeConfig| cfg.confidence = 0.0,
+            |cfg: &mut EdgeConfig| cfg.risk_free = f64::NAN,
+            |cfg: &mut EdgeConfig| cfg.trials_sharpe_std = Some(-1.0),
+        ] {
+            let mut cfg = EdgeConfig::default();
+            bad(&mut cfg);
+            assert!(
+                matches!(check_returns(&series, &cfg), Err(EdgeError::BadConfig(_))),
+                "accepted a bad config: {cfg:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn drawdown_is_measured_on_the_compounded_curve() {
+        let mut series = vec![0.1, -0.1, -0.05, 0.063, 0.21];
+        series.extend([0.0; 6]);
+        series.extend([0.01; 4]);
+        let report = check_returns(&series, &EdgeConfig::default()).unwrap();
+        assert!(
+            (report.max_drawdown - (1.0 - 0.9405 / 1.1)).abs() < 1e-12,
+            "got {}",
+            report.max_drawdown
+        );
+        assert_eq!(report.longest_drawdown_periods, 3);
+
+        let mut never = vec![0.1];
+        never.extend([-0.01; 11]);
+        let report = check_returns(&never, &EdgeConfig::default()).unwrap();
+        assert_eq!(
+            report.longest_drawdown_periods, 11,
+            "a run that never recovers still counts"
+        );
+        assert!(
+            (report.max_drawdown - (1.0 - 0.99f64.powi(11))).abs() < 1e-12,
+            "got {}",
+            report.max_drawdown
+        );
+    }
+
+    #[test]
+    fn a_pure_noise_series_gets_no_evidence() {
+        let series = gaussian_series(500, 0.0, 0.01, 11);
+        let report = check_returns(&series, &EdgeConfig::default()).unwrap();
+        assert_eq!(report.verdict, Verdict::NoEvidence);
+        assert!(report.sharpe.abs() < 1e-9, "{}", report.sharpe);
+        assert!(
+            report.reasons[0].contains("is not significant"),
+            "{:?}",
+            report.reasons
+        );
+        assert!(report.summary().starts_with("edge: no evidence of edge"));
+    }
+
+    #[test]
+    fn a_steady_drift_over_a_long_series_looks_real() {
+        let series = gaussian_series(1500, 0.002, 0.01, 5);
+        let report = check_returns(&series, &EdgeConfig::default()).unwrap();
+        assert_eq!(report.verdict, Verdict::LooksReal, "{:?}", report.reasons);
+        assert!(report.sharpe_p < 0.01, "{}", report.sharpe_p);
+        assert!(report.psr > 0.99, "{}", report.psr);
+        assert_eq!(report.dsr, None, "a single trial needs no deflation");
+        assert_eq!(report.n_trials, 1);
+
+        assert_eq!(
+            report.sharpe,
+            report.sharpe_t / (report.n_obs as f64).sqrt() * ANNUAL_TRADING_DAYS.sqrt()
+        );
+        assert!(
+            (report.sharpe - report.sharpe_t / (report.n_obs as f64 / ANNUAL_TRADING_DAYS).sqrt())
+                .abs()
+                < 1e-9,
+            "sharpe {} vs t {}",
+            report.sharpe,
+            report.sharpe_t
+        );
+        assert!(
+            (report.kelly_full - report.ann_return / report.ann_vol.powi(2)).abs() < 1e-9,
+            "kelly {} ann_return {} ann_vol {}",
+            report.kelly_full,
+            report.ann_return,
+            report.ann_vol
+        );
+        assert!((report.kelly_half - report.kelly_full / 2.0).abs() < 1e-12);
+        assert!(report.es_historical >= report.var_historical);
+        assert!(report.var_historical > 0.0);
+        assert!(report.es_parametric >= report.var_parametric);
+        assert!(report.var_parametric > 0.0);
+        assert!(
+            report.kurtosis > 2.5 && report.kurtosis < 3.5,
+            "{}",
+            report.kurtosis
+        );
+        assert!(report.summary().starts_with("edge: edge looks real"));
+    }
+
+    #[test]
+    fn many_trials_turn_the_same_series_into_nothing_special() {
+        let series = gaussian_series(756, 0.001, 0.01, 17);
+        let plain = check_returns(&series, &EdgeConfig::default()).unwrap();
+        assert_eq!(plain.verdict, Verdict::LooksReal, "{:?}", plain.reasons);
+        assert_eq!(plain.dsr, None);
+
+        let hunted = check_returns(
+            &series,
+            &EdgeConfig {
+                n_trials: 100,
+                ..EdgeConfig::default()
+            },
+        )
+        .unwrap();
+        assert_ne!(hunted.verdict, Verdict::LooksReal, "{:?}", hunted.reasons);
+        let dsr = hunted.dsr.expect("100 trials must deflate");
+        assert!(dsr < hunted.psr, "dsr {dsr} vs psr {}", hunted.psr);
+        assert_eq!(hunted.sharpe, plain.sharpe, "the series did not change");
+        assert!(
+            hunted
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("100 trials")),
+            "{:?}",
+            hunted.reasons
+        );
+    }
+
+    #[test]
+    fn thirty_periods_can_never_be_enough() {
+        let series = gaussian_series(30, 0.01, 0.01, 23);
+        let report = check_returns(&series, &EdgeConfig::default()).unwrap();
+        assert_ne!(report.verdict, Verdict::LooksReal, "{:?}", report.reasons);
+        assert!(
+            report.psr > 0.99,
+            "the noise looks convincing: {}",
+            report.psr
+        );
+        assert!(
+            report
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("fewer than 60")),
+            "{:?}",
+            report.reasons
+        );
+    }
+
+    #[test]
+    fn a_real_but_thin_edge_is_only_promising() {
+        let series = gaussian_series(200, 0.0008, 0.01, 29);
+        let report = check_returns(&series, &EdgeConfig::default()).unwrap();
+        assert_eq!(report.verdict, Verdict::Promising, "{:?}", report.reasons);
+        assert!(
+            report
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("You need about")),
+            "{:?}",
+            report.reasons
+        );
+        assert!(report.summary().contains("promising but unproven"));
+    }
+
+    #[test]
+    fn the_risk_free_rate_discounts_both_ratios() {
+        let series = gaussian_series(500, 0.0005, 0.01, 31);
+        let free = check_returns(&series, &EdgeConfig::default()).unwrap();
+        let costly = check_returns(
+            &series,
+            &EdgeConfig {
+                risk_free: 0.20,
+                ..EdgeConfig::default()
+            },
+        )
+        .unwrap();
+        assert!(free.sharpe > 0.0 && costly.sharpe < free.sharpe);
+        assert!(costly.kelly_full < free.kelly_full);
+        assert_eq!(costly.ann_return, free.ann_return, "costs are not a return");
+    }
+
+    #[test]
+    fn a_report_survives_a_json_round_trip() {
+        let series = gaussian_series(400, 0.001, 0.01, 37);
+        let report = check_returns(
+            &series,
+            &EdgeConfig {
+                n_trials: 7,
+                ..EdgeConfig::default()
+            },
+        )
+        .unwrap();
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["verdict"], "no_evidence", "{json}");
+        assert_eq!(json["n_trials"], 7);
+        assert_eq!(json["n_obs"], 400);
+        assert_eq!(json["confidence"], 0.95);
+        assert!(json.get("min_track_record").is_some(), "{json}");
+        assert_eq!(
+            json["reasons"].as_array().unwrap().len(),
+            report.reasons.len()
+        );
+        let back: EdgeReport = serde_json::from_value(json).unwrap();
+        assert_eq!(back.verdict, report.verdict);
+        assert_eq!(back.n_obs, report.n_obs);
+        assert_eq!(back.n_trials, report.n_trials);
+        assert_eq!(back.confidence, report.confidence);
+        assert_eq!(
+            back.longest_drawdown_periods,
+            report.longest_drawdown_periods
+        );
+        assert_eq!(back.reasons, report.reasons);
+        // Seventeen significant digits do not come back bit-exact through json, so
+        // the floats are compared with a tolerance far tighter than any of them means.
+        for (field, got, want) in [
+            ("ann_return", back.ann_return, report.ann_return),
+            ("cagr", back.cagr, report.cagr),
+            ("ann_vol", back.ann_vol, report.ann_vol),
+            ("sharpe", back.sharpe, report.sharpe),
+            ("sharpe_t", back.sharpe_t, report.sharpe_t),
+            ("sharpe_p", back.sharpe_p, report.sharpe_p),
+            ("psr", back.psr, report.psr),
+            ("max_drawdown", back.max_drawdown, report.max_drawdown),
+            ("var_historical", back.var_historical, report.var_historical),
+            ("es_historical", back.es_historical, report.es_historical),
+            ("var_parametric", back.var_parametric, report.var_parametric),
+            ("es_parametric", back.es_parametric, report.es_parametric),
+            ("skew", back.skew, report.skew),
+            ("kurtosis", back.kurtosis, report.kurtosis),
+            ("kelly_full", back.kelly_full, report.kelly_full),
+            ("kelly_half", back.kelly_half, report.kelly_half),
+        ] {
+            assert!(
+                (got - want).abs() <= 1e-12 * want.abs().max(1.0),
+                "{field}: {got} vs {want}"
+            );
+        }
+        let near = |got: Option<f64>, want: Option<f64>| match (got, want) {
+            (Some(a), Some(b)) => (a - b).abs() <= 1e-12 * b.abs().max(1.0),
+            (None, None) => true,
+            _ => false,
+        };
+        assert!(
+            near(back.dsr, report.dsr),
+            "{:?} vs {:?}",
+            back.dsr,
+            report.dsr
+        );
+        assert!(
+            near(back.min_track_record, report.min_track_record),
+            "{:?} vs {:?}",
+            back.min_track_record,
+            report.min_track_record
+        );
     }
 }
