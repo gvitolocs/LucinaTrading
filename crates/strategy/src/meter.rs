@@ -728,7 +728,7 @@ pub fn consensus(
         }
         let reason = match outcome.edge.as_ref() {
             Some(edge) => format!(
-                "{} says {stance}; the check calls the edge {}, so the vote counts {weight:.1}: {:.1}% return over {} trades, Sharpe {:.2}",
+                "{} says {stance}; the check calls it {}, so the vote counts {weight:.1}: {:.1}% return over {} trades, Sharpe {:.2}",
                 strategy.name(),
                 edge.verdict.as_str(),
                 outcome.total_return * 100.0,
