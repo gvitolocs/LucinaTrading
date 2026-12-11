@@ -13,7 +13,7 @@
 //! `ExecutionMode::Backtest` so a simulated profit can never be mistaken for
 //! realised money.
 
-use chrono::{DateTime, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc, Weekday};
 use lucina_trading_broker::{SimBroker, SimConfig, SimCosts};
 use lucina_trading_core::{
     copenhagen, is_gpu_window_open, Bar, CapitalPolicy, DailyLogEntry, ExecutionMode, Fill,
@@ -29,6 +29,10 @@ use crate::bnf::{Action, BnfStrategy, Holding, Signal};
 
 /// Trading days per year used to annualise the Sharpe ratio of a daily series.
 pub const ANNUAL_TRADING_DAYS: f64 = 252.0;
+/// Calendar days per year, the right factor for an instrument that never closes.
+pub const CALENDAR_DAYS_PER_YEAR: f64 = 365.0;
+/// Share of bars falling on a weekend that proves the market trades every day.
+const WEEKEND_SHARE: f64 = 0.10;
 
 /// Everything a run needs that is neither a rule nor a bar.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -43,6 +47,9 @@ pub struct BacktestSetup {
     pub sim: SimConfig,
     /// Tuning for the statistical edge check carried by every report.
     pub edge: EdgeConfig,
+    /// Periods per year the Sharpe and the edge check are annualised with. `None`
+    /// takes what the bars themselves imply.
+    pub periods_per_year: Option<f64>,
     /// Assumed quoted spread for the liquidity checks, in basis points.
     pub spread_bps: f64,
     /// Conversion from `currency` into the policy base currency; only consulted
@@ -63,6 +70,7 @@ impl BacktestSetup {
             position_budget: starting_capital,
             sim: SimConfig::default(),
             edge: EdgeConfig::default(),
+            periods_per_year: None,
             spread_bps: 0.0,
             fx_rate_to_base: None,
             mybook_durable_available: true,
@@ -77,6 +85,13 @@ impl BacktestSetup {
 
     pub fn with_edge(mut self, edge: EdgeConfig) -> Self {
         self.edge = edge;
+        self
+    }
+
+    /// Annualise the Sharpe and the edge check with `periods_per_year` instead of
+    /// reading the cadence off the bars.
+    pub fn with_periods_per_year(mut self, periods_per_year: f64) -> Self {
+        self.periods_per_year = Some(periods_per_year);
         self
     }
 
@@ -106,6 +121,12 @@ impl BacktestSetup {
             return Err(BacktestError::Refused(format!(
                 "fx_rate_to_base must be positive and finite, got {:?}",
                 self.fx_rate_to_base
+            )));
+        }
+        if matches!(self.periods_per_year, Some(value) if !positive(value)) {
+            return Err(BacktestError::Refused(format!(
+                "periods_per_year must be positive and finite, got {:?}",
+                self.periods_per_year
             )));
         }
         Ok(())
@@ -181,6 +202,9 @@ pub struct BacktestReport {
     pub max_drawdown: f64,
     /// Annualised from the daily equity curve; zero when undefined.
     pub sharpe_ratio: f64,
+    /// Periods per year that Sharpe and the edge check were annualised with.
+    #[serde(default)]
+    pub periods_per_year: f64,
     /// Statistical verdict on that same curve, present whenever the check accepted it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge: Option<EdgeReport>,
@@ -335,6 +359,9 @@ pub fn run(
         .base_currency
         .clone()
         .unwrap_or_else(|| setup.currency.clone());
+    let ppy = setup
+        .periods_per_year
+        .unwrap_or_else(|| periods_per_year_of(bars));
 
     let mut observations = Vec::new();
     let mut candidates = Vec::new();
@@ -510,8 +537,13 @@ pub fn run(
     let winning_trades = trades.iter().filter(|trade| trade.win).count();
     let benchmark_return = buy_and_hold(benchmark.unwrap_or(bars));
     let total_return = ending_capital / setup.starting_capital - 1.0;
-    let (edge, edge_unavailable) = match check_returns(&period_returns(&equity_curve), &setup.edge)
-    {
+    let (edge, edge_unavailable) = match check_returns(
+        &period_returns(&equity_curve),
+        &EdgeConfig {
+            periods_per_year: ppy,
+            ..setup.edge
+        },
+    ) {
         Ok(report) => (Some(report), None),
         Err(error) => (None, Some(error.to_string())),
     };
@@ -528,7 +560,8 @@ pub fn run(
         ending_capital,
         total_return,
         max_drawdown: max_drawdown(&equity_curve),
-        sharpe_ratio: sharpe_ratio(&equity_curve),
+        sharpe_ratio: sharpe_ratio_annualised(&equity_curve, ppy),
+        periods_per_year: ppy,
         edge,
         edge_unavailable,
         trade_count: trades.len(),
@@ -760,8 +793,38 @@ fn period_returns(curve: &[f64]) -> Vec<f64> {
         .collect()
 }
 
-/// Annualised Sharpe ratio of a daily equity curve; zero when undefined.
-pub fn sharpe_ratio(curve: &[f64]) -> f64 {
+/// How many periods a year of these bars holds.
+///
+/// `ANNUAL_TRADING_DAYS` is right for a venue that shuts on Saturday and Sunday and
+/// wrong for one that never closes: Bitcoin prints a daily bar on every calendar day,
+/// so a year of it carries about 365 returns, and scaling its Sharpe by `sqrt(252)`
+/// understates the annual number by about 17%. Rather than trust a label, the answer
+/// is read back off the data — a market that really trades every day has weekend bars,
+/// and an equity market's archive never does, so the ten-percent share leaves a wide
+/// margin for holidays and outages without letting a few stray weekend rows decide it.
+pub fn periods_per_year_of(bars: &[Bar]) -> f64 {
+    if bars.len() < 2 {
+        return ANNUAL_TRADING_DAYS;
+    }
+    let weekends = bars
+        .iter()
+        .filter(|bar| {
+            matches!(
+                copenhagen_day(bar.timestamp).weekday(),
+                Weekday::Sat | Weekday::Sun
+            )
+        })
+        .count();
+    if weekends as f64 >= WEEKEND_SHARE * bars.len() as f64 {
+        CALENDAR_DAYS_PER_YEAR
+    } else {
+        ANNUAL_TRADING_DAYS
+    }
+}
+
+/// Annualised Sharpe ratio of an equity curve sampled `periods_per_year` times a
+/// year; zero when undefined.
+pub fn sharpe_ratio_annualised(curve: &[f64], periods_per_year: f64) -> f64 {
     let returns = period_returns(curve);
     if returns.len() < 2 {
         return 0.0;
@@ -776,7 +839,12 @@ pub fn sharpe_ratio(curve: &[f64]) -> f64 {
     if deviation <= f64::EPSILON {
         return 0.0;
     }
-    mean / deviation * ANNUAL_TRADING_DAYS.sqrt()
+    mean / deviation * periods_per_year.sqrt()
+}
+
+/// Annualised Sharpe ratio of a daily equity curve; zero when undefined.
+pub fn sharpe_ratio(curve: &[f64]) -> f64 {
+    sharpe_ratio_annualised(curve, ANNUAL_TRADING_DAYS)
 }
 
 /// Buy-and-hold return of a price series, ignoring costs.
@@ -1877,5 +1945,238 @@ mod tests {
         assert!(outcome.report.entries_filled >= 1);
         assert!(outcome.report.trade_count >= 1);
         assert!(outcome.report.observations_recorded > 33 - 5);
+    }
+
+    /// Daily bars at 08:00 UTC on each of the given calendar days.
+    fn bars_on(days: &[NaiveDate]) -> Vec<Bar> {
+        days.iter()
+            .map(|day| {
+                Bar::new(
+                    "VWCEd_EQ",
+                    Utc.from_utc_datetime(&day.and_hms_opt(8, 0, 0).expect("hour 8")),
+                    100.0,
+                    101.0,
+                    99.0,
+                    100.0,
+                    2_000_000.0,
+                    None::<String>,
+                )
+            })
+            .collect()
+    }
+
+    /// Exchange days only: the venue is shut every Saturday and Sunday.
+    fn market_days(count: usize) -> Vec<NaiveDate> {
+        let mut days = Vec::with_capacity(count);
+        let mut cursor = NaiveDate::from_ymd_opt(2026, 1, 5).expect("a Monday");
+        while days.len() < count {
+            if !matches!(cursor.weekday(), Weekday::Sat | Weekday::Sun) {
+                days.push(cursor);
+            }
+            cursor += chrono::Duration::days(1);
+        }
+        days
+    }
+
+    /// Days the equity market is closed for: Saturdays only, so a count is exact.
+    fn saturdays(count: usize) -> Vec<NaiveDate> {
+        let mut days = Vec::with_capacity(count);
+        let mut cursor = NaiveDate::from_ymd_opt(2026, 1, 3).expect("a Saturday");
+        while days.len() < count {
+            if cursor.weekday() == Weekday::Sat {
+                days.push(cursor);
+            }
+            cursor += chrono::Duration::days(1);
+        }
+        days
+    }
+
+    #[test]
+    fn a_series_that_prints_a_bar_on_weekends_trades_every_day() {
+        let closes = vec![100.0; 30];
+        let series = bars(&closes);
+        let weekends = series
+            .iter()
+            .filter(|bar| {
+                matches!(
+                    copenhagen_day(bar.timestamp).weekday(),
+                    Weekday::Sat | Weekday::Sun
+                )
+            })
+            .count();
+        assert!(
+            weekends >= 6,
+            "the fixture must really span a weekend: {weekends}"
+        );
+        assert_eq!(periods_per_year_of(&series), CALENDAR_DAYS_PER_YEAR);
+    }
+
+    #[test]
+    fn a_series_that_respects_the_weekend_keeps_trading_days() {
+        let series = bars_on(&market_days(30));
+        assert!(series.iter().all(|bar| !matches!(
+            copenhagen_day(bar.timestamp).weekday(),
+            Weekday::Sat | Weekday::Sun
+        )));
+        assert_eq!(periods_per_year_of(&series), ANNUAL_TRADING_DAYS);
+    }
+
+    #[test]
+    fn a_lone_bar_is_no_evidence_of_an_every_day_market() {
+        assert_eq!(periods_per_year_of(&bars(&[100.0])), ANNUAL_TRADING_DAYS);
+        assert_eq!(periods_per_year_of(&[]), ANNUAL_TRADING_DAYS);
+    }
+
+    #[test]
+    fn a_few_stray_weekend_bars_stay_below_the_ten_percent_line() {
+        let quiet: Vec<NaiveDate> = market_days(91).into_iter().chain(saturdays(9)).collect();
+        assert_eq!(periods_per_year_of(&bars_on(&quiet)), ANNUAL_TRADING_DAYS);
+        // Ten out of a hundred is the documented threshold, and it counts as every day.
+        let crossing: Vec<NaiveDate> = market_days(90).into_iter().chain(saturdays(10)).collect();
+        assert_eq!(
+            periods_per_year_of(&bars_on(&crossing)),
+            CALENDAR_DAYS_PER_YEAR
+        );
+    }
+
+    #[test]
+    fn choosing_the_annualisation_only_rescales_the_sharpe() {
+        let curve = [
+            100.0, 101.5, 99.5, 102.0, 104.5, 103.0, 106.0, 108.5, 107.0, 111.0,
+        ];
+        let expected = sharpe_ratio(&curve) * (CALENDAR_DAYS_PER_YEAR / ANNUAL_TRADING_DAYS).sqrt();
+        assert!(
+            (sharpe_ratio_annualised(&curve, CALENDAR_DAYS_PER_YEAR) - expected).abs() < 1e-12,
+            "{} vs {expected}",
+            sharpe_ratio_annualised(&curve, CALENDAR_DAYS_PER_YEAR)
+        );
+        assert_eq!(
+            sharpe_ratio_annualised(&curve, ANNUAL_TRADING_DAYS),
+            sharpe_ratio(&curve),
+            "the old call must mean exactly what it always meant"
+        );
+        assert_eq!(
+            sharpe_ratio_annualised(&[100.0; 5], CALENDAR_DAYS_PER_YEAR),
+            0.0
+        );
+        assert_eq!(
+            sharpe_ratio_annualised(&[100.0], CALENDAR_DAYS_PER_YEAR),
+            0.0
+        );
+    }
+
+    #[test]
+    fn a_run_annualises_by_the_bars_and_reports_what_it_used() {
+        /// Sample standard deviation of the period returns of an equity curve.
+        fn deviation(curve: &[f64]) -> f64 {
+            let returns: Vec<f64> = curve
+                .windows(2)
+                .map(|pair| pair[1] / pair[0] - 1.0)
+                .collect();
+            let mean = returns.iter().sum::<f64>() / returns.len() as f64;
+            (returns
+                .iter()
+                .map(|value| (value - mean).powi(2))
+                .sum::<f64>()
+                / (returns.len() - 1) as f64)
+                .sqrt()
+        }
+
+        let series = synthetic_bars("VWCEd_EQ", 200, 7);
+        let policy = policy(10_000.0, 10_000.0);
+        let engine = RiskEngine::new(policy.clone());
+        let outcome = run(
+            &setup(10_000.0),
+            &policy,
+            &engine,
+            &BnfStrategy::baseline(),
+            &series,
+            None,
+        )
+        .expect("run");
+        assert_eq!(outcome.report.periods_per_year, CALENDAR_DAYS_PER_YEAR);
+        assert!(outcome.report.entries_filled >= 1, "{:?}", outcome.report);
+
+        // One bar per day, so the daily log replays run()'s own equity curve.
+        let curve: Vec<f64> = std::iter::once(outcome.report.starting_capital)
+            .chain(outcome.daily_log.iter().map(|entry| entry.ending_capital))
+            .collect();
+        assert_eq!(
+            outcome.report.sharpe_ratio,
+            sharpe_ratio_annualised(&curve, CALENDAR_DAYS_PER_YEAR),
+            "the rebuilt curve must be the one the report measured"
+        );
+        let sd = deviation(&curve);
+        let edge = outcome
+            .report
+            .edge
+            .as_ref()
+            .expect("200 bars are judgeable");
+        assert!(
+            (edge.ann_vol - sd * CALENDAR_DAYS_PER_YEAR.sqrt()).abs()
+                <= 1e-9 * edge.ann_vol.max(1.0),
+            "ann_vol {} is not sd {} scaled by 365",
+            edge.ann_vol,
+            sd
+        );
+
+        let trading_days = run(
+            &setup(10_000.0).with_periods_per_year(ANNUAL_TRADING_DAYS),
+            &policy,
+            &engine,
+            &BnfStrategy::baseline(),
+            &series,
+            None,
+        )
+        .expect("run")
+        .report;
+        assert_eq!(trading_days.periods_per_year, ANNUAL_TRADING_DAYS);
+        let forced = trading_days
+            .edge
+            .as_ref()
+            .expect("an override leaves the series judgeable");
+        assert!(
+            (forced.ann_vol - sd * ANNUAL_TRADING_DAYS.sqrt()).abs()
+                <= 1e-9 * forced.ann_vol.max(1.0),
+            "ann_vol {} is not sd {} scaled by 252",
+            forced.ann_vol,
+            sd
+        );
+        assert!(
+            (trading_days.sharpe_ratio
+                - outcome.report.sharpe_ratio
+                    * (ANNUAL_TRADING_DAYS / CALENDAR_DAYS_PER_YEAR).sqrt())
+            .abs()
+                < 1e-9,
+            "the override moves nothing but the annualisation"
+        );
+    }
+
+    #[test]
+    fn a_periods_per_year_override_must_be_a_real_number_of_periods() {
+        assert_eq!(setup(1_000.0).periods_per_year, None);
+        assert_eq!(
+            setup(1_000.0).with_periods_per_year(365.0).periods_per_year,
+            Some(365.0)
+        );
+        let policy = policy(1_000.0, 1_000.0);
+        let engine = RiskEngine::new(policy.clone());
+        let series = bars(&[100.0; 30]);
+        for bad in [0.0, -252.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                matches!(
+                    run(
+                        &setup(1_000.0).with_periods_per_year(bad),
+                        &policy,
+                        &engine,
+                        &BnfStrategy::baseline(),
+                        &series,
+                        None
+                    ),
+                    Err(BacktestError::Refused(_))
+                ),
+                "a run accepted periods_per_year = {bad}"
+            );
+        }
     }
 }

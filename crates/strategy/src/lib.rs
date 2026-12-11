@@ -4,8 +4,9 @@ pub mod backtest;
 pub mod bnf;
 
 pub use backtest::{
-    buy_and_hold, copenhagen_day, max_drawdown, run, sharpe_ratio, synthetic_bars, BacktestError,
-    BacktestOutcome, BacktestReport, BacktestSetup, Rejection, Trade, ANNUAL_TRADING_DAYS,
+    buy_and_hold, copenhagen_day, max_drawdown, periods_per_year_of, run, sharpe_ratio,
+    sharpe_ratio_annualised, synthetic_bars, BacktestError, BacktestOutcome, BacktestReport,
+    BacktestSetup, Rejection, Trade, ANNUAL_TRADING_DAYS, CALENDAR_DAYS_PER_YEAR,
 };
 pub use bnf::{
     Action, BnfParams, BnfProfile, BnfStrategy, ExitReason, Holding, Signal, ATR_WINDOW,
