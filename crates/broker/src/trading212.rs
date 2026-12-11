@@ -19,7 +19,7 @@ use lucina_trading_core::{
     Position, Side, TimeValidity,
 };
 
-use crate::{Broker, BrokerError, LiveAuthorization, Result};
+use crate::{order_fate_unknown, Broker, BrokerError, LiveAuthorization, Result};
 
 /// Demo account base URL, used for `PAPER`.
 pub const PAPER_BASE_URL: &str = "https://demo.trading212.com/api/v0";
@@ -458,14 +458,23 @@ impl Trading212Client {
             Ok(response) => response,
             // Nothing reached the broker, so nothing can have been placed.
             Err(error) if error.is_connect() => return Err(BrokerError::Transport(error)),
-            Err(error) if error.is_timeout() => {
-                return Err(BrokerError::OrderStateUnknown {
-                    client_order_id: client_order_id.to_string(),
-                })
-            }
-            Err(error) => return Err(BrokerError::Transport(error)),
+            // A timeout, a reset after the request was written, anything else: the order
+            // may exist, and a resend would turn one approval into two positions.
+            Err(_) => return Err(order_fate_unknown(client_order_id)),
         };
-        Self::read(response, path).await
+        if response.status().is_server_error() {
+            // The broker was unhappy after the request arrived; it may still have taken it.
+            return Err(order_fate_unknown(client_order_id));
+        }
+        // A refusal (4xx) or a rate limit is an answer that says no, so it stays itself.
+        // Anything `read` reports beyond that — a truncated body, an undecodable payload —
+        // happened after the POST was sent, so the fate is unknown.
+        Self::read(response, path)
+            .await
+            .map_err(|error| match error {
+                BrokerError::Status { .. } | BrokerError::RateLimited { .. } => error,
+                _ => order_fate_unknown(client_order_id),
+            })
     }
 
     async fn get(&self, path: &str) -> Result<serde_json::Value> {
@@ -1915,5 +1924,137 @@ mod tests {
         assert!(cut.chars().count() <= 60, "{}", cut.chars().count());
         assert!(cut.ends_with('é') || cut.ends_with('…'));
         assert_eq!(truncate("short", 64), "short");
+    }
+
+    #[tokio::test]
+    async fn an_order_post_the_broker_answers_badly_is_never_a_plain_failure() {
+        // A 5xx from an order route says the broker was unhappy, not that the order was
+        // rejected: it may have been placed. Reporting Transport invites a resend, and a
+        // resend is how one approval becomes two positions.
+        for status in [500u16, 502, 503] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/equity/orders/market"))
+                .respond_with(ResponseTemplate::new(status).set_body_string("upstream unavailable"))
+                .mount(&server)
+                .await;
+            let error = client_for(&server)
+                .place_order(&market_request(Side::Buy))
+                .await
+                .unwrap_err();
+            match error {
+                BrokerError::OrderStateUnknown {
+                    ref client_order_id,
+                } => {
+                    assert_eq!(
+                        client_order_id, "cid-1",
+                        "{status} must be reported as an order that may exist"
+                    );
+                }
+                other => panic!("expected an unknown order state for {status}, got {other:?}"),
+            }
+            assert_eq!(
+                server.received_requests().await.unwrap().len(),
+                1,
+                "{status} must never be resent"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_order_post_answered_with_nothing_readable_is_unknown_too() {
+        // The request arrived and the answer fell apart on the way back, which is the
+        // same unknown state as no answer at all — not a decode error to retry.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/equity/orders/market"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<html>gateway page</html>"))
+            .mount(&server)
+            .await;
+        let error = client_for(&server)
+            .place_order(&market_request(Side::Buy))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                BrokerError::OrderStateUnknown {
+                    ref client_order_id
+                } if client_order_id == "cid-1"
+            ),
+            "{error:?}"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_says_no_stays_itself_on_an_order_post() {
+        // 429 and 400 are the broker refusing the order, so the caller must still be able
+        // to tell a rate limit from a lost request.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/equity/orders/market"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("retry-after", "9")
+                    .set_body_string("slow down"),
+            )
+            .mount(&server)
+            .await;
+        let error = client_for(&server)
+            .place_order(&market_request(Side::Buy))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                BrokerError::RateLimited {
+                    retry_after_secs: 9
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    /// A loopback listener that reads the request and then hangs up without answering:
+    /// the bytes were written, the answer never came. wiremock cannot cut a connection,
+    /// so the test binds its own socket and points the client at it with `with_base_url`,
+    /// exactly as it points at a wiremock server. No venue host is involved.
+    fn hanging_up_listener() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+        let port = listener.local_addr().expect("bound address").port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                // Wait until the request has actually been written, so the hang-up lands
+                // mid-conversation and cannot be mistaken for a failed connect.
+                let mut buffer = [0u8; 512];
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let _ = std::io::Read::read(&mut stream, &mut buffer);
+                drop(stream);
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    #[tokio::test]
+    async fn an_order_post_whose_connection_hangs_up_is_unknown() {
+        let client = Trading212Client::paper(credentials())
+            .with_base_url(hanging_up_listener())
+            .with_account_currency("EUR");
+        let error = client
+            .place_order(&market_request(Side::Buy))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                BrokerError::OrderStateUnknown {
+                    ref client_order_id
+                } if client_order_id == "cid-1"
+            ),
+            "a POST cut off mid-conversation must not be reported as a transport failure: {error:?}"
+        );
     }
 }

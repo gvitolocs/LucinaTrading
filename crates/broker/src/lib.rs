@@ -52,6 +52,19 @@ pub enum BrokerError {
 
 pub type Result<T> = std::result::Result<T, BrokerError>;
 
+/// The error an order POST whose fate cannot be ruled out must report.
+///
+/// Only a failure to establish a connection proves the venue never saw the request. Past
+/// that point everything else — a timeout, a reset mid-body, a payload that arrives
+/// unreadable, even a 5xx — leaves an order that may well exist, and `OrderStateUnknown`
+/// is the only honest report: the caller reconciles `client_order_id` against the working
+/// orders instead of resending it or treating it as a plain transport failure.
+pub(crate) fn order_fate_unknown(client_order_id: &str) -> BrokerError {
+    BrokerError::OrderStateUnknown {
+        client_order_id: client_order_id.to_string(),
+    }
+}
+
 /// Anything the pipeline can ask of an execution venue.
 ///
 /// The three methods with a default body are the ones a venue only answers if it

@@ -42,7 +42,7 @@ use lucina_trading_core::{
     OrderStatus, OrderType, Position, Side, TimeValidity,
 };
 
-use crate::{Broker, BrokerError, LiveAuthorization, Result};
+use crate::{order_fate_unknown, Broker, BrokerError, LiveAuthorization, Result};
 
 /// The v2 REST root. Public market data needs no key; private reads and order
 /// mutations need the signed headers below.
@@ -850,14 +850,24 @@ impl BitvavoClient {
             Ok(response) => response,
             // Nothing reached the exchange, so nothing can have been placed.
             Err(error) if error.is_connect() => return Err(BrokerError::Transport(error)),
-            Err(error) if error.is_timeout() => {
-                return Err(BrokerError::OrderStateUnknown {
-                    client_order_id: client_order_id.to_string(),
-                })
-            }
-            Err(error) => return Err(BrokerError::Transport(error)),
+            // A timeout, a reset after the request was written, anything else: Bitvavo has
+            // no dedupe that survives a lost answer, so the order may exist and a resend
+            // would place a second one nobody approved.
+            Err(_) => return Err(order_fate_unknown(client_order_id)),
         };
-        Self::read(response, "/order").await
+        if response.status().is_server_error() {
+            // The exchange was unhappy after the request arrived; it may still have taken it.
+            return Err(order_fate_unknown(client_order_id));
+        }
+        // A refusal (4xx) or a rate limit is an answer that says no, so it stays itself.
+        // Anything `read` reports beyond that — a truncated body, an undecodable payload —
+        // happened after the POST was sent, so the fate is unknown.
+        Self::read(response, "/order")
+            .await
+            .map_err(|error| match error {
+                BrokerError::Status { .. } | BrokerError::RateLimited { .. } => error,
+                _ => order_fate_unknown(client_order_id),
+            })
     }
 
     /// Unsigned GET: public routes need no key, and sending one would only add a
@@ -2944,5 +2954,131 @@ mod tests {
         );
         assert_eq!(millis_to_datetime(None), None);
         assert_eq!(truncate("ééé", 3), "é…");
+    }
+
+    /// A BTC-EUR market that places, so an order POST is really reached.
+    async fn markets_for_btc(server: &MockServer, order: ResponseTemplate) {
+        Mock::given(method("GET"))
+            .and(path("/markets"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"symbol": "BTC-EUR", "tickSize": "0.01", "quantityDecimals": 5, "notionalDecimals": 2}
+            ])))
+            .mount(server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/order"))
+            .respond_with(order)
+            .mount(server)
+            .await;
+    }
+
+    /// A market order for 0.5 BTC: it carries no price, so only the POST can fail here.
+    fn market_order() -> OrderRequest {
+        OrderRequest {
+            order_type: OrderType::Market,
+            limit_price: None,
+            stop_price: None,
+            ..limit_order(Side::Buy)
+        }
+    }
+
+    #[tokio::test]
+    async fn an_order_post_the_exchange_answers_badly_is_never_a_plain_failure() {
+        // A 5xx from /order says the exchange was unhappy, not that the order was
+        // rejected. Called a transport failure it would invite a resend, and Bitvavo has
+        // no dedupe that survives a lost answer, so a resend places a second order.
+        for status in [500u16, 502, 503] {
+            let server = MockServer::start().await;
+            markets_for_btc(
+                &server,
+                ResponseTemplate::new(status).set_body_string("service unavailable"),
+            )
+            .await;
+            let error = live(&server)
+                .place_order(&market_order())
+                .await
+                .unwrap_err();
+            match error {
+                BrokerError::OrderStateUnknown {
+                    ref client_order_id,
+                } => {
+                    assert_eq!(
+                        client_order_id, "lucina-BTC-EUR-buy-20261207-1100",
+                        "{status} must be reported as an order that may exist"
+                    );
+                }
+                other => panic!("expected an unknown order state for {status}, got {other:?}"),
+            }
+            let posts = server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|request| request.method == reqwest::Method::POST)
+                .count();
+            assert_eq!(posts, 1, "{status} must never be resent");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_order_post_answered_with_nothing_readable_is_unknown_too() {
+        // The request arrived and the answer fell apart on the way back: the order may
+        // exist, so this is not a decode error the caller may act on as a refusal.
+        let server = MockServer::start().await;
+        markets_for_btc(
+            &server,
+            ResponseTemplate::new(200).set_body_string("<html>cloudflare</html>"),
+        )
+        .await;
+        let error = live(&server)
+            .place_order(&market_order())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                BrokerError::OrderStateUnknown {
+                    ref client_order_id
+                } if client_order_id == "lucina-BTC-EUR-buy-20261207-1100"
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|request| request.method == reqwest::Method::POST)
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_says_no_stays_itself_on_an_order_post() {
+        // A rate limit is the exchange answering, not a lost request: the caller has to be
+        // able to tell the two apart, and 4xx refusals keep their status detail.
+        let server = MockServer::start().await;
+        markets_for_btc(
+            &server,
+            ResponseTemplate::new(429)
+                .insert_header("Retry-After", "12")
+                .set_body_string("too many requests"),
+        )
+        .await;
+        let error = live(&server)
+            .place_order(&market_order())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                BrokerError::RateLimited {
+                    retry_after_secs: 12
+                }
+            ),
+            "{error:?}"
+        );
     }
 }
