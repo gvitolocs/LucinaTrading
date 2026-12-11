@@ -1235,7 +1235,7 @@ pub async fn confirm(
     // An approval whose code is spent, or that was never written down, would leave the
     // proposal approved with nothing able to confirm it. It is handed back instead, so
     // the owner can approve again and be issued a fresh code.
-    let Some((stored, code_expires)) = pending.filter(|(_, expires)| *expires > now) else {
+    let Some((stored, _)) = pending.filter(|(_, expires)| *expires > now) else {
         reopen(desk, id, CODE_GONE, now)?;
         return Err(DeskError::conflict(CODE_GONE));
     };
