@@ -123,7 +123,7 @@ fn help_lists_the_phase_one_surface_and_no_live_command() {
 #[test]
 fn every_subcommand_documents_its_flags() {
     let dir = tempfile::TempDir::new().unwrap();
-    let cases: [(&str, &[&str]); 10] = [
+    let cases: [(&str, &[&str]); 12] = [
         ("status", &["--policy", "--mybook", "--journal"]),
         ("ingest-csv", &["--symbol", "--input", "--mybook"]),
         ("report", &["--policy", "--mybook", "--journal"]),
@@ -163,6 +163,20 @@ fn every_subcommand_documents_its_flags() {
                 "--venue",
                 "--allow-non-loopback",
             ],
+        ),
+        (
+            "meter",
+            &[
+                "--symbol",
+                "--strategies",
+                "--fee-bps",
+                "--slippage-bps",
+                "--mybook",
+            ],
+        ),
+        (
+            "strategies",
+            &["--symbol", "--fee-bps", "--slippage-bps", "--mybook"],
         ),
     ];
     for (command, flags) in cases {
@@ -2705,5 +2719,533 @@ fn mybook_repair_reports_then_fixes_same_date_duplicates() {
         bars.iter()
             .all(|bar| bar.timestamp.format("%H:%M:%S").to_string() == "00:00:00"),
         "each day keeps its midnight bar"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// meter / strategies
+// ---------------------------------------------------------------------------
+
+/// Bars with a real daily range and a steady drift, long enough for the 200-window
+/// averages and the regime question to have anything to say.
+fn drift_csv(rows: usize, drift: f64) -> String {
+    let mut text = String::from("date,open,high,low,close,volume\n");
+    let base = chrono::NaiveDate::from_ymd_opt(2024, 1, 1).unwrap();
+    for index in 0..rows {
+        let wiggle = (index as f64 / 4.0).sin() * 2.0;
+        let close = 80.0 + drift * index as f64 + wiggle;
+        let open = close - drift;
+        text.push_str(&format!(
+            "{},{open:.2},{:.2},{:.2},{close:.2},1200000\n",
+            (base + chrono::Duration::days(index as i64)).format("%Y-%m-%d"),
+            open.max(close) + 1.0,
+            open.min(close) - 1.0,
+        ));
+    }
+    text
+}
+
+/// An archive holding one symbol's daily bars, ready for a read-only question.
+fn archive(dir: &Path, mybook: &str, symbol: &str, rows: usize, drift: f64) {
+    let csv = write(dir, &format!("{symbol}.csv"), &drift_csv(rows, drift));
+    let (_, err, ok) = stdout(
+        dir,
+        &[
+            "ingest-csv",
+            "--symbol",
+            symbol,
+            "--input",
+            &csv,
+            "--currency",
+            "EUR",
+            "--mybook",
+            mybook,
+        ],
+    );
+    assert!(ok, "{err}");
+}
+
+fn meter_json(dir: &Path, mybook: &str, symbol: &str) -> serde_json::Value {
+    let (out, err, ok) = stdout(
+        dir,
+        &["--json", "meter", "--symbol", symbol, "--mybook", mybook],
+    );
+    assert!(ok, "{err}");
+    serde_json::from_str(&out).expect("valid json")
+}
+
+#[test]
+fn the_meter_reads_a_gauge_from_archived_bars_and_writes_nothing() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mybook = dir.path().join("mybook");
+    std::fs::create_dir_all(&mybook).unwrap();
+    let mybook = mybook.to_string_lossy().into_owned();
+    archive(dir.path(), &mybook, "UPX", 300, 0.15);
+
+    let (out, err, ok) = stdout(
+        dir.path(),
+        &["meter", "--symbol", "UPX", "--mybook", &mybook],
+    );
+    assert!(ok, "{err}");
+    for section in [
+        "technical rating",
+        "strategy consensus",
+        "regime",
+        "sma(200)",
+    ] {
+        assert!(out.contains(section), "missing {section} in\n{out}");
+    }
+    assert!(
+        out.contains("A statistical reading of past prices, not advice."),
+        "{out}"
+    );
+    assert!(out.contains("read-only"), "{out}");
+    assert!(
+        out.contains("--fee-bps"),
+        "charging nothing should be said out loud:\n{out}"
+    );
+    assert!(
+        out.contains("weight 0.40"),
+        "the weights belong on the page:\n{out}"
+    );
+    assert!(
+        !dir.path().join("lucina-journal.db").exists(),
+        "the meter informs a decision, it does not record one"
+    );
+
+    let report = meter_json(dir.path(), &mybook, "UPX");
+    assert_eq!(report["command"], "meter");
+    assert_eq!(report["symbol"], "UPX");
+    assert_eq!(report["bars_available"], 300);
+    assert_eq!(
+        report["strategies_consulted"].as_array().map(Vec::len),
+        Some(6)
+    );
+    assert_eq!(
+        report["disclaimer"],
+        "A statistical reading of past prices, not advice. It cannot see news, fees or what happens next."
+    );
+    assert_eq!(report["components"].as_array().map(Vec::len), Some(3));
+    let score = report["score"].as_f64().expect("a score");
+    assert!((-1.0..=1.0).contains(&score), "score {score}");
+    let confidence = report["confidence"].as_f64().expect("a confidence");
+    assert!(
+        confidence > 0.5,
+        "300 bars should be mostly evidence: {confidence}"
+    );
+    assert!(
+        ["strong buy", "buy", "neutral", "sell", "strong sell"]
+            .contains(&report["label"].as_str().unwrap_or("")),
+        "label {:?}",
+        report["label"]
+    );
+    assert_eq!(
+        report["components"][0]["votes"].as_array().map(Vec::len),
+        Some(26)
+    );
+    let indicators: Vec<&str> = report["components"][0]["votes"]
+        .as_array()
+        .expect("votes")
+        .iter()
+        .filter_map(|vote| vote["indicator"].as_str())
+        .collect();
+    for wanted in [
+        "sma(10)",
+        "ema(200)",
+        "ichimoku(9,26,52,26)",
+        "vwma(20)",
+        "hma(9)",
+        "rsi(14)",
+        "stoch(14,3,3)",
+        "cci(20)",
+        "adx(14)",
+        "ao(5,34)",
+        "momentum(10)",
+        "macd(12,26,9)",
+        "stochrsi(14,14,3,3)",
+        "williamsR(14)",
+        "bullBear(13)",
+        "uo(7,14,28)",
+    ] {
+        assert!(indicators.contains(&wanted), "missing {wanted}");
+    }
+    assert_eq!(
+        report["components"][2]["votes"].as_array().map(Vec::len),
+        Some(2)
+    );
+    assert!(report["as_of"].as_str().is_some(), "{report}");
+}
+
+#[test]
+fn a_rising_archive_and_a_falling_one_point_the_gauge_opposite_ways() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mybook = dir.path().join("mybook");
+    std::fs::create_dir_all(&mybook).unwrap();
+    let mybook = mybook.to_string_lossy().into_owned();
+    archive(dir.path(), &mybook, "UPX", 300, 0.15);
+    archive(dir.path(), &mybook, "DOWNX", 300, -0.15);
+
+    let up = meter_json(dir.path(), &mybook, "UPX");
+    let down = meter_json(dir.path(), &mybook, "DOWNX");
+    let up_score = up["score"].as_f64().expect("a score");
+    let down_score = down["score"].as_f64().expect("a score");
+    assert!(up_score > 0.0, "a rising market read {up_score}");
+    assert!(down_score < 0.0, "a falling market read {down_score}");
+    // The same market, asked twice, answers the same way to the last bit.
+    let again = meter_json(dir.path(), &mybook, "UPX");
+    assert_eq!(up, again, "the meter is a function of its bars");
+}
+
+#[test]
+fn the_meter_admits_a_history_too_short_to_measure() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mybook = dir.path().join("mybook");
+    std::fs::create_dir_all(&mybook).unwrap();
+    let mybook = mybook.to_string_lossy().into_owned();
+    archive(dir.path(), &mybook, "NEWX", 8, 0.15);
+
+    let (out, err, ok) = stdout(
+        dir.path(),
+        &["meter", "--symbol", "NEWX", "--mybook", &mybook],
+    );
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("nothing could be measured"),
+        "eight bars should be reported as no evidence:\n{out}"
+    );
+    let report = meter_json(dir.path(), &mybook, "NEWX");
+    assert_eq!(report["score"], 0.0);
+    assert_eq!(report["label"], "neutral");
+    assert_eq!(report["confidence"], 0.0);
+}
+
+#[test]
+fn the_meter_consults_the_rules_it_is_asked_to_and_refuses_the_rest() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mybook = dir.path().join("mybook");
+    std::fs::create_dir_all(&mybook).unwrap();
+    let mybook = mybook.to_string_lossy().into_owned();
+    archive(dir.path(), &mybook, "UPX", 300, 0.15);
+
+    let (out, err, ok) = stdout(
+        dir.path(),
+        &[
+            "--json",
+            "meter",
+            "--symbol",
+            "UPX",
+            "--strategies",
+            "macd-trend,sma-cross",
+            "--fee-bps",
+            "10",
+            "--slippage-bps",
+            "5",
+            "--mybook",
+            &mybook,
+        ],
+    );
+    assert!(ok, "{err}");
+    let report: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+    assert_eq!(
+        report["strategies_consulted"],
+        serde_json::json!(["macd-trend", "sma-cross"])
+    );
+    assert_eq!(report["costs"]["fee_bps"], 10.0);
+    assert_eq!(report["costs"]["slippage_bps"], 5.0);
+    assert_eq!(
+        report["components"][1]["votes"].as_array().map(Vec::len),
+        Some(2)
+    );
+    assert!(
+        !out.contains("charge no fee"),
+        "costs were charged, so no warning is owed:\n{out}"
+    );
+
+    let (_, err, ok) = stdout(
+        dir.path(),
+        &[
+            "meter",
+            "--symbol",
+            "UPX",
+            "--strategies",
+            "gut-feeling",
+            "--mybook",
+            &mybook,
+        ],
+    );
+    assert!(!ok, "an id the registry does not hold must be refused");
+    assert!(err.contains("unknown strategy"), "{err}");
+    assert!(
+        err.contains("sma-cross"),
+        "the error should say what exists: {err}"
+    );
+
+    for (flag, value) in [("--fee-bps", "-1"), ("--slippage-bps", "-0.5")] {
+        // The `=` form, because a bare `-1` is a flag as far as the parser is concerned.
+        let cost = format!("{flag}={value}");
+        let (_, err, ok) = stdout(
+            dir.path(),
+            &["meter", "--symbol", "UPX", &cost, "--mybook", &mybook],
+        );
+        assert!(!ok, "{flag} {value} is not a cost");
+        assert!(err.contains(flag), "{err}");
+        assert!(err.contains("non-negative"), "{err}");
+    }
+
+    let (_, err, ok) = stdout(
+        dir.path(),
+        &["meter", "--symbol", "MISSING", "--mybook", &mybook],
+    );
+    assert!(!ok, "a symbol that was never ingested cannot be gauged");
+    assert!(err.contains("no archived bars"), "{err}");
+}
+
+#[test]
+fn strategies_lists_the_registry_without_promising_a_backtest() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (out, err, ok) = stdout(dir.path(), &["strategies"]);
+    assert!(ok, "{err}");
+    for id in [
+        "bnf-baseline",
+        "bnf-crypto",
+        "sma-cross",
+        "rsi2-reversion",
+        "donchian",
+        "macd-trend",
+    ] {
+        assert!(out.contains(id), "missing {id} in\n{out}");
+    }
+    assert!(out.contains("selectable rules"), "{out}");
+    assert!(out.contains("--symbol"), "{out}");
+    assert!(out.contains("read-only"), "{out}");
+
+    let (out, err, ok) = stdout(dir.path(), &["--json", "strategies"]);
+    assert!(ok, "{err}");
+    let report: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+    assert_eq!(report["command"], "strategies");
+    assert_eq!(report["count"], 6);
+    assert_eq!(report["ids"].as_array().map(Vec::len), Some(6));
+    let rules = report["rules"].as_array().expect("rules");
+    assert_eq!(rules.len(), 6);
+    for rule in rules {
+        assert!(rule["id"].is_string(), "{rule}");
+        assert!(rule["name"].is_string(), "{rule}");
+        assert!(rule["description"].is_string(), "{rule}");
+        assert!(rule["params"].is_object(), "{rule}");
+        assert!(
+            rule.get("total_return").is_none(),
+            "no symbol was given, so no backtest is invented: {rule}"
+        );
+    }
+}
+
+#[test]
+fn strategies_backtests_every_rule_on_archived_bars() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mybook = dir.path().join("mybook");
+    std::fs::create_dir_all(&mybook).unwrap();
+    let mybook = mybook.to_string_lossy().into_owned();
+    archive(dir.path(), &mybook, "UPX", 300, 0.15);
+
+    let (out, err, ok) = stdout(
+        dir.path(),
+        &[
+            "strategies",
+            "--symbol",
+            "UPX",
+            "--fee-bps",
+            "10",
+            "--slippage-bps",
+            "5",
+            "--mybook",
+            &mybook,
+        ],
+    );
+    assert!(ok, "{err}");
+    assert!(out.contains("rules over 300 bars"), "{out}");
+    assert!(out.contains("fee 10.0 bps"), "{out}");
+    for column in ["return", "maxDD", "Sharpe", "trades", "edge"] {
+        assert!(out.contains(column), "missing {column} in\n{out}");
+    }
+    assert!(out.contains("read-only"), "{out}");
+
+    let (out, err, ok) = stdout(
+        dir.path(),
+        &[
+            "--json",
+            "strategies",
+            "--symbol",
+            "UPX",
+            "--fee-bps",
+            "10",
+            "--slippage-bps",
+            "5",
+            "--mybook",
+            &mybook,
+        ],
+    );
+    assert!(ok, "{err}");
+    let report: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+    assert_eq!(report["symbol"], "UPX");
+    assert_eq!(report["bars_available"], 300);
+    assert_eq!(report["costs"]["fee_bps"], 10.0);
+    let rules = report["rules"].as_array().expect("rules");
+    assert_eq!(rules.len(), 6);
+    for rule in rules {
+        for key in ["total_return", "max_drawdown", "sharpe", "periods_per_year"] {
+            let value = rule[key]
+                .as_f64()
+                .unwrap_or_else(|| panic!("{key} missing from {rule}"));
+            assert!(value.is_finite(), "{key} {value} is not a number");
+        }
+        assert!(rule["max_drawdown"].as_f64().unwrap() >= 0.0, "{rule}");
+        let trades = rule["trades"].as_u64().expect("trades");
+        assert!(trades <= 300, "{trades} trades in 300 bars?");
+        assert!(
+            ["enter", "hold", "stay out"].contains(&rule["last_signal"].as_str().unwrap_or("")),
+            "stance {:?}",
+            rule["last_signal"]
+        );
+        let judged = rule["edge"].is_string();
+        let explained = rule["edge_unavailable"].is_string();
+        assert!(
+            judged != explained,
+            "exactly one of the two must speak: {rule}"
+        );
+    }
+
+    let (_, err, ok) = stdout(
+        dir.path(),
+        &["strategies", "--symbol", "MISSING", "--mybook", &mybook],
+    );
+    assert!(!ok, "a symbol with no archive has no backtest to show");
+    assert!(err.contains("no archived bars"), "{err}");
+}
+
+#[test]
+fn the_new_subcommands_document_their_own_flags() {
+    let dir = tempfile::TempDir::new().unwrap();
+    for (command, flags) in [
+        (
+            "meter",
+            [
+                "--symbol",
+                "--strategies",
+                "--fee-bps",
+                "--slippage-bps",
+                "--mybook",
+            ]
+            .to_vec(),
+        ),
+        (
+            "strategies",
+            ["--symbol", "--fee-bps", "--slippage-bps", "--mybook"].to_vec(),
+        ),
+    ] {
+        let (out, err, ok) = stdout(dir.path(), &[command, "--help"]);
+        assert!(ok, "{err}");
+        for flag in flags {
+            assert!(out.contains(flag), "{command} --help omits {flag}:\n{out}");
+        }
+        assert!(
+            out.contains("--json"),
+            "{command} --help omits --json:\n{out}"
+        );
+    }
+    let (out, err, ok) = stdout(dir.path(), &["--help"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("meter"), "{out}");
+    assert!(out.contains("strategies"), "{out}");
+}
+
+#[test]
+fn omitting_the_cost_flags_charges_the_costs_a_venue_actually_asks_for() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mybook = dir.path().join("mybook");
+    std::fs::create_dir_all(&mybook).unwrap();
+    let mybook = mybook.to_string_lossy().into_owned();
+    archive(dir.path(), &mybook, "UPX", 300, 0.15);
+
+    let (out, err, ok) = stdout(
+        dir.path(),
+        &["meter", "--symbol", "UPX", "--mybook", &mybook],
+    );
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("fee 25.0 bps and slippage 5.0 bps"),
+        "the meter has to say what it charged:\n{out}"
+    );
+    assert!(
+        !out.contains("charge no fee"),
+        "the default is not free, so no warning is owed:\n{out}"
+    );
+
+    let (out, err, ok) = stdout(
+        dir.path(),
+        &["--json", "meter", "--symbol", "UPX", "--mybook", &mybook],
+    );
+    assert!(ok, "{err}");
+    let report: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+    assert_eq!(report["costs"]["fee_bps"], 25.0);
+    assert_eq!(report["costs"]["slippage_bps"], 5.0);
+
+    let (out, err, ok) = stdout(
+        dir.path(),
+        &["strategies", "--symbol", "UPX", "--mybook", &mybook],
+    );
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("fee 25.0 bps, slippage 5.0 bps"),
+        "a listing with a symbol backtests, so it names its costs:\n{out}"
+    );
+}
+
+#[test]
+fn a_frictionless_market_is_still_available_to_anyone_who_asks_for_one() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mybook = dir.path().join("mybook");
+    std::fs::create_dir_all(&mybook).unwrap();
+    let mybook = mybook.to_string_lossy().into_owned();
+    archive(dir.path(), &mybook, "UPX", 300, 0.15);
+
+    let (out, err, ok) = stdout(
+        dir.path(),
+        &[
+            "meter",
+            "--symbol",
+            "UPX",
+            "--mybook",
+            &mybook,
+            "--fee-bps",
+            "0",
+            "--slippage-bps",
+            "0",
+        ],
+    );
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("fee 0.0 bps and slippage 0.0 bps"),
+        "an override has to be visible on the page:\n{out}"
+    );
+    assert!(
+        out.contains("charge no fee"),
+        "a free market is a favour the meter granted, and it should say so:\n{out}"
+    );
+
+    let read = |extra: &[&str]| -> serde_json::Value {
+        let mut args = vec!["--json", "meter", "--symbol", "UPX", "--mybook", &mybook];
+        args.extend_from_slice(extra);
+        let (out, err, ok) = stdout(dir.path(), &args);
+        assert!(ok, "{err}");
+        serde_json::from_str(&out).expect("valid json")
+    };
+    let priced = read(&[]);
+    let free = read(&["--fee-bps", "0", "--slippage-bps", "0"]);
+    assert_eq!(free["costs"]["fee_bps"], 0.0);
+    assert_eq!(free["costs"]["slippage_bps"], 0.0);
+    assert_ne!(
+        priced["components"][1]["votes"].to_string(),
+        free["components"][1]["votes"].to_string(),
+        "the returns a rule votes on must be the returns after the costs it was charged"
     );
 }
