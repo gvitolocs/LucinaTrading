@@ -29,11 +29,11 @@ timeout (`REQUEST_TIMEOUT`, `mod.rs:65`).
 
 The proposer's timer (`mod.rs:559`) wakes every 15 minutes (`REFRESH_EVERY`), lets the
 expired proposals go, and — only once per new daily bar — refreshes each watchlist item's
-bars through the venue ingest paths and reads the meter (`proposals.rs:428`,
-`proposals.rs:512`). `POST /api/proposals/refresh` runs the same pass on demand. Expiry is
+bars through the venue ingest paths and reads the meter (`proposals.rs:430`,
+`proposals.rs:514`). `POST /api/proposals/refresh` runs the same pass on demand. Expiry is
 also closed whenever proposals are listed, so a stale proposal never reads as open.
 
-Placements are serialised by a per-process mutex (`proposals.rs:1208`): two confirmations
+Placements are serialised by a per-process mutex (`proposals.rs:1210`): two confirmations
 arriving together cannot become two orders.
 
 Proposals, approvals, confirm codes, placements and the watchlist are journalled beside the
@@ -46,7 +46,7 @@ Only two things do, and nothing else does:
 
 | Condition | Proposal |
 | --- | --- |
-| meter score ≥ +0.5 (`BUY_SCORE`, `proposals.rs:46`) and nothing held | a buy |
+| meter score ≥ +0.5 (`BUY_SCORE`, `proposals.rs:48`) and nothing held | a buy |
 | holding, and either the hold check says exit or stop, or the meter is ≤ −0.5 (`SELL_SCORE`) | a sell of the whole holding |
 
 Sizes are the policy's, not the desk's: a buy is `min(maximum_position_size, 10% of
@@ -84,17 +84,17 @@ The rules the path holds to:
 
 | Rule | Where |
 | --- | --- |
-| the code is stored only as a salted SHA-256 digest, never plain | `proposals.rs:1181`, `code_hash` at `proposals.rs:1398` |
+| the code is stored only as a salted SHA-256 digest, never plain | `proposals.rs:1183`, `code_hash` at `proposals.rs:1400` |
 | codes and the plugin token are compared in constant time, lengths included | `constant_time_eq`, `mod.rs:165` |
-| the proposal is marked `sending` and its code spent in one journal step *before* the order is sent, so a crash in between cannot leave it `approved` and confirmable a second time | `confirm`, `proposals.rs:1280` |
-| a `sending` proposal is refused by confirm, by approve and by reject, and no expiry path touches it | `reject` at `proposals.rs:1332`, `expire` at `proposals.rs:1355`, `mark_expired` at `journal.rs:1138` |
-| a second confirm sends nothing | `proposals.rs:1211` |
-| a wrong or expired code sends nothing | `proposals.rs:1238`, `proposals.rs:1246` |
-| `place_order` is called once; `OrderStateUnknown` becomes `unknown` and is never retried | `proposals.rs:1293` |
-| at most 10 placed orders per UTC day, then `409` (`MAX_PLACED_PER_UTC_DAY`) | `proposals.rs:1265` |
-| three wrong codes spend the approval: it is cleared and the proposal goes back to `open` with the error "three wrong codes: approve again" (`MAX_WRONG_CODES`, `WRONG_CODES_SPENT`) | `proposals.rs:1258`, `note_wrong_code` |
-| a confirm that finds the code spent, or never written down, hands the proposal back to `open` with "the confirm code expired: approve again" instead of stranding it approved (`CODE_GONE`) | `proposals.rs:1238`, `reopen` at `proposals.rs:1378` |
-| `approve` also accepts a proposal already `approved` whose code is spent or missing, and replaces that row rather than issuing a second live code — one `approvals` row per proposal id | `approve` at `proposals.rs:1088` |
+| the proposal is marked `sending` and its code spent in one journal step *before* the order is sent, so a crash in between cannot leave it `approved` and confirmable a second time | `confirm`, `proposals.rs:1282` |
+| a `sending` proposal is refused by confirm, by approve and by reject, and no expiry path touches it | `reject` at `proposals.rs:1334`, `expire` at `proposals.rs:1357`, `mark_expired` at `journal.rs:1138` |
+| a second confirm sends nothing | `proposals.rs:1213` |
+| a wrong or expired code sends nothing | `proposals.rs:1240`, `proposals.rs:1248` |
+| `place_order` is called once; `OrderStateUnknown` becomes `unknown` and is never retried | `proposals.rs:1295` |
+| at most 10 placed orders per UTC day, then `409` (`MAX_PLACED_PER_UTC_DAY`) | `proposals.rs:1267` |
+| three wrong codes spend the approval: it is cleared and the proposal goes back to `open` with the error "three wrong codes: approve again" (`MAX_WRONG_CODES`, `WRONG_CODES_SPENT`) | `proposals.rs:1260`, `note_wrong_code` |
+| a confirm that finds the code spent, or never written down, hands the proposal back to `open` with "the confirm code expired: approve again" instead of stranding it approved (`CODE_GONE`) | `proposals.rs:1240`, `reopen` at `proposals.rs:1380` |
+| `approve` also accepts a proposal already `approved` whose code is spent or missing, and replaces that row rather than issuing a second live code — one `approvals` row per proposal id | `approve` at `proposals.rs:1090` |
 
 ## How live is switched on
 
