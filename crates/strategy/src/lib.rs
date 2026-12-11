@@ -2,6 +2,7 @@
 
 pub mod backtest;
 pub mod bnf;
+pub mod indicators;
 
 pub use backtest::{
     buy_and_hold, copenhagen_day, max_drawdown, periods_per_year_of, run, sharpe_ratio,
