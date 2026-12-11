@@ -77,6 +77,14 @@ impl fmt::Display for Side {
 pub enum OrderType {
     Limit,
     Market,
+    /// Becomes a market order once `stop_price` is reached.
+    Stop,
+    /// Becomes a limit order at `limit_price` once `stop_price` is reached.
+    StopLimit,
+    /// Becomes a market order once `stop_price` is reached, to close a gain.
+    TakeProfit,
+    /// Becomes a limit order at `limit_price` once `stop_price` is reached.
+    TakeProfitLimit,
 }
 
 impl OrderType {
@@ -84,6 +92,10 @@ impl OrderType {
         match self {
             OrderType::Limit => "limit",
             OrderType::Market => "market",
+            OrderType::Stop => "stop",
+            OrderType::StopLimit => "stop_limit",
+            OrderType::TakeProfit => "take_profit",
+            OrderType::TakeProfitLimit => "take_profit_limit",
         }
     }
 }
@@ -128,6 +140,15 @@ pub struct OrderRequest {
     /// Number of instruments, always positive; direction comes from `side`.
     pub quantity: f64,
     pub limit_price: Option<f64>,
+    /// Price at which a stop or take-profit order becomes live.
+    #[serde(default)]
+    pub stop_price: Option<f64>,
+    /// Quote currency to spend (buy) or receive (sell) instead of a quantity.
+    #[serde(default)]
+    pub amount_quote: Option<f64>,
+    /// Refuse a fill that would cross the book immediately.
+    #[serde(default)]
+    pub post_only: bool,
     pub time_validity: TimeValidity,
     /// Instrument listing currency, e.g. `EUR` for `VWCEd_EQ`.
     pub currency: String,
@@ -154,6 +175,9 @@ impl OrderRequest {
             order_type: OrderType::Limit,
             quantity,
             limit_price: Some(limit_price),
+            stop_price: None,
+            amount_quote: None,
+            post_only: false,
             time_validity,
             currency: currency.into(),
             created_at,
@@ -170,41 +194,106 @@ impl OrderRequest {
         self.limit_price.map(|price| self.quantity * price)
     }
 
-    /// Structural validity, independent of any policy or market state.
-    pub fn validate(&self) -> Result<(), String> {
+    /// Structural validity, independent of any policy or market state. Every
+    /// problem is reported, so a refusal names all of them at once.
+    ///
+    /// A price the chosen order type has no field for is a refusal rather than a
+    /// silent drop: no venue accepts one, and an order that arrives with less than
+    /// the caller asked for is the kind of surprise this type exists to prevent.
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut errors: Vec<String> = Vec::new();
+
         if self.symbol.trim().is_empty() {
-            return Err("order symbol is empty".to_string());
+            errors.push("order symbol is empty".to_string());
         }
         if self.client_order_id.trim().is_empty() {
-            return Err("order client_order_id is empty".to_string());
+            errors.push("order client_order_id is empty".to_string());
         }
         if !is_currency_code(&self.currency) {
-            return Err(format!(
+            errors.push(format!(
                 "order currency '{}' is not a 3 letter code",
                 self.currency
             ));
         }
-        if !self.quantity.is_finite() || self.quantity <= 0.0 {
-            return Err(format!(
-                "order quantity must be a positive finite number, got {}",
-                self.quantity
-            ));
-        }
-        match self.order_type {
-            OrderType::Limit => match self.limit_price {
-                Some(price) if price.is_finite() && price > 0.0 => {}
-                Some(price) => {
-                    return Err(format!(
-                        "limit price must be a positive finite number, got {price}"
-                    ))
-                }
-                None => return Err("limit orders require a limit price".to_string()),
-            },
-            OrderType::Market => {
-                return Err("market orders are not permitted in phase 1".to_string());
+
+        let has_quantity = self.quantity.is_finite() && self.quantity > 0.0;
+        let has_quote = self.amount_quote.is_some();
+        if let Some(amount) = self.amount_quote {
+            if !amount.is_finite() || amount <= 0.0 {
+                errors.push(format!(
+                    "amount_quote must be a positive finite number, got {amount}"
+                ));
             }
         }
-        Ok(())
+        if has_quantity == has_quote {
+            errors.push(if has_quote {
+                format!(
+                    "an order sizes itself with quantity or amount_quote, never both: got quantity {}, amount_quote {:?}",
+                    self.quantity, self.amount_quote
+                )
+            } else {
+                format!(
+                    "order quantity must be a positive finite number, got {}",
+                    self.quantity
+                )
+            });
+        }
+
+        let order = self.order_type.as_str();
+        let limit = self.limit_price;
+        let stop = self.stop_price;
+        match self.order_type {
+            OrderType::Limit => {
+                Self::require_price(&mut errors, "limit", limit);
+                Self::forbid_price(&mut errors, order, "stop", stop);
+            }
+            OrderType::Market => {
+                Self::forbid_price(&mut errors, order, "limit", limit);
+                Self::forbid_price(&mut errors, order, "stop", stop);
+            }
+            OrderType::Stop | OrderType::TakeProfit => {
+                Self::require_price(&mut errors, "stop", stop);
+                Self::forbid_price(&mut errors, order, "limit", limit);
+            }
+            OrderType::StopLimit | OrderType::TakeProfitLimit => {
+                Self::require_price(&mut errors, "stop", stop);
+                Self::require_price(&mut errors, "limit", limit);
+            }
+        }
+        if has_quote && self.order_type != OrderType::Market {
+            errors.push(format!(
+                "amount_quote sizes a market order, not a {order} one"
+            ));
+        }
+        if self.post_only && self.order_type != OrderType::Limit {
+            errors.push(format!(
+                "post_only is only meaningful for a limit order, not a {order} one"
+            ));
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+
+    fn require_price(errors: &mut Vec<String>, name: &str, price: Option<f64>) {
+        match price {
+            Some(price) if price.is_finite() && price > 0.0 => {}
+            Some(price) => errors.push(format!(
+                "{name} price must be a positive finite number, got {price}"
+            )),
+            None => errors.push(format!("{name} orders require a {name} price")),
+        }
+    }
+
+    fn forbid_price(errors: &mut Vec<String>, order: &str, name: &str, price: Option<f64>) {
+        if let Some(price) = price {
+            errors.push(format!(
+                "a {order} order has no {name} price, but {price} was given"
+            ));
+        }
     }
 }
 
@@ -790,6 +879,224 @@ mod tests {
         }
         .validate()
         .is_err());
+    }
+
+    /// A request with only the prices its order type can carry.
+    fn ticket(order_type: OrderType) -> OrderRequest {
+        OrderRequest {
+            client_order_id: "cid-1".to_string(),
+            symbol: "BTC-EUR".to_string(),
+            side: Side::Buy,
+            order_type,
+            quantity: 1.0,
+            limit_price: None,
+            stop_price: None,
+            amount_quote: None,
+            post_only: false,
+            time_validity: TimeValidity::Gtc,
+            currency: "EUR".to_string(),
+            created_at: ts(),
+        }
+    }
+
+    #[test]
+    fn every_order_type_names_the_prices_it_needs() {
+        assert_eq!(OrderType::Stop.as_str(), "stop");
+        assert_eq!(OrderType::StopLimit.as_str(), "stop_limit");
+        assert_eq!(OrderType::TakeProfit.as_str(), "take_profit");
+        assert_eq!(OrderType::TakeProfitLimit.as_str(), "take_profit_limit");
+        assert_eq!(
+            serde_json::to_string(&OrderType::TakeProfitLimit).unwrap(),
+            "\"take_profit_limit\""
+        );
+
+        assert_eq!(ticket(OrderType::Market).validate(), Ok(()));
+        assert_eq!(
+            OrderRequest {
+                stop_price: Some(9.0),
+                ..ticket(OrderType::Stop)
+            }
+            .validate(),
+            Ok(())
+        );
+        assert_eq!(
+            OrderRequest {
+                stop_price: Some(9.0),
+                limit_price: Some(8.5),
+                ..ticket(OrderType::StopLimit)
+            }
+            .validate(),
+            Ok(())
+        );
+        assert_eq!(
+            OrderRequest {
+                stop_price: Some(12.0),
+                ..ticket(OrderType::TakeProfit)
+            }
+            .validate(),
+            Ok(())
+        );
+        assert_eq!(
+            OrderRequest {
+                stop_price: Some(12.0),
+                limit_price: Some(12.5),
+                ..ticket(OrderType::TakeProfitLimit)
+            }
+            .validate(),
+            Ok(())
+        );
+
+        // A trigger order without its trigger, and a limit without its price.
+        for order_type in [
+            OrderType::Stop,
+            OrderType::StopLimit,
+            OrderType::TakeProfit,
+            OrderType::TakeProfitLimit,
+        ] {
+            let mut errors = ticket(order_type).validate().unwrap_err();
+            assert!(
+                errors.iter().any(|error| error.starts_with("stop orders")),
+                "{order_type}: {errors:?}"
+            );
+            errors = OrderRequest {
+                stop_price: Some(0.0),
+                ..ticket(order_type)
+            }
+            .validate()
+            .unwrap_err();
+            assert!(
+                errors.iter().any(|error| error.contains("stop price")),
+                "{order_type}: {errors:?}"
+            );
+        }
+        assert!(ticket(OrderType::Limit)
+            .validate()
+            .unwrap_err()
+            .iter()
+            .any(|error| error == "limit orders require a limit price"));
+
+        // A price no venue could take for that type is a refusal, not a drop.
+        for (order_type, limit_price, stop_price) in [
+            (OrderType::Market, Some(9.0), None),
+            (OrderType::Market, None, Some(9.0)),
+            (OrderType::Stop, Some(9.0), Some(8.0)),
+            (OrderType::Limit, Some(9.0), Some(8.0)),
+        ] {
+            let errors = OrderRequest {
+                limit_price,
+                stop_price,
+                ..ticket(order_type)
+            }
+            .validate()
+            .unwrap_err();
+            assert!(
+                errors.iter().any(|error| error.contains("has no")),
+                "{order_type}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_order_is_sized_by_quantity_or_by_quote_amount() {
+        assert_eq!(
+            OrderRequest {
+                quantity: 0.0,
+                amount_quote: Some(250.0),
+                ..ticket(OrderType::Market)
+            }
+            .validate(),
+            Ok(())
+        );
+        for (label, request) in [
+            (
+                "both",
+                OrderRequest {
+                    amount_quote: Some(250.0),
+                    ..ticket(OrderType::Market)
+                },
+            ),
+            (
+                "neither",
+                OrderRequest {
+                    quantity: 0.0,
+                    ..ticket(OrderType::Market)
+                },
+            ),
+            (
+                "zero quote",
+                OrderRequest {
+                    quantity: 0.0,
+                    amount_quote: Some(0.0),
+                    ..ticket(OrderType::Market)
+                },
+            ),
+            (
+                "infinite quote",
+                OrderRequest {
+                    quantity: 0.0,
+                    amount_quote: Some(f64::INFINITY),
+                    ..ticket(OrderType::Market)
+                },
+            ),
+            (
+                "quote on a limit",
+                OrderRequest {
+                    quantity: 0.0,
+                    amount_quote: Some(250.0),
+                    limit_price: Some(9.0),
+                    ..ticket(OrderType::Limit)
+                },
+            ),
+        ] {
+            assert!(request.validate().is_err(), "{label} must be refused");
+        }
+    }
+
+    #[test]
+    fn post_only_belongs_to_a_resting_limit_only() {
+        assert_eq!(
+            OrderRequest {
+                post_only: true,
+                limit_price: Some(9.0),
+                ..ticket(OrderType::Limit)
+            }
+            .validate(),
+            Ok(())
+        );
+        for order_type in [OrderType::Market, OrderType::Stop] {
+            let request = OrderRequest {
+                post_only: true,
+                stop_price: (order_type == OrderType::Stop).then_some(9.0),
+                ..ticket(order_type)
+            };
+            assert!(request.validate().is_err(), "{order_type}");
+        }
+    }
+
+    #[test]
+    fn validation_reports_every_problem_at_once() {
+        let errors = OrderRequest {
+            client_order_id: String::new(),
+            symbol: " ".to_string(),
+            currency: "EUR".repeat(4),
+            quantity: -1.0,
+            ..ticket(OrderType::Stop)
+        }
+        .validate()
+        .expect_err("nothing about this order is usable");
+        assert_eq!(errors.len(), 5, "{errors:?}");
+    }
+
+    #[test]
+    fn an_old_order_request_still_deserializes() {
+        let legacy = r#"{"client_order_id":"cid-1","symbol":"BTC-EUR","side":"buy",
+            "order_type":"limit","quantity":1.0,"limit_price":9.0,"time_validity":"gtc",
+            "currency":"EUR","created_at":"2026-01-15T10:00:00Z"}"#;
+        let parsed: OrderRequest = serde_json::from_str(legacy).expect("phase 1 payload");
+        assert_eq!(parsed.stop_price, None);
+        assert_eq!(parsed.amount_quote, None);
+        assert!(!parsed.post_only);
+        assert_eq!(parsed.validate(), Ok(()));
     }
 
     #[test]

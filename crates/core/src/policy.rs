@@ -379,8 +379,11 @@ impl RiskEngine {
             ));
         }
 
-        if let Err(detail) = req.validate() {
-            reasons.push(RejectionReason::new(RejectionCode::InvalidOrder, detail));
+        if let Err(details) = req.validate() {
+            reasons.push(RejectionReason::new(
+                RejectionCode::InvalidOrder,
+                details.join("; "),
+            ));
         }
 
         if ctx.symbol.trim() != req.symbol.trim() {
@@ -611,6 +614,9 @@ mod tests {
             order_type: OrderType::Limit,
             quantity,
             limit_price: Some(price),
+            stop_price: None,
+            amount_quote: None,
+            post_only: false,
             time_validity: TimeValidity::Day,
             currency: "EUR".to_string(),
             created_at: now(),
