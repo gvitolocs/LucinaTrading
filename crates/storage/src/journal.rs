@@ -143,6 +143,54 @@ CREATE TABLE IF NOT EXISTS reconciliations (
     remote_count INTEGER NOT NULL,
     report       TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS proposals (
+    id                  TEXT PRIMARY KEY,
+    created_at          TEXT NOT NULL,
+    updated_at          TEXT NOT NULL,
+    expires_at          TEXT NOT NULL,
+    status              TEXT NOT NULL,
+    symbol              TEXT NOT NULL,
+    venue               TEXT NOT NULL,
+    side                TEXT NOT NULL,
+    order_type          TEXT NOT NULL,
+    quantity            REAL,
+    amount_quote        REAL,
+    limit_price         REAL,
+    stop_price          REAL,
+    estimated_value_eur REAL NOT NULL,
+    rationale           TEXT NOT NULL,
+    meter_score         REAL NOT NULL,
+    meter_label         TEXT NOT NULL,
+    strategies          TEXT NOT NULL,
+    risk_decision       TEXT NOT NULL,
+    risk_reasons        TEXT NOT NULL,
+    order_status        TEXT,
+    error               TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_proposals_status ON proposals (status);
+CREATE INDEX IF NOT EXISTS idx_proposals_symbol ON proposals (symbol);
+
+CREATE TABLE IF NOT EXISTS approvals (
+    proposal_id TEXT PRIMARY KEY,
+    code_hash   TEXT NOT NULL,
+    expires_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS placements (
+    proposal_id TEXT PRIMARY KEY,
+    placed_at   TEXT NOT NULL,
+    outcome     TEXT NOT NULL,
+    order_status TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_placements_day ON placements (placed_at);
+
+CREATE TABLE IF NOT EXISTS watchlist (
+    position   INTEGER PRIMARY KEY,
+    symbol     TEXT NOT NULL UNIQUE,
+    venue      TEXT NOT NULL,
+    strategies TEXT NOT NULL
+);
 "#;
 
 /// Row counts plus integrity state, used by `lucina-trading status`.
@@ -203,6 +251,59 @@ pub struct JournaledOrder {
 pub struct JournaledRejection {
     pub candidate: TradeCandidate,
     pub reasons: Vec<RejectionReason>,
+}
+
+/// One watchlist row: an instrument, the venue it is traded on, and the rule ids
+/// whose consensus the meter counts for it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WatchlistItem {
+    pub symbol: String,
+    pub venue: String,
+    pub strategies: Vec<String>,
+}
+
+/// One desk proposal, as the journal holds it.
+///
+/// The lists and the order are stored as JSON text, the same way `rejected_candidates`
+/// stores its reasons and `reconciliations` stores its report, so a proposal keeps the
+/// whole rationale the owner approved and nothing has to be reconstructed from prose.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeskProposal {
+    pub id: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    /// `open`, `approved`, `placed`, `rejected`, `expired`, `failed` or `unknown`.
+    pub status: String,
+    pub symbol: String,
+    pub venue: String,
+    pub side: String,
+    pub order_type: String,
+    pub quantity: Option<f64>,
+    pub amount_quote: Option<f64>,
+    pub limit_price: Option<f64>,
+    pub stop_price: Option<f64>,
+    pub estimated_value_eur: f64,
+    pub rationale: Vec<String>,
+    pub meter_score: f64,
+    pub meter_label: String,
+    pub strategies: Vec<String>,
+    /// `accept` or `reject`.
+    pub risk_decision: String,
+    pub risk_reasons: Vec<String>,
+    /// The venue's answer once an order was sent, `None` until then.
+    pub order: Option<OrderStatus>,
+    pub error: Option<String>,
+}
+
+/// One recorded placement attempt: the order the desk sent, when, and how it ended.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeskPlacement {
+    pub proposal_id: String,
+    pub placed_at: DateTime<Utc>,
+    /// `placed`, `failed` or `unknown`.
+    pub outcome: String,
+    pub order: Option<OrderStatus>,
 }
 
 /// Local SQLite execution journal.
@@ -919,6 +1020,353 @@ impl Journal {
             self.count("rejected_candidates")?,
         ))
     }
+
+    /// Write one desk proposal, replacing the row of the same id.
+    ///
+    /// A proposal is updated in place — open, then approved, then placed — so the
+    /// journal keeps one row per idea rather than a history of its states.
+    pub fn save_proposal(&self, proposal: &DeskProposal) -> Result<()> {
+        self.connection.execute(
+            "INSERT INTO proposals (
+                 id, created_at, updated_at, expires_at, status, symbol, venue, side,
+                 order_type, quantity, amount_quote, limit_price, stop_price,
+                 estimated_value_eur, rationale, meter_score, meter_label, strategies,
+                 risk_decision, risk_reasons, order_status, error
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)
+             ON CONFLICT(id) DO UPDATE SET
+                 updated_at = excluded.updated_at,
+                 expires_at = excluded.expires_at,
+                 status = excluded.status,
+                 quantity = excluded.quantity,
+                 amount_quote = excluded.amount_quote,
+                 limit_price = excluded.limit_price,
+                 stop_price = excluded.stop_price,
+                 rationale = excluded.rationale,
+                 meter_score = excluded.meter_score,
+                 meter_label = excluded.meter_label,
+                 strategies = excluded.strategies,
+                 risk_decision = excluded.risk_decision,
+                 risk_reasons = excluded.risk_reasons,
+                 order_status = excluded.order_status,
+                 error = excluded.error",
+            params![
+                proposal.id,
+                Self::text(proposal.created_at),
+                Self::text(proposal.updated_at),
+                Self::text(proposal.expires_at),
+                proposal.status,
+                proposal.symbol,
+                proposal.venue,
+                proposal.side,
+                proposal.order_type,
+                proposal.quantity,
+                proposal.amount_quote,
+                proposal.limit_price,
+                proposal.stop_price,
+                proposal.estimated_value_eur,
+                serde_json::to_string(&proposal.rationale)?,
+                proposal.meter_score,
+                proposal.meter_label,
+                serde_json::to_string(&proposal.strategies)?,
+                proposal.risk_decision,
+                serde_json::to_string(&proposal.risk_reasons)?,
+                proposal.order.as_ref().map(serde_json::to_string).transpose()?,
+                proposal.error,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_proposal(&self, id: &str) -> Result<Option<DeskProposal>> {
+        let mut statement = self.connection.prepare(PROPOSAL_COLUMNS_BY_ID)?;
+        let raw = statement
+            .query_map(params![id], |row| proposal_raw(row))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut proposals = raw
+            .into_iter()
+            .map(proposal_built)
+            .collect::<Result<Vec<_>>>()?;
+        Ok(proposals.pop())
+    }
+
+    /// Proposals newest first, optionally narrowed to one status.
+    pub fn load_proposals(&self, status: Option<&str>, limit: usize) -> Result<Vec<DeskProposal>> {
+        let sql = if status.is_some() {
+            PROPOSAL_COLUMNS_FILTERED
+        } else {
+            PROPOSAL_COLUMNS
+        };
+        let mut statement = self.connection.prepare(sql)?;
+        let raw = if let Some(status) = status {
+            statement
+                .query_map(params![status, limit as i64], |row| proposal_raw(row))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            statement
+                .query_map(params![limit as i64], |row| proposal_raw(row))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        raw.into_iter().map(proposal_built).collect()
+    }
+
+    /// Close every open proposal whose window has passed, and say how many.
+    ///
+    /// Expiry is a property of time, not of a request: a proposal nobody confirms
+    /// must not stay confirmable forever, so every reader pays for the sweep rather
+    /// than the desk keeping a timer that could be missed.
+    pub fn mark_expired(&self, now: DateTime<Utc>) -> Result<usize> {
+        let changed = self.connection.execute(
+            "UPDATE proposals SET status = 'expired', updated_at = ?1
+             WHERE status = 'open' AND expires_at <= ?1",
+            params![Self::text(now)],
+        )?;
+        Ok(changed)
+    }
+
+    /// Store the hash of a confirm code. The code itself is never written down: a
+    /// journal is a readable file, and a live order sits behind this row.
+    pub fn save_approval(
+        &self,
+        proposal_id: &str,
+        code_hash: &str,
+        expires_at: DateTime<Utc>,
+    ) -> Result<()> {
+        self.connection.execute(
+            "INSERT INTO approvals (proposal_id, code_hash, expires_at) VALUES (?1,?2,?3)
+             ON CONFLICT(proposal_id) DO UPDATE SET code_hash = excluded.code_hash,
+                 expires_at = excluded.expires_at",
+            params![proposal_id, code_hash, Self::text(expires_at)],
+        )?;
+        Ok(())
+    }
+
+    /// The stored hash and its expiry for one proposal, if an approval is pending.
+    pub fn load_approval(&self, proposal_id: &str) -> Result<Option<(String, DateTime<Utc>)>> {
+        let stored: Option<(String, String)> = self
+            .connection
+            .prepare("SELECT code_hash, expires_at FROM approvals WHERE proposal_id = ?1")?
+            .query_map(params![proposal_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .next()
+            .transpose()?;
+        match stored {
+            Some((hash, expires)) => Ok(Some((hash, Self::parse(&expires)?))),
+            None => Ok(None),
+        }
+    }
+
+    pub fn clear_approval(&self, proposal_id: &str) -> Result<()> {
+        self.connection.execute(
+            "DELETE FROM approvals WHERE proposal_id = ?1",
+            params![proposal_id],
+        )?;
+        Ok(())
+    }
+
+    /// Record one placement attempt and its outcome.
+    pub fn record_placement(&self, placement: &DeskPlacement) -> Result<()> {
+        self.connection.execute(
+            "INSERT INTO placements (proposal_id, placed_at, outcome, order_status)
+             VALUES (?1,?2,?3,?4)
+             ON CONFLICT(proposal_id) DO UPDATE SET placed_at = excluded.placed_at,
+                 outcome = excluded.outcome, order_status = excluded.order_status",
+            params![
+                placement.proposal_id,
+                Self::text(placement.placed_at),
+                placement.outcome,
+                placement
+                    .order
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// How many orders this desk sent at or after `since` — the daily cap's counter.
+    pub fn placements_since(&self, since: DateTime<Utc>) -> Result<u32> {
+        let total: i64 = self.connection.query_row(
+            "SELECT COUNT(*) FROM placements WHERE placed_at >= ?1",
+            params![Self::text(since)],
+            |row| row.get(0),
+        )?;
+        Ok(total.max(0) as u32)
+    }
+
+    /// Replace the whole watchlist, keeping the order the owner gave it.
+    pub fn replace_watchlist(&self, items: &[WatchlistItem]) -> Result<()> {
+        self.connection.execute("DELETE FROM watchlist", [])?;
+        for (position, item) in items.iter().enumerate() {
+            self.connection.execute(
+                "INSERT INTO watchlist (position, symbol, venue, strategies) VALUES (?1,?2,?3,?4)",
+                params![
+                    position as i64,
+                    item.symbol,
+                    item.venue,
+                    serde_json::to_string(&item.strategies)?,
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn load_watchlist(&self) -> Result<Vec<WatchlistItem>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT symbol, venue, strategies FROM watchlist ORDER BY position")?;
+        let raw = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        raw.into_iter()
+            .map(|(symbol, venue, strategies)| {
+                Ok(WatchlistItem {
+                    symbol,
+                    venue,
+                    strategies: serde_json::from_str(&strategies)?,
+                })
+            })
+            .collect()
+    }
+}
+
+/// The `proposals` columns every reader needs, in the order `proposal_raw` reads them.
+const PROPOSAL_COLUMNS: &str = "SELECT id, created_at, updated_at, expires_at, status, symbol,
+         venue, side, order_type, quantity, amount_quote, limit_price, stop_price,
+         estimated_value_eur, rationale, meter_score, meter_label, strategies,
+         risk_decision, risk_reasons, order_status, error
+      FROM proposals
+      ORDER BY created_at DESC, id DESC LIMIT ?1";
+
+/// The same columns, narrowed to one status.
+const PROPOSAL_COLUMNS_FILTERED: &str = "SELECT id, created_at, updated_at, expires_at, status,
+         symbol, venue, side, order_type, quantity, amount_quote, limit_price, stop_price,
+         estimated_value_eur, rationale, meter_score, meter_label, strategies,
+         risk_decision, risk_reasons, order_status, error
+      FROM proposals WHERE status = ?1
+      ORDER BY created_at DESC, id DESC LIMIT ?2";
+
+/// The same columns, for one id.
+const PROPOSAL_COLUMNS_BY_ID: &str = "SELECT id, created_at, updated_at, expires_at, status,
+         symbol, venue, side, order_type, quantity, amount_quote, limit_price, stop_price,
+         estimated_value_eur, rationale, meter_score, meter_label, strategies,
+         risk_decision, risk_reasons, order_status, error
+      FROM proposals WHERE id = ?1";
+
+/// One `proposals` row as stored text: the JSON columns come back as strings and are
+/// decoded by `proposal_built`, the way `rejected_candidates` decodes its reasons.
+type ProposalRaw = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+    f64,
+    String,
+    f64,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+);
+
+fn proposal_raw(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProposalRaw> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+        row.get(11)?,
+        row.get(12)?,
+        row.get(13)?,
+        row.get(14)?,
+        row.get(15)?,
+        row.get(16)?,
+        row.get(17)?,
+        row.get(18)?,
+        row.get(19)?,
+        row.get(20)?,
+        row.get(21)?,
+    ))
+}
+
+fn proposal_built(
+    (
+        id,
+        created_at,
+        updated_at,
+        expires_at,
+        status,
+        symbol,
+        venue,
+        side,
+        order_type,
+        quantity,
+        amount_quote,
+        limit_price,
+        stop_price,
+        estimated_value_eur,
+        rationale,
+        meter_score,
+        meter_label,
+        strategies,
+        risk_decision,
+        risk_reasons,
+        order,
+        error,
+    ): ProposalRaw,
+) -> Result<DeskProposal> {
+    Ok(DeskProposal {
+        id,
+        created_at: Journal::parse(&created_at)?,
+        updated_at: Journal::parse(&updated_at)?,
+        expires_at: Journal::parse(&expires_at)?,
+        status,
+        symbol,
+        venue,
+        side,
+        order_type,
+        quantity,
+        amount_quote,
+        limit_price,
+        stop_price,
+        estimated_value_eur,
+        rationale: serde_json::from_str(&rationale)?,
+        meter_score,
+        meter_label,
+        strategies: serde_json::from_str(&strategies)?,
+        risk_decision,
+        risk_reasons: serde_json::from_str(&risk_reasons)?,
+        order: match order {
+            Some(stored) => Some(serde_json::from_str(&stored)?),
+            None => None,
+        },
+        error,
+    })
 }
 
 fn parse_side(value: &str) -> Result<Side> {
