@@ -114,6 +114,9 @@
   .tab .count {
     font: 11px var(--mono); margin-left: 6px; opacity: .8;
   }
+  @media (max-width: 420px) {
+    .tab { padding: 8px 11px; font-size: 13px; }
+  }
 
   /* ---- panels, cards ---- */
 
@@ -353,6 +356,7 @@
     font: 26px/1.2 var(--mono); letter-spacing: 10px; text-align: center; width: 100%;
     max-width: 240px; margin: 0 auto; display: block;
   }
+  .code-value { font: 24px var(--mono); letter-spacing: 8px; text-align: center; margin-bottom: 10px; }
   .code-wrap { text-align: center; margin: 14px 0; }
   .code-wrap .cd { font: 12px var(--mono); color: var(--dim); margin-top: 6px; }
 
@@ -434,6 +438,7 @@
     <button class="tab" id="tab-desk" type="button" role="tab" aria-selected="true" aria-controls="panel-desk">Desk</button>
     <button class="tab" id="tab-meter" type="button" role="tab" aria-selected="false" aria-controls="panel-meter" tabindex="-1">Meter</button>
     <button class="tab" id="tab-signals" type="button" role="tab" aria-selected="false" aria-controls="panel-signals" tabindex="-1">Signals</button>
+    <button class="tab" id="tab-proposals" type="button" role="tab" aria-selected="false" aria-controls="panel-proposals" tabindex="-1">Proposals</button>
   </div>
 
   <main id="main">
@@ -495,6 +500,25 @@
       </div>
       <div class="err-box" id="signals-error" role="alert" hidden></div>
       <div id="signals-body"></div>
+    </section>
+
+    <section class="panel" id="panel-proposals" role="tabpanel" aria-labelledby="tab-proposals" tabindex="0" hidden>
+      <div class="panel-head">
+        <h2>Proposals</h2>
+        <span class="spacer"></span>
+        <div class="segmented" role="group" aria-label="Which proposals to show">
+          <button type="button" id="props-open" aria-pressed="true">Open</button>
+          <button type="button" id="props-all" aria-pressed="false">History</button>
+        </div>
+        <button class="btn small" id="proposals-refresh" type="button">Refresh</button>
+      </div>
+      <div class="err-box" id="proposals-error" role="alert" hidden></div>
+      <div class="btn-row">
+        <button class="btn" id="proposal-ask" type="button">Ask Lucina now</button>
+        <span class="spacer"></span>
+        <button class="btn primary" id="proposal-new" type="button">New order</button>
+      </div>
+      <div id="proposals-body"></div>
     </section>
 
   </main>
@@ -694,8 +718,7 @@ const state = {
   activeTab: "desk",
   unauthorized: false,
   booting: false,
-  lastRefresh: null,
-  timers: []
+  lastRefresh: null
 };
 
 async function api(path, options) {
@@ -776,7 +799,9 @@ function describe(error) {
 const sheet = {
   open: false,
   previousFocus: null,
-  onClose: null
+  onClose: null,
+  expired: false,
+  countdown: null
 };
 
 function focusables(root) {
@@ -792,6 +817,7 @@ function openSheet(options) {
   const overlay = $("overlay");
   sheet.previousFocus = document.activeElement;
   sheet.onClose = options.onClose || null;
+  sheet.expired = false;
   clear($("sheet-body"));
   clear($("sheet-actions"));
   $("sheet-title").textContent = options.title || "";
@@ -808,7 +834,6 @@ function openSheet(options) {
   });
   overlay.hidden = false;
   sheet.open = true;
-  stopTimers();
   const targets = focusables($("sheet"));
   if (targets.length) targets[0].focus();
 }
@@ -817,7 +842,7 @@ function closeSheet() {
   if (!sheet.open) return;
   $("overlay").hidden = true;
   sheet.open = false;
-  stopTimers();
+  if (sheet.countdown) { clearInterval(sheet.countdown); sheet.countdown = null; }
   clear($("sheet-body"));
   clear($("sheet-actions"));
   if (sheet.onClose) { const done = sheet.onClose; sheet.onClose = null; done(); }
@@ -869,12 +894,36 @@ function confirmSheet(options) {
   });
 }
 
-/* --------------------------------------------------------------- timers */
+/* ------------------------------------------------------------- countdowns */
 
-function addTimer(handle) { state.timers.push(handle); return handle; }
-function stopTimers() {
-  state.timers.forEach(function (handle) { clearInterval(handle); });
-  state.timers = [];
+function startCountdowns() {
+  setInterval(tickCountdowns, 1000);
+}
+
+function tickCountdowns() {
+  Array.prototype.forEach.call(document.querySelectorAll("[data-unix]"), function (node) {
+    const unix = Number(node.getAttribute("data-unix"));
+    const remaining = unix * 1000 - Date.now();
+    if (remaining <= 0) {
+      node.textContent = "expired";
+      node.classList.add("expired");
+      const target = node.getAttribute("data-unix-for");
+      if (target) {
+        Array.prototype.forEach.call(document.querySelectorAll("[data-approve-for]"), function (button) {
+          if (button.getAttribute("data-approve-for") === target) {
+            button.disabled = true;
+            button.title = "this proposal expired";
+          }
+        });
+      }
+      return;
+    }
+    const total = Math.floor(remaining / 1000);
+    const minutes = Math.floor(total / 60);
+    node.textContent = minutes > 0
+      ? "expires in " + minutes + "m " + (total % 60) + "s"
+      : "expires in " + total + "s";
+  });
 }
 
 /* ------------------------------------------------------------- building */
@@ -1492,6 +1541,513 @@ function renderSignals() {
   list.forEach(function (row) { body.appendChild(signalRow(row)); });
 }
 
+/* ------------------------------------------------------------ proposals */
+
+function proposalView(proposal) {
+  return {
+    id: asText(pick(proposal, ["id"])),
+    createdAt: pick(proposal, ["createdAt", "created_at"]),
+    expiresAt: pick(proposal, ["expiresAt", "expires_at"]),
+    status: asText(pick(proposal, ["status"])),
+    symbol: asText(pick(proposal, ["symbol"])),
+    venue: asText(pick(proposal, ["venue"])),
+    side: asText(pick(proposal, ["side"])),
+    orderType: asText(pick(proposal, ["orderType", "order_type"])),
+    quantity: pick(proposal, ["quantity"]),
+    amountQuote: pick(proposal, ["amountQuote", "amount_quote"]),
+    limitPrice: pick(proposal, ["limitPrice", "limit_price"]),
+    stopPrice: pick(proposal, ["stopPrice", "stop_price"]),
+    estimatedValueEur: pick(proposal, ["estimatedValueEur", "estimated_value_eur"]),
+    rationale: asArray(pick(proposal, ["rationale"])),
+    meter: pick(proposal, ["meter"]) || {},
+    strategies: asArray(pick(proposal, ["strategies"])),
+    risk: pick(proposal, ["risk"]) || {},
+    order: pick(proposal, ["order"]),
+    error: pick(proposal, ["error"])
+  };
+}
+
+function sizeLine(proposal, currency) {
+  if (proposal.quantity !== null && proposal.quantity !== undefined) return fmtQty(proposal.quantity) + " units";
+  if (proposal.amountQuote !== null && proposal.amountQuote !== undefined) return fmtMoney(proposal.amountQuote, currency);
+  return "—";
+}
+
+function priceOrDash(value) {
+  return value === null || value === undefined ? "—" : fmtPrice(value);
+}
+
+function proposalVenueIsLive(proposal) {
+  const mode = venueMode(proposal.venue);
+  return mode ? mode === "live" : true;
+}
+
+function proposalCard(proposal) {
+  const currency = currencyOf(state.overview);
+  const card = el("div", "prop");
+
+  const head = el("div", "prop-head");
+  head.appendChild(el("span", "symbol", proposal.symbol));
+  head.appendChild(el("span", "chip " + (proposal.side === "buy" ? "enter" : "exit"), prettyToken(proposal.side)));
+  head.appendChild(el("span", "pill none", venueLabel(proposal.venue)));
+  head.appendChild(el("span", "spacer"));
+  head.appendChild(el("span", "status " + proposal.status, proposal.status));
+  card.appendChild(head);
+
+  const dl = el("dl");
+  [
+    ["Type", prettyToken(proposal.orderType)],
+    ["Size", sizeLine(proposal, currency)],
+    ["Limit", priceOrDash(proposal.limitPrice)],
+    ["Stop", priceOrDash(proposal.stopPrice)],
+    ["Estimated value", fmtMoney(proposal.estimatedValueEur, currency)],
+    ["Meter", prettyLabel(pick(proposal.meter, ["label"])) + " " + fmtSigned(pick(proposal.meter, ["score"]), 2)]
+  ].forEach(function (row) {
+    dl.appendChild(el("dt", null, row[0]));
+    dl.appendChild(el("dd", null, row[1]));
+  });
+  if (proposal.strategies.length) {
+    dl.appendChild(el("dt", null, "Rules"));
+    dl.appendChild(el("dd", null, proposal.strategies.map(asText).join(", ")));
+  }
+  card.appendChild(dl);
+
+  if (proposal.rationale.length) {
+    card.appendChild(el("div", "label", "Why"));
+    const list = el("ul");
+    proposal.rationale.forEach(function (line) { list.appendChild(el("li", null, asText(line))); });
+    card.appendChild(list);
+  }
+
+  card.appendChild(el("div", "label", "Risk"));
+  const decision = asText(pick(proposal.risk, ["decision"]));
+  const decisionLine = el("div");
+  decisionLine.appendChild(el("span", decision === "accept" ? "pos" : "neg", decision === "accept" ? "accepted" : "refused"));
+  card.appendChild(decisionLine);
+  const reasons = asArray(pick(proposal.risk, ["reasons"]));
+  if (reasons.length) {
+    const list = el("ul");
+    reasons.forEach(function (line) { list.appendChild(el("li", "muted", asText(line))); });
+    card.appendChild(list);
+  }
+
+  if (proposal.error) card.appendChild(el("div", "notice bad", asText(proposal.error)));
+
+  const expiry = toDate(proposal.expiresAt);
+  if (proposal.status === "open" && expiry) {
+    const line = el("div", "countdown");
+    line.setAttribute("data-unix", String(Math.floor(expiry.getTime() / 1000)));
+    line.setAttribute("data-unix-for", proposal.id);
+    card.appendChild(line);
+  }
+
+  if (proposal.status === "open") {
+    const row = el("div", "btn-row");
+    const reject = el("button", "btn danger", "Reject");
+    reject.type = "button";
+    reject.addEventListener("click", function () { rejectProposal(proposal); });
+    row.appendChild(reject);
+    row.appendChild(el("span", "spacer"));
+    const approve = el("button", "btn primary", "Approve");
+    approve.type = "button";
+    approve.setAttribute("data-approve-for", proposal.id);
+    const expired = expiry && expiry.getTime() <= Date.now();
+    const refused = decision !== "accept";
+    const notLive = !proposalVenueIsLive(proposal);
+    if (expired || refused || notLive) {
+      approve.disabled = true;
+      approve.title = expired ? "this proposal expired"
+        : refused ? "risk refuses this proposal"
+        : "the desk only approves on a live venue";
+      card.appendChild(el("div", "foot", approve.title));
+    }
+    approve.addEventListener("click", function () { approveProposal(proposal); });
+    row.appendChild(approve);
+    card.appendChild(row);
+  }
+  return card;
+}
+
+async function loadProposals() {
+  try {
+    state.proposals = await api("proposals?status=" + encodeURIComponent(state.proposalStatus));
+    sectionError("proposals", null);
+  } catch (error) {
+    sectionError("proposals", error);
+    if (error && error.status === 401) markUnreachable(error);
+    return;
+  }
+  if (state.activeTab === "proposals") renderProposals();
+}
+
+function renderProposals() {
+  const body = clear($("proposals-body"));
+  const list = asArray(pick(state.proposals, ["proposals"])).map(proposalView);
+  if (!list.length) {
+    body.appendChild(el("div", "empty", state.proposalStatus === "open"
+      ? "no open proposals — ask Lucina, or write your own order"
+      : "the journal holds no proposals"));
+    return;
+  }
+  list.forEach(function (proposal) { body.appendChild(proposalCard(proposal)); });
+  tickCountdowns();
+}
+
+function setProposalStatus(status) {
+  state.proposalStatus = status;
+  $("props-open").setAttribute("aria-pressed", status === "open" ? "true" : "false");
+  $("props-all").setAttribute("aria-pressed", status === "all" ? "true" : "false");
+  loadProposals();
+}
+
+async function rejectProposal(proposal) {
+  const answer = await confirmSheet({
+    title: "Reject this proposal?",
+    subtitle: proposal.symbol + " · " + venueLabel(proposal.venue),
+    message: "The desk will not place it and the proposal closes as rejected.",
+    confirmLabel: "Reject",
+    danger: true
+  });
+  if (!answer) return;
+  try {
+    await api("proposals/" + encodeURIComponent(proposal.id) + "/reject", { method: "POST" });
+    showBanner("Rejected proposal " + proposal.id + ".", "");
+  } catch (error) {
+    showBanner(describe(error), "error");
+  }
+  await loadProposals();
+}
+
+async function askLucina() {
+  try {
+    const answer = await api("proposals/refresh", { method: "POST" });
+    const count = asArray(pick(answer, ["proposals"])).length;
+    showBanner(count === 1 ? "Lucina answered with 1 new proposal." : "Lucina answered with " + count + " new proposals.", "");
+  } catch (error) {
+    showBanner(describe(error), "error");
+  }
+  await loadProposals();
+}
+
+async function approveProposal(proposal) {
+  let answer;
+  try {
+    answer = await api("proposals/" + encodeURIComponent(proposal.id) + "/approve", { method: "POST" });
+  } catch (error) {
+    showBanner(describe(error), "error");
+    return;
+  }
+  const confirm = pick(answer, ["confirm"]) || {};
+  const deadline = toDate(confirm.expiresAt) || new Date(Date.now() + 60000);
+  openApproveSheet(pick(answer, ["proposal"]) || proposal, asText(confirm.code), deadline);
+}
+
+function openApproveSheet(proposal, code, deadline) {
+  const currency = currencyOf(state.overview);
+  const body = [];
+  body.push(el("div", "label", "what will be sent"));
+  const dl = el("dl");
+  [
+    ["Symbol", proposal.symbol],
+    ["Venue", venueLabel(proposal.venue)],
+    ["Side", prettyToken(proposal.side)],
+    ["Type", prettyToken(proposal.orderType)],
+    ["Size", sizeLine(proposal, currency)],
+    ["Limit", priceOrDash(proposal.limitPrice)],
+    ["Stop", priceOrDash(proposal.stopPrice)],
+    ["Estimated value", fmtMoney(proposal.estimatedValueEur, currency)]
+  ].forEach(function (row) {
+    dl.appendChild(el("dt", null, row[0]));
+    dl.appendChild(el("dd", null, row[1]));
+  });
+  body.push(dl);
+
+  body.push(el("div", "label", "your code"));
+  const wrap = el("div", "code-wrap");
+  wrap.appendChild(el("div", "code-value", code || "—"));
+  const input = el("input", "code-input");
+  input.id = "approve-code";
+  input.type = "text";
+  input.inputMode = "numeric";
+  input.autocomplete = "off";
+  input.maxLength = 6;
+  input.setAttribute("aria-label", "the six digit confirmation code");
+  input.addEventListener("input", function () {
+    input.value = input.value.replace(/[^0-9]/g, "").slice(0, 6);
+    $("confirm-send").disabled = input.value.length !== 6 || sheet.expired;
+  });
+  wrap.appendChild(input);
+  const countdown = el("div", "cd");
+  countdown.id = "approve-countdown";
+  wrap.appendChild(countdown);
+  body.push(wrap);
+  const outcome = el("div");
+  outcome.id = "approve-outcome";
+  body.push(outcome);
+
+  openSheet({
+    title: "Approve this order?",
+    subtitle: proposal.symbol + " · " + venueLabel(proposal.venue) + " · " + prettyToken(proposal.side),
+    body: body,
+    actions: [
+      { label: "Cancel", id: "approve-cancel", run: function () { closeSheet(); } },
+      {
+        label: "Confirm", kind: "primary", id: "confirm-send",
+        run: async function (button) {
+          const entered = input.value.trim();
+          if (entered.length !== 6 || sheet.expired) return;
+          button.disabled = true;
+          button.textContent = "Sending…";
+          let result;
+          try {
+            result = await api("proposals/" + encodeURIComponent(proposal.id) + "/confirm", {
+              method: "POST",
+              body: { code: entered }
+            });
+          } catch (error) {
+            button.disabled = false;
+            button.textContent = "Confirm";
+            if (error && error.status === 409) {
+              const notice = el("div", "notice bad", describe(error));
+              outcome.insertBefore(notice, outcome.firstChild);
+              return;
+            }
+            result = { status: "unknown", error: describe(error) };
+          }
+          if (sheet.countdown) { clearInterval(sheet.countdown); sheet.countdown = null; }
+          showOutcome(outcome, proposal, result);
+        }
+      }
+    ]
+  });
+
+  $("confirm-send").disabled = true;
+  sheet.expired = false;
+  sheet.countdown = setInterval(function () {
+    const remaining = deadline.getTime() - Date.now();
+    if (remaining <= 0) {
+      sheet.expired = true;
+      countdown.textContent = "the code expired — nothing was sent";
+      countdown.className = "cd expired";
+      $("confirm-send").disabled = true;
+      clearInterval(sheet.countdown);
+      sheet.countdown = null;
+      return;
+    }
+    countdown.textContent = "code expires in " + Math.floor(remaining / 1000) + " s";
+  }, 1000);
+  countdown.textContent = "code expires in " + Math.max(0, Math.floor((deadline.getTime() - Date.now()) / 1000)) + " s";
+  input.focus();
+}
+
+function showOutcome(outcome, proposal, result) {
+  clear(outcome);
+  const status = asText(result.status) || "unknown";
+  const box = el("div", "outcome " + (status === "placed" ? "placed" : status === "failed" ? "failed" : "unknown"));
+  box.appendChild(el("h4", null, status === "placed" ? "Placed" : status === "failed" ? "Failed" : "Outcome unknown"));
+  if (status === "placed") {
+    box.appendChild(el("p", null, "The order is on the book at " + venueLabel(proposal.venue) + "."));
+    const view = orderView(result.order);
+    if (view.id) box.appendChild(el("p", "muted", "order " + view.id + " · " + prettyToken(view.state)));
+  } else if (status === "failed") {
+    box.appendChild(el("p", null, asText(result.error) || "the venue refused the order."));
+  } else {
+    box.appendChild(el("p", null, asText(result.error) || "The desk could not tell whether the order went through."));
+    box.appendChild(el("p", null, "Check the open orders on the Desk before trying again."));
+  }
+  outcome.appendChild(box);
+  const send = $("confirm-send");
+  if (send) send.hidden = true;
+  const cancel = $("approve-cancel");
+  if (cancel) cancel.textContent = "Done";
+  loadProposals();
+}
+
+/* -------------------------------------------------------- new order form */
+
+const ORDER_TYPES = ["market", "limit", "stop", "stop_limit", "take_profit", "take_profit_limit"];
+
+function needsLimit(type) {
+  return type === "limit" || type === "stop_limit" || type === "take_profit_limit";
+}
+
+function needsStop(type) {
+  return type === "stop" || type === "stop_limit" || type === "take_profit" || type === "take_profit_limit";
+}
+
+function formField(labelText, control, hint) {
+  const field = el("div", "field");
+  const label = el("label", null, labelText);
+  label.setAttribute("for", control.id);
+  field.appendChild(label);
+  field.appendChild(control);
+  if (hint) field.appendChild(el("span", "hint", hint));
+  return field;
+}
+
+function numberInput(id, label) {
+  const input = el("input");
+  input.id = id;
+  input.type = "number";
+  input.step = "any";
+  input.min = "0";
+  input.inputMode = "decimal";
+  input.setAttribute("aria-label", label);
+  return input;
+}
+
+function venueOptions() {
+  const venues = asArray(pick(state.overview, ["venues"])).map(function (venue) {
+    return asText(pick(venue, ["venue"]));
+  });
+  return venues.length ? venues : ["bitvavo", "t212"];
+}
+
+function openNewOrderSheet() {
+  return ensureWatchlist().then(function () {
+    buildNewOrderSheet();
+  });
+}
+
+function buildNewOrderSheet() {
+  const symbols = asArray(pick(state.watchlist, ["items"])).map(function (item) {
+    return asText(item.symbol);
+  });
+
+  const venue = el("select");
+  venue.id = "new-venue";
+  venueOptions().forEach(function (value) {
+    const option = el("option", null, venueLabel(value));
+    option.value = value;
+    venue.appendChild(option);
+  });
+  const symbol = el("input");
+  symbol.id = "new-symbol";
+  symbol.type = "text";
+  symbol.autocomplete = "off";
+  const list = el("datalist");
+  list.id = "new-symbol-list";
+  symbols.forEach(function (value) {
+    const option = el("option");
+    option.value = value;
+    list.appendChild(option);
+  });
+  symbol.setAttribute("list", "new-symbol-list");
+  const side = el("select");
+  side.id = "new-side";
+  ["buy", "sell"].forEach(function (value) {
+    const option = el("option", null, prettyToken(value));
+    option.value = value;
+    side.appendChild(option);
+  });
+  const type = el("select");
+  type.id = "new-type";
+  ORDER_TYPES.forEach(function (value) {
+    const option = el("option", null, prettyToken(value));
+    option.value = value;
+    type.appendChild(option);
+  });
+  const quantity = numberInput("new-quantity", "quantity");
+  const amount = numberInput("new-amount", "amount in euro");
+  const limit = numberInput("new-limit", "limit price");
+  const stop = numberInput("new-stop", "stop price");
+  const errorBox = el("div", "err-box");
+  errorBox.id = "new-error";
+  errorBox.hidden = true;
+
+  const fields = {
+    quantity: formField("Quantity", quantity, "how much of the symbol"),
+    amount: formField("Amount (€)", amount, "or size the order in money; market only"),
+    limit: formField("Limit price", limit),
+    stop: formField("Stop price", stop)
+  };
+
+  function sync() {
+    fields.amount.hidden = type.value !== "market";
+    fields.limit.hidden = !needsLimit(type.value);
+    fields.stop.hidden = !needsStop(type.value);
+  }
+  type.addEventListener("change", sync);
+  sync();
+
+  openSheet({
+    title: "New order",
+    subtitle: "your own idea, through the same risk check and code",
+    body: [
+      formField("Venue", venue),
+      formField("Symbol", symbol, symbols.length ? "from the watchlist, or any symbol the desk knows" : "the watchlist is empty"),
+      formField("Side", side),
+      formField("Type", type),
+      fields.quantity,
+      fields.amount,
+      fields.limit,
+      fields.stop,
+      errorBox,
+      list
+    ],
+    actions: [
+      { label: "Cancel", run: function () { closeSheet(); } },
+      {
+        label: "Create proposal", kind: "primary",
+        run: function () { submitNewOrder({ venue: venue, symbol: symbol, side: side, type: type, quantity: quantity, amount: amount, limit: limit, stop: stop, error: errorBox }); }
+      }
+    ]
+  });
+}
+
+async function submitNewOrder(refs) {
+  const symbol = refs.symbol.value.trim();
+  const errors = [];
+  if (!symbol) errors.push("the symbol is empty");
+  const quantityText = refs.quantity.value.trim();
+  const amountText = refs.amount.value.trim();
+  let quantity = null;
+  let amountQuote = null;
+  if (refs.type.value === "market") {
+    if (!quantityText && !amountText) errors.push("a market order needs a quantity or an amount");
+    if (quantityText && amountText) errors.push("give a quantity or an amount, not both");
+    if (quantityText) quantity = Number(quantityText);
+    if (amountText) amountQuote = Number(amountText);
+  } else if (!quantityText) {
+    errors.push("the quantity is empty");
+  } else {
+    quantity = Number(quantityText);
+  }
+  let limitPrice = null;
+  let stopPrice = null;
+  if (needsLimit(refs.type.value)) {
+    if (!refs.limit.value.trim()) errors.push("a " + refs.type.value + " order needs a limit price");
+    else limitPrice = Number(refs.limit.value.trim());
+  }
+  if (needsStop(refs.type.value)) {
+    if (!refs.stop.value.trim()) errors.push("a " + refs.type.value + " order needs a stop price");
+    else stopPrice = Number(refs.stop.value.trim());
+  }
+  [[quantity, "the quantity"], [amountQuote, "the amount"], [limitPrice, "the limit price"], [stopPrice, "the stop price"]].forEach(function (pair) {
+    if (pair[0] !== null && !isFinite(pair[0])) errors.push(pair[1] + " is not a number");
+  });
+  if (errors.length) {
+    refs.error.textContent = errors.join("; ");
+    refs.error.hidden = false;
+    return;
+  }
+
+  const body = { symbol: symbol, venue: refs.venue.value, side: refs.side.value, orderType: refs.type.value };
+  if (quantity !== null) body.quantity = quantity;
+  if (amountQuote !== null) body.amountQuote = amountQuote;
+  if (limitPrice !== null) body.limitPrice = limitPrice;
+  if (stopPrice !== null) body.stopPrice = stopPrice;
+  try {
+    const created = await api("proposals", { method: "POST", body: body });
+    closeSheet();
+    await loadProposals();
+    approveProposal(proposalView(created));
+  } catch (error) {
+    refs.error.textContent = describe(error);
+    refs.error.hidden = false;
+  }
+}
+
 /* ------------------------------------------------------------------ tabs */
 
 const TAB_LABELS = {
@@ -1547,6 +2103,7 @@ async function loadSection(id) {
   if (id === "desk") await loadOverview();
   else if (id === "meter") await loadMeter();
   else if (id === "signals") await loadSignals();
+  else if (id === "proposals") await loadProposals();
   markLoaded(id);
 }
 
@@ -1595,10 +2152,16 @@ $("desk-refresh").addEventListener("click", function () { loadOverview(); });
 $("meter-refresh").addEventListener("click", function () { loadMeter(); });
 $("meter-symbol").addEventListener("change", function () { loadMeter(); });
 $("signals-refresh").addEventListener("click", function () { loadSignals(); });
+$("props-open").addEventListener("click", function () { setProposalStatus("open"); });
+$("props-all").addEventListener("click", function () { setProposalStatus("all"); });
+$("proposals-refresh").addEventListener("click", function () { loadProposals(); });
+$("proposal-ask").addEventListener("click", function () { askLucina(); });
+$("proposal-new").addEventListener("click", function () { openNewOrderSheet(); });
 
 async function boot() {
   drawGauge();
   $("meter-disclaimer").textContent = DISCLAIMER;
+  startCountdowns();
   state.booting = true;
   selectTab("desk");
   state.booting = false;
