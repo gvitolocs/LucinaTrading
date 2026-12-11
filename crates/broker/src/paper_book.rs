@@ -31,8 +31,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use lucina_trading_core::{
-    AccountSummary, Bar, ExecutionMode, Fill, OrderRequest, OrderState, OrderStatus, Position,
-    Side, TimeValidity,
+    AccountSummary, Bar, ExecutionMode, Fill, OrderRequest, OrderState, OrderStatus, OrderType,
+    Position, Side, TimeValidity,
 };
 
 use crate::sim::SimConfig;
@@ -317,8 +317,17 @@ impl PaperBook {
 
     /// Queue a limit order and settle it against the price already in hand.
     pub fn submit(&self, req: &OrderRequest) -> Result<(OrderStatus, Vec<Fill>)> {
+        // A fill here happens because a live quote crossed a resting limit. A
+        // trigger order has no such crossing to wait for, so the book refuses it
+        // rather than pretending a current price is the one the venue would give.
+        if req.order_type != OrderType::Limit {
+            return Err(BrokerError::Refused(format!(
+                "{} orders are not permitted in the paper book, which settles a resting limit against a live quote",
+                req.order_type
+            )));
+        }
         if let Err(reason) = req.validate() {
-            return Err(BrokerError::Refused(reason));
+            return Err(BrokerError::Refused(reason.join("; ")));
         }
         let limit = req
             .limit_price
@@ -367,6 +376,7 @@ impl PaperBook {
                 requested_quantity: req.quantity,
                 filled_quantity: 0.0,
                 limit_price: req.limit_price,
+                stop_price: req.stop_price,
                 average_fill_price: None,
                 state: OrderState::Pending,
                 status_message: Some("resting in the paper book".to_string()),
@@ -768,6 +778,33 @@ impl Broker for PaperBook {
         self.submit(req).map(|(status, _)| status)
     }
 
+    /// The same door: this venue settles a resting limit and nothing else.
+    async fn place_order(&self, req: &OrderRequest) -> Result<OrderStatus> {
+        self.submit(req).map(|(status, _)| status)
+    }
+
+    /// Orders the book has held, settled ones included, newest first.
+    async fn order_history(&self, symbol: Option<&str>, limit: usize) -> Result<Vec<OrderStatus>> {
+        Ok(self
+            .orders()
+            .into_iter()
+            .rev()
+            .filter(|order| symbol.is_none_or(|wanted| order.symbol == wanted))
+            .take(limit)
+            .collect())
+    }
+
+    /// Fills the book booked, newest first, which is the journal's own content.
+    async fn trades(&self, symbol: Option<&str>, limit: usize) -> Result<Vec<Fill>> {
+        Ok(self
+            .fills()
+            .into_iter()
+            .rev()
+            .filter(|fill| symbol.is_none_or(|wanted| fill.symbol == wanted))
+            .take(limit)
+            .collect())
+    }
+
     async fn cancel_order(&self, order_id: &str) -> Result<()> {
         self.cancel(order_id).map(|_| ())
     }
@@ -1120,5 +1157,53 @@ mod tests {
             .to_string()
             .contains("market orders are not permitted")));
         assert!(book.orders().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_book_answers_history_and_fills_from_its_own_journal() {
+        let now = day("2026-05-06");
+        let book = PaperBook::new(Some(10_000.0), costs()).unwrap();
+        book.submit(&buy("BTC-EUR", 0.1, 60_000.0, now)).unwrap();
+        book.submit(&buy("SOL-EUR", 10.0, 100.0, now)).unwrap();
+        book.set_quote(PaperQuote::new("BTC-EUR", 50_000.0, 50_100.0, now));
+
+        let history = book.order_history(None, 10).await.unwrap();
+        let symbols: Vec<&str> = history.iter().map(|order| order.symbol.as_str()).collect();
+        assert_eq!(symbols, vec!["SOL-EUR", "BTC-EUR"], "newest first");
+        assert_eq!(book.order_history(None, 1).await.unwrap().len(), 1);
+        let btc = book.order_history(Some("BTC-EUR"), 10).await.unwrap();
+        assert_eq!(btc.len(), 1);
+        assert_eq!(btc[0].state, OrderState::Filled);
+
+        let fills = book.trades(None, 10).await.unwrap();
+        assert_eq!(fills.len(), 1, "only the crossed limit filled");
+        assert_eq!(fills[0].symbol, "BTC-EUR");
+        assert_eq!(fills[0].price, 50_100.0);
+        assert!(book.trades(Some("SOL-EUR"), 10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_trigger_order_leaves_the_book_alone() {
+        let now = day("2026-05-06");
+        let book = PaperBook::new(Some(10_000.0), costs()).unwrap();
+        for order_type in [OrderType::Stop, OrderType::TakeProfitLimit] {
+            let request = OrderRequest {
+                order_type,
+                limit_price: None,
+                stop_price: Some(40_000.0),
+                ..buy("BTC-EUR", 0.1, 60_000.0, now)
+            };
+            let error = book.place_order(&request).await.unwrap_err();
+            assert!(
+                matches!(error, BrokerError::Refused(_)),
+                "{order_type}: {error}"
+            );
+            assert!(
+                error.to_string().contains("orders are not permitted"),
+                "{order_type}: {error}"
+            );
+        }
+        assert!(book.orders().is_empty());
+        assert_eq!(book.cash(), 10_000.0);
     }
 }

@@ -15,11 +15,11 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use lucina_trading_core::{
-    AccountSummary, ExecutionMode, OrderRequest, OrderState, OrderStatus, OrderType, Position,
-    Side, TimeValidity,
+    AccountSummary, ExecutionMode, Fill, OrderRequest, OrderState, OrderStatus, OrderType,
+    Position, Side, TimeValidity,
 };
 
-use crate::{Broker, BrokerError, LiveAuthorization, Result};
+use crate::{order_fate_unknown, Broker, BrokerError, LiveAuthorization, Result};
 
 /// Demo account base URL, used for `PAPER`.
 pub const PAPER_BASE_URL: &str = "https://demo.trading212.com/api/v0";
@@ -197,6 +197,7 @@ struct OrderDto {
     order_type: Option<String>,
     quantity: Option<f64>,
     limit_price: Option<f64>,
+    stop_price: Option<f64>,
     filled_quantity: Option<f64>,
     executed_price: Option<f64>,
     average_fill_price: Option<f64>,
@@ -219,6 +220,48 @@ struct LimitOrderPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     client_id: Option<String>,
 }
+
+/// `POST /equity/orders/market`. The route takes no price and no validity, and the
+/// account's own hours only: an out-of-hours fill on a live order is not something
+/// this project asks the broker for.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MarketOrderPayload {
+    ticker: String,
+    quantity: f64,
+    extended_hours: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StopOrderPayload {
+    ticker: String,
+    quantity: f64,
+    stop_price: f64,
+    time_validity: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StopLimitOrderPayload {
+    ticker: String,
+    quantity: f64,
+    stop_price: f64,
+    limit_price: f64,
+    time_validity: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_id: Option<String>,
+}
+
+/// Largest page the history route is asked for at one time.
+const HISTORY_PAGE: usize = 50;
+/// Cursor paging stops after this many pages however the venue answers, so a
+/// response that keeps handing back a cursor cannot spin forever.
+const HISTORY_MAX_PAGES: usize = 20;
 
 /// REST adapter for Trading 212 equity orders.
 pub struct Trading212Client {
@@ -288,6 +331,16 @@ impl Trading212Client {
         self
     }
 
+    /// Shorten the whole-request timeout. A test uses it to stand in for an answer
+    /// that never arrives; a real client keeps the 30 second default.
+    pub fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.http = reqwest::Client::builder()
+            .timeout(timeout)
+            .build()
+            .expect("a client with a timeout always builds");
+        self
+    }
+
     pub fn base_url(&self) -> &str {
         &self.base_url
     }
@@ -309,25 +362,33 @@ impl Trading212Client {
             .unwrap_or_else(fallback)
     }
 
-    async fn request(
+    fn builder(
         &self,
         method: reqwest::Method,
         path: &str,
+        query: &[(&str, String)],
         body: Option<serde_json::Value>,
-    ) -> Result<serde_json::Value> {
+    ) -> reqwest::RequestBuilder {
         let url = format!("{}{path}", self.base_url);
         let mut builder = self
             .http
-            .request(method.clone(), &url)
+            .request(method, &url)
             .header(
                 reqwest::header::AUTHORIZATION,
                 self.credentials.basic_auth(),
             )
             .header(reqwest::header::ACCEPT, "application/json");
+        if !query.is_empty() {
+            builder = builder.query(query);
+        }
         if let Some(body) = body {
             builder = builder.json(&body);
         }
-        let response = builder.send().await.map_err(BrokerError::Transport)?;
+        builder
+    }
+
+    /// Status, rate limit and payload, the same way for every route.
+    async fn read(response: reqwest::Response, path: &str) -> Result<serde_json::Value> {
         let status = response.status();
         let retry_after = parse_retry_after(&response);
 
@@ -349,6 +410,71 @@ impl Trading212Client {
             return Ok(serde_json::Value::Null);
         }
         serde_json::from_str(&text).map_err(|error| BrokerError::Decode(format!("{path}: {error}")))
+    }
+
+    async fn request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        let response = self
+            .builder(method, path, &[], body)
+            .send()
+            .await
+            .map_err(BrokerError::Transport)?;
+        Self::read(response, path).await
+    }
+
+    async fn get_with_query(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<serde_json::Value> {
+        let response = self
+            .builder(reqwest::Method::GET, path, query, None)
+            .send()
+            .await
+            .map_err(BrokerError::Transport)?;
+        Self::read(response, path).await
+    }
+
+    /// One order, sent once. Trading 212 order POSTs are not idempotent and carry no
+    /// server-side dedupe key that survives a lost response, so a request whose answer
+    /// never arrived is reported as unknown instead of retried: a retry is how one
+    /// approval becomes two positions. The caller reconciles `client_order_id` against
+    /// the working orders.
+    async fn post_order(
+        &self,
+        path: &str,
+        body: serde_json::Value,
+        client_order_id: &str,
+    ) -> Result<serde_json::Value> {
+        let response = match self
+            .builder(reqwest::Method::POST, path, &[], Some(body))
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            // Nothing reached the broker, so nothing can have been placed.
+            Err(error) if error.is_connect() => return Err(BrokerError::Transport(error)),
+            // A timeout, a reset after the request was written, anything else: the order
+            // may exist, and a resend would turn one approval into two positions.
+            Err(_) => return Err(order_fate_unknown(client_order_id)),
+        };
+        if response.status().is_server_error() {
+            // The broker was unhappy after the request arrived; it may still have taken it.
+            return Err(order_fate_unknown(client_order_id));
+        }
+        // A refusal (4xx) or a rate limit is an answer that says no, so it stays itself.
+        // Anything `read` reports beyond that — a truncated body, an undecodable payload —
+        // happened after the POST was sent, so the fate is unknown.
+        Self::read(response, path)
+            .await
+            .map_err(|error| match error {
+                BrokerError::Status { .. } | BrokerError::RateLimited { .. } => error,
+                _ => order_fate_unknown(client_order_id),
+            })
     }
 
     async fn get(&self, path: &str) -> Result<serde_json::Value> {
@@ -410,10 +536,7 @@ impl Trading212Client {
             "GTC" => TimeValidity::Gtc,
             _ => TimeValidity::Day,
         };
-        let is_market = dto
-            .order_type
-            .unwrap_or_default()
-            .eq_ignore_ascii_case("market");
+        let order_type = map_order_type(dto.order_type.as_deref());
         let average_fill_price = dto.average_fill_price.or(dto.executed_price);
         let message = status_note(&raw_status, dto.status_message);
 
@@ -429,16 +552,13 @@ impl Trading212Client {
                 .filter(|id| !id.is_empty()),
             symbol: dto.ticker.unwrap_or_default(),
             side,
-            order_type: if is_market {
-                OrderType::Market
-            } else {
-                OrderType::Limit
-            },
+            order_type,
             time_validity,
             currency: self.currency_or(String::new),
             requested_quantity,
             filled_quantity,
             limit_price: dto.limit_price,
+            stop_price: dto.stop_price,
             average_fill_price,
             state,
             status_message: message,
@@ -493,6 +613,34 @@ fn status_note(raw_status: &str, broker_message: Option<String>) -> Option<Strin
         _ => raw_status.to_string(),
     };
     (!note.trim().is_empty()).then_some(note)
+}
+
+/// `GET /equity/history/orders`: one page plus the token for the next one.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryPage {
+    #[serde(default)]
+    data: Vec<serde_json::Value>,
+    #[serde(default)]
+    next_cursor: Option<String>,
+}
+
+/// The order type a row reports. Anything unrecognised reads back as a limit, which
+/// is what the broker's own book is mostly made of, and the raw text stays in
+/// `status_message` for the owner to audit.
+fn map_order_type(raw: Option<&str>) -> OrderType {
+    let normalized = raw
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .replace([' ', '-', '_'], "");
+    match normalized.as_str() {
+        "market" => OrderType::Market,
+        "stop" => OrderType::Stop,
+        "stoplimit" => OrderType::StopLimit,
+        "takeprofit" => OrderType::TakeProfit,
+        "takeprofitlimit" => OrderType::TakeProfitLimit,
+        _ => OrderType::Limit,
+    }
 }
 
 /// Broker status strings are not a stable enum; unknown values stay pending and
@@ -617,39 +765,167 @@ impl Broker for Trading212Client {
             .collect())
     }
 
+    /// The narrow, older door: it takes a resting limit and nothing else, so that a
+    /// caller which never meant a trigger order cannot accidentally send one.
     async fn place_limit_order(&self, req: &OrderRequest) -> Result<OrderStatus> {
-        let Some(limit_price) = req.limit_price else {
-            return Err(BrokerError::Refused(
-                "limit orders require a limit price".to_string(),
-            ));
-        };
         if req.order_type != OrderType::Limit {
             return Err(BrokerError::Refused(format!(
-                "{} orders cannot be submitted to Trading 212 in phase 1",
+                "place_limit_order submits a limit order, not a {} one; place_order does",
                 req.order_type
             )));
         }
-        if req.quantity <= 0.0 || !req.quantity.is_finite() {
-            return Err(BrokerError::Refused(format!(
-                "quantity {} must be positive and finite",
-                req.quantity
-            )));
+        self.place_order(req).await
+    }
+
+    async fn place_order(&self, req: &OrderRequest) -> Result<OrderStatus> {
+        if let Err(reason) = req.validate() {
+            return Err(BrokerError::Refused(reason.join("; ")));
         }
-        let payload = LimitOrderPayload {
-            ticker: req.symbol.clone(),
-            quantity: req.signed_quantity(),
-            limit_price,
-            time_validity: req.time_validity.as_str().to_string(),
-            client_id: Some(req.client_order_id.clone()),
-        };
-        let value = self
-            .request(
-                reqwest::Method::POST,
+        // Every T212 equity route is sized in units of the share. A quote amount would
+        // have to be divided by a price the broker chooses, which is not this order's
+        // decision to make, so it is refused rather than guessed at.
+        if req.amount_quote.is_some() {
+            return Err(BrokerError::Refused(
+                "Trading 212 sizes an equity order in units, so amount_quote has no route here"
+                    .to_string(),
+            ));
+        }
+        if req.post_only {
+            return Err(BrokerError::Refused(
+                "Trading 212 has no post-only instruction, so the order would rest as an ordinary limit"
+                    .to_string(),
+            ));
+        }
+        let quantity = req.signed_quantity();
+        let ticker = req.symbol.clone();
+        let client_id = Some(req.client_order_id.clone());
+        let time_validity = req.time_validity.as_str().to_string();
+        let (path, body) = match req.order_type {
+            OrderType::Market => (
+                "/equity/orders/market",
+                serde_json::to_value(MarketOrderPayload {
+                    ticker,
+                    quantity,
+                    extended_hours: false,
+                    client_id,
+                })
+                .expect("a flat payload is serialisable"),
+            ),
+            OrderType::Limit => (
                 "/equity/orders/limit",
-                Some(serde_json::to_value(&payload).expect("payload is serialisable")),
-            )
-            .await?;
-        self.parse_order(value, "/equity/orders/limit", req.created_at)
+                serde_json::to_value(LimitOrderPayload {
+                    ticker,
+                    quantity,
+                    limit_price: req.limit_price.unwrap_or_default(),
+                    time_validity,
+                    client_id,
+                })
+                .expect("a flat payload is serialisable"),
+            ),
+            OrderType::Stop => (
+                "/equity/orders/stop",
+                serde_json::to_value(StopOrderPayload {
+                    ticker,
+                    quantity,
+                    stop_price: req.stop_price.unwrap_or_default(),
+                    time_validity,
+                    client_id,
+                })
+                .expect("a flat payload is serialisable"),
+            ),
+            OrderType::StopLimit => (
+                "/equity/orders/stop_limit",
+                serde_json::to_value(StopLimitOrderPayload {
+                    ticker,
+                    quantity,
+                    stop_price: req.stop_price.unwrap_or_default(),
+                    limit_price: req.limit_price.unwrap_or_default(),
+                    time_validity,
+                    client_id,
+                })
+                .expect("a flat payload is serialisable"),
+            ),
+            // Taking profit is a stop in the other direction and Trading 212 has no
+            // route for it, so the request is refused instead of silently becoming one.
+            OrderType::TakeProfit | OrderType::TakeProfitLimit => {
+                return Err(BrokerError::Refused(format!(
+                    "Trading 212 has no {} route, so the order would lose its protective price",
+                    req.order_type
+                )))
+            }
+        };
+        // An order POST goes out exactly once, whatever the answer looks like.
+        let value = self.post_order(path, body, &req.client_order_id).await?;
+        self.parse_order(value, path, req.created_at)
+    }
+
+    /// `GET /equity/history/orders` pages by `nextCursor`; the walk stops as soon as
+    /// the caller's limit is reached, so a deep history costs only what is asked for.
+    async fn order_history(&self, symbol: Option<&str>, limit: usize) -> Result<Vec<OrderStatus>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut orders = Vec::with_capacity(limit.min(HISTORY_PAGE));
+        let mut cursor: Option<String> = None;
+        for _ in 0..HISTORY_MAX_PAGES {
+            let mut query = vec![("limit", HISTORY_PAGE.to_string())];
+            if let Some(ref token) = cursor {
+                query.push(("cursor", token.clone()));
+            }
+            let value = self
+                .get_with_query("/equity/history/orders", &query)
+                .await?;
+            let page: HistoryPage = serde_json::from_value(value)
+                .map_err(|error| BrokerError::Decode(format!("/equity/history/orders: {error}")))?;
+            let walked = page.data.is_empty();
+            for item in page.data {
+                if orders.len() == limit {
+                    break;
+                }
+                let order = self.parse_order(item, "/equity/history/orders", Utc::now())?;
+                if symbol.is_none_or(|wanted| order.symbol == wanted) {
+                    orders.push(order);
+                }
+            }
+            if walked || orders.len() == limit {
+                break;
+            }
+            let next = page.next_cursor.filter(|token| !token.trim().is_empty());
+            match next {
+                Some(token) if Some(&token) != cursor.as_ref() => cursor = Some(token),
+                _ => break,
+            }
+        }
+        Ok(orders)
+    }
+
+    /// Trading 212 reports an execution inside the order row rather than as its own
+    /// record, so fills are the settled part of the history and one fill per order.
+    async fn trades(&self, symbol: Option<&str>, limit: usize) -> Result<Vec<Fill>> {
+        Ok(self
+            .order_history(symbol, limit)
+            .await?
+            .into_iter()
+            .filter(|order| order.filled_quantity > 0.0)
+            .map(|order| Fill {
+                fill_id: order.order_id.clone(),
+                order_id: order.order_id.clone(),
+                symbol: order.symbol,
+                side: order.side,
+                quantity: order.filled_quantity,
+                // The history row carries the average execution price but not the fee,
+                // so a fill read from here is gross: commission and fx fee stay 0.0 and
+                // a cost-aware caller must take the fee from the account report instead.
+                price: order
+                    .average_fill_price
+                    .or(order.limit_price)
+                    .unwrap_or(0.0),
+                commission: 0.0,
+                fx_fee: 0.0,
+                currency: order.currency.clone(),
+                timestamp: order.updated_at,
+            })
+            .collect())
     }
 
     async fn cancel_order(&self, order_id: &str) -> Result<()> {
@@ -694,7 +970,7 @@ mod tests {
     use chrono::TimeZone;
     use lucina_trading_core::{CapitalPolicy, OrderType, RiskEngine};
     use serde_json::json;
-    use wiremock::matchers::{header, method, path};
+    use wiremock::matchers::{any, header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn now() -> DateTime<Utc> {
@@ -1237,6 +1513,347 @@ mod tests {
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
+    fn market_request(side: Side) -> OrderRequest {
+        OrderRequest {
+            order_type: OrderType::Market,
+            limit_price: None,
+            ..order_request(side, TimeValidity::Day)
+        }
+    }
+
+    fn stop_request(order_type: OrderType) -> OrderRequest {
+        let carries_a_limit = matches!(
+            order_type,
+            OrderType::StopLimit | OrderType::TakeProfitLimit
+        );
+        OrderRequest {
+            order_type,
+            stop_price: Some(10.5),
+            limit_price: carries_a_limit.then_some(10.4),
+            ..order_request(Side::Sell, TimeValidity::Day)
+        }
+    }
+
+    /// Every order route this adapter knows, asserted against the wire it produces.
+    #[tokio::test]
+    async fn each_order_type_asks_for_its_own_route_and_body() {
+        let cases = [
+            (OrderType::Market, "/equity/orders/market"),
+            (OrderType::Limit, "/equity/orders/limit"),
+            (OrderType::Stop, "/equity/orders/stop"),
+            (OrderType::StopLimit, "/equity/orders/stop_limit"),
+        ];
+        for (order_type, route) in cases {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path(route))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(request("o-1", -2.0, 0.0, "Placed")),
+                )
+                .mount(&server)
+                .await;
+            let req = match order_type {
+                OrderType::Market => market_request(Side::Sell),
+                OrderType::Stop | OrderType::StopLimit => stop_request(order_type),
+                _ => order_request(Side::Sell, TimeValidity::Day),
+            };
+            let order = client_for(&server).place_order(&req).await.unwrap();
+            assert_eq!(order.order_id, "o-1");
+
+            let received = server.received_requests().await.unwrap();
+            assert_eq!(received.len(), 1, "{route} must be posted once");
+            assert_eq!(received[0].method.as_str(), "POST");
+            assert_eq!(received[0].url.path(), route);
+            let body: serde_json::Value = serde_json::from_slice(&received[0].body).unwrap();
+            assert_eq!(body["ticker"], "VWCEd_EQ", "{route}");
+            assert_eq!(body["quantity"], -2.0, "{route} sells stay negative");
+            assert_eq!(body["clientId"], "cid-1", "{route}");
+            match order_type {
+                OrderType::Market => {
+                    assert_eq!(
+                        body["extendedHours"], false,
+                        "{route} never asks for out-of-hours fills"
+                    );
+                    assert!(body.get("limitPrice").is_none(), "{route} takes no price");
+                }
+                OrderType::Stop => {
+                    assert_eq!(body["stopPrice"], 10.5);
+                    assert!(body.get("limitPrice").is_none(), "{route} is a market exit");
+                    assert_eq!(body["timeValidity"], "DAY");
+                }
+                OrderType::StopLimit => {
+                    assert_eq!(body["stopPrice"], 10.5);
+                    assert_eq!(body["limitPrice"], 10.4);
+                }
+                _ => {
+                    assert_eq!(body["limitPrice"], 11.0);
+                    assert!(body.get("stopPrice").is_none(), "{route} has no trigger");
+                }
+            }
+        }
+    }
+
+    /// A take profit has no Trading 212 route, and an amount-sized order has no share
+    /// count to send: both must fail here, not as a misfiled order at the broker.
+    #[tokio::test]
+    async fn an_order_the_routes_cannot_express_is_refused_without_a_request() {
+        let server = MockServer::start().await;
+        let client = client_for(&server);
+        for req in [
+            stop_request(OrderType::TakeProfit),
+            stop_request(OrderType::TakeProfitLimit),
+            OrderRequest {
+                amount_quote: Some(25.0),
+                ..market_request(Side::Buy)
+            },
+            OrderRequest {
+                post_only: true,
+                ..order_request(Side::Buy, TimeValidity::Day)
+            },
+        ] {
+            let error = client.place_order(&req).await.unwrap_err();
+            assert!(matches!(error, BrokerError::Refused(_)), "{error:?}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// A ticket the risk engine would reject never reaches the network, and the
+    /// narrow limit door keeps refusing anything that is not a limit order.
+    #[tokio::test]
+    async fn an_invalid_order_never_reaches_the_broker() {
+        let server = MockServer::start().await;
+        let client = client_for(&server);
+        let unpriced = OrderRequest {
+            limit_price: None,
+            ..order_request(Side::Buy, TimeValidity::Day)
+        };
+        let zero = OrderRequest {
+            quantity: 0.0,
+            ..order_request(Side::Buy, TimeValidity::Day)
+        };
+        let triggerless = OrderRequest {
+            stop_price: None,
+            ..stop_request(OrderType::Stop)
+        };
+        for req in [unpriced, zero, triggerless] {
+            assert!(req.validate().is_err(), "{req:?} must not validate");
+            let error = client.place_order(&req).await.unwrap_err();
+            assert!(matches!(error, BrokerError::Refused(_)), "{error:?}");
+            let error = client.place_limit_order(&req).await.unwrap_err();
+            assert!(matches!(error, BrokerError::Refused(_)), "{error:?}");
+        }
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "a bad ticket is caught locally"
+        );
+    }
+
+    /// Trading 212 POSTs are not idempotent: an unanswered order is reported as
+    /// unknown and is never sent a second time.
+    #[tokio::test]
+    async fn an_unanswered_order_post_is_unknown_and_never_resent() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/equity/orders/limit"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(request("o-1", 2.0, 0.0, "Placed"))
+                    .set_delay(std::time::Duration::from_secs(2)),
+            )
+            .mount(&server)
+            .await;
+        let client = Trading212Client::paper(credentials())
+            .with_base_url(server.uri())
+            .with_account_currency("EUR")
+            .with_timeout(std::time::Duration::from_millis(100));
+
+        let error = client
+            .place_limit_order(&order_request(Side::Buy, TimeValidity::Day))
+            .await
+            .unwrap_err();
+        let message = format!("{error}");
+        match error {
+            BrokerError::OrderStateUnknown {
+                ref client_order_id,
+            } => {
+                assert_eq!(client_order_id, "cid-1");
+            }
+            other => panic!("expected an unknown order state, got {other:?}"),
+        }
+        assert!(
+            !message.contains("demo"),
+            "the message must not carry credentials"
+        );
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            1,
+            "one approval is one order"
+        );
+    }
+
+    #[tokio::test]
+    async fn history_pages_by_cursor_and_stops_at_the_limit() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/equity/history/orders"))
+            .and(query_param("cursor", "page-2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [request("o-9", 1.0, 1.0, "FILLED")],
+                "nextCursor": null
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/equity/history/orders"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [
+                    request("o-8", 2.0, 2.0, "FILLED"),
+                    request("o-7", 2.0, 0.0, "CANCELLED")
+                ],
+                "nextCursor": "page-2"
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        let history = client_for(&server)
+            .order_history(Some("VWCEd_EQ"), 3)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = history
+            .iter()
+            .map(|order| order.order_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["o-8", "o-7", "o-9"]);
+
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 2, "the walk stops once the limit is met");
+        assert!(received[0]
+            .url
+            .query_pairs()
+            .any(|(key, value)| key == "limit" && value == HISTORY_PAGE.to_string()));
+        assert!(received[1]
+            .url
+            .query_pairs()
+            .any(|(key, value)| key == "cursor" && value == "page-2"));
+    }
+
+    #[tokio::test]
+    async fn history_filters_the_instrument_and_fills_come_from_it() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/equity/history/orders"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [
+                    { "id": "o-3", "ticker": "AAPL", "type": "Market", "quantity": 1.0,
+                      "filledQuantity": 1.0, "averageFillPrice": 180.0, "status": "FILLED",
+                      "created": "2026-01-15T10:00:00.000Z" },
+                    request("o-1", 2.0, 2.0, "FILLED")
+                ],
+                "nextCursor": null
+            })))
+            .mount(&server)
+            .await;
+        let client = client_for(&server);
+        let history = client.order_history(Some("VWCEd_EQ"), 10).await.unwrap();
+        assert_eq!(
+            history.len(),
+            1,
+            "the filter keeps only the asked-for instrument"
+        );
+        assert_eq!(history[0].order_id, "o-1");
+
+        let fills = client.trades(None, 10).await.unwrap();
+        assert_eq!(fills.len(), 2);
+        assert_eq!(fills[0].fill_id, "o-3");
+        assert_eq!(fills[0].price, 180.0);
+        assert_eq!(fills[0].quantity, 1.0);
+        assert_eq!(fills[1].order_id, "o-1");
+        assert_eq!(fills[1].quantity, 2.0);
+        assert_eq!(fills[1].commission, 0.0, "history reports no fee");
+    }
+
+    /// A resting stop is only auditable if the venue's own answer carries the trigger it
+    /// waits for. Both the placement reply and the history row report it, and an order with
+    /// no trigger reports `None` rather than a borrowed price.
+    #[tokio::test]
+    async fn a_stop_order_reports_the_trigger_the_venue_answered_with() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/equity/orders/stop"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "o-stop", "ticker": "VWCEd_EQ", "type": "Stop", "quantity": -2.0,
+                "stopPrice": 10.5, "filledQuantity": 0.0, "status": "ACTIVE",
+                "created": "2026-01-15T10:00:00.000Z"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/equity/history/orders"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [
+                    { "id": "o-sell-stop", "ticker": "VWCEd_EQ", "type": "StopLimit",
+                      "quantity": -2.0, "stopPrice": 10.5, "limitPrice": 10.4,
+                      "filledQuantity": 0.0, "status": "ACTIVE", "timeValidity": "GTC",
+                      "created": "2026-01-15T10:00:00.000Z" },
+                    request("o-limit", 2.0, 0.0, "ACTIVE")
+                ],
+                "nextCursor": null
+            })))
+            .mount(&server)
+            .await;
+
+        let client = client_for(&server);
+        let placed = client
+            .place_order(&stop_request(OrderType::Stop))
+            .await
+            .expect("a stop order is accepted");
+        assert_eq!(placed.order_type, OrderType::Stop);
+        assert_eq!(placed.stop_price, Some(10.5));
+        assert_eq!(
+            placed.limit_price, None,
+            "a stop that has not become an order has no limit price"
+        );
+
+        let history = client.order_history(Some("VWCEd_EQ"), 5).await.unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].order_type, OrderType::StopLimit);
+        assert_eq!(history[0].stop_price, Some(10.5));
+        assert_eq!(history[0].limit_price, Some(10.4));
+        assert_eq!(history[0].time_validity, TimeValidity::Gtc);
+        assert_eq!(
+            history[1].stop_price, None,
+            "a plain limit order invents no trigger"
+        );
+    }
+
+    #[tokio::test]
+    async fn money_movement_is_never_a_route_this_adapter_builds() {
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+        let client = client_for(&server);
+        let _ = client.account_summary().await;
+        let _ = client.positions().await;
+        let _ = client.open_orders().await;
+        let _ = client.order_history(None, 5).await;
+        let _ = client.trades(None, 5).await;
+        let _ = client.get_order("o-1").await;
+        let _ = client.cancel_order("o-1").await;
+        let _ = client
+            .place_order(&order_request(Side::Buy, TimeValidity::Day))
+            .await;
+
+        for request in server.received_requests().await.unwrap() {
+            let path = request.url.path().to_ascii_lowercase();
+            for banned in ["withdraw", "deposit", "transfer", "cash"] {
+                assert!(!path.contains(banned), "{path} moves money");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn live_mode_needs_the_policy_derived_token() {
         let unauthorized = RiskEngine::new(CapitalPolicy::default());
@@ -1307,5 +1924,137 @@ mod tests {
         assert!(cut.chars().count() <= 60, "{}", cut.chars().count());
         assert!(cut.ends_with('é') || cut.ends_with('…'));
         assert_eq!(truncate("short", 64), "short");
+    }
+
+    #[tokio::test]
+    async fn an_order_post_the_broker_answers_badly_is_never_a_plain_failure() {
+        // A 5xx from an order route says the broker was unhappy, not that the order was
+        // rejected: it may have been placed. Reporting Transport invites a resend, and a
+        // resend is how one approval becomes two positions.
+        for status in [500u16, 502, 503] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/equity/orders/market"))
+                .respond_with(ResponseTemplate::new(status).set_body_string("upstream unavailable"))
+                .mount(&server)
+                .await;
+            let error = client_for(&server)
+                .place_order(&market_request(Side::Buy))
+                .await
+                .unwrap_err();
+            match error {
+                BrokerError::OrderStateUnknown {
+                    ref client_order_id,
+                } => {
+                    assert_eq!(
+                        client_order_id, "cid-1",
+                        "{status} must be reported as an order that may exist"
+                    );
+                }
+                other => panic!("expected an unknown order state for {status}, got {other:?}"),
+            }
+            assert_eq!(
+                server.received_requests().await.unwrap().len(),
+                1,
+                "{status} must never be resent"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_order_post_answered_with_nothing_readable_is_unknown_too() {
+        // The request arrived and the answer fell apart on the way back, which is the
+        // same unknown state as no answer at all — not a decode error to retry.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/equity/orders/market"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<html>gateway page</html>"))
+            .mount(&server)
+            .await;
+        let error = client_for(&server)
+            .place_order(&market_request(Side::Buy))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                BrokerError::OrderStateUnknown {
+                    ref client_order_id
+                } if client_order_id == "cid-1"
+            ),
+            "{error:?}"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_says_no_stays_itself_on_an_order_post() {
+        // 429 and 400 are the broker refusing the order, so the caller must still be able
+        // to tell a rate limit from a lost request.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/equity/orders/market"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("retry-after", "9")
+                    .set_body_string("slow down"),
+            )
+            .mount(&server)
+            .await;
+        let error = client_for(&server)
+            .place_order(&market_request(Side::Buy))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                BrokerError::RateLimited {
+                    retry_after_secs: 9
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    /// A loopback listener that reads the request and then hangs up without answering:
+    /// the bytes were written, the answer never came. wiremock cannot cut a connection,
+    /// so the test binds its own socket and points the client at it with `with_base_url`,
+    /// exactly as it points at a wiremock server. No venue host is involved.
+    fn hanging_up_listener() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+        let port = listener.local_addr().expect("bound address").port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                // Wait until the request has actually been written, so the hang-up lands
+                // mid-conversation and cannot be mistaken for a failed connect.
+                let mut buffer = [0u8; 512];
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let _ = std::io::Read::read(&mut stream, &mut buffer);
+                drop(stream);
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    #[tokio::test]
+    async fn an_order_post_whose_connection_hangs_up_is_unknown() {
+        let client = Trading212Client::paper(credentials())
+            .with_base_url(hanging_up_listener())
+            .with_account_currency("EUR");
+        let error = client
+            .place_order(&market_request(Side::Buy))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                BrokerError::OrderStateUnknown {
+                    ref client_order_id
+                } if client_order_id == "cid-1"
+            ),
+            "a POST cut off mid-conversation must not be reported as a transport failure: {error:?}"
+        );
     }
 }

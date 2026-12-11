@@ -24,7 +24,7 @@
 //! No deposit, withdrawal or transfer route exists in this module: the
 //! money-movement endpoints of the v2 API are absent from the code, not merely gated.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -38,11 +38,11 @@ use sha2::Sha256;
 
 use lucina_trading_core::types::is_currency_code;
 use lucina_trading_core::{
-    AccountSummary, Bar, ExecutionMode, MarketObservation, OrderRequest, OrderState, OrderStatus,
-    OrderType, Position, Side, TimeValidity,
+    AccountSummary, Bar, ExecutionMode, Fill, MarketObservation, OrderRequest, OrderState,
+    OrderStatus, OrderType, Position, Side, TimeValidity,
 };
 
-use crate::{Broker, BrokerError, LiveAuthorization, Result};
+use crate::{order_fate_unknown, Broker, BrokerError, LiveAuthorization, Result};
 
 /// The v2 REST root. Public market data needs no key; private reads and order
 /// mutations need the signed headers below.
@@ -83,6 +83,8 @@ pub const CANDLE_INTERVALS: [&str; 13] = [
 
 /// Most candles one request may ask for.
 pub const MAX_CANDLE_LIMIT: usize = 1000;
+/// Largest history page the exchange answers in one call.
+const HISTORY_PAGE_MAX: usize = 1000;
 
 const DEFAULT_RATE_LIMIT_WAIT_SECS: u64 = 60;
 const TICKER_PRICE_PATH: &str = "/ticker/price";
@@ -448,7 +450,15 @@ fn map_order_state(raw: &str, filled: f64, requested: f64) -> OrderState {
 /// Decimal text for Bitvavo's string-typed amounts: fixed notation, at most twelve
 /// decimals where the exchange needs eight, no trailing zeros.
 fn decimal_text(value: f64) -> String {
-    let mut text = format!("{value:.12}");
+    trim_decimals(format!("{value:.12}"))
+}
+
+/// Drop the padding of a fixed-notation decimal string. This is how a price or an amount
+/// loses the zeros its precision added, and it works on the text rather than re-printing
+/// the parsed number because a value like 43562.4 is not exactly representable and would
+/// come back with the float's own noise in the twelfth decimal.
+fn trim_decimals(text: String) -> String {
+    let mut text = text;
     if text.contains('.') {
         while text.ends_with('0') {
             text.pop();
@@ -461,6 +471,173 @@ fn decimal_text(value: f64) -> String {
         return "0".to_string();
     }
     text
+}
+
+/// How Bitvavo publishes one market's rounding.
+///
+/// Since v2.12.0 `pricePrecision` is always `null` and prices are validated against
+/// `tickSize` instead, so a price is snapped to that step rather than to a decimal count,
+/// while an amount and a quote amount keep their own decimal counts.
+#[derive(Clone, Copy, Debug)]
+struct MarketPrecision {
+    /// `tickSize`: the multiple a price has to land on, if the market states one at all.
+    tick: Option<Tick>,
+    /// `quantityDecimals`: how finely an amount of the base currency may be cut.
+    quantity: u32,
+    /// `notionalDecimals`: how finely an amount of the price currency may be cut.
+    notional: u32,
+}
+
+/// A documented price step: the multiple itself, and the decimals it is written with.
+#[derive(Clone, Copy, Debug)]
+struct Tick {
+    step: f64,
+    decimals: u32,
+}
+
+impl Tick {
+    /// Read a `tickSize` decimal string. The decimals come from the step itself rather
+    /// than from the text, so `"0.00010000"` is the four-decimal step it means.
+    fn parse(text: &str) -> Option<Self> {
+        let step: f64 = text.trim().parse().ok()?;
+        if !step.is_finite() || step <= 0.0 {
+            return None;
+        }
+        let decimals = decimal_text(step)
+            .split('.')
+            .nth(1)
+            .map_or(0, |tail| tail.chars().count());
+        Some(Self {
+            step,
+            decimals: decimals as u32,
+        })
+    }
+}
+
+impl MarketPrecision {
+    /// A price on this market's tick. A market that states no `tickSize` is a refusal
+    /// rather than a guess: without the step there is no way to know what price the
+    /// exchange would take, and an order placed at an invented rounding is not the order
+    /// the strategy asked for.
+    fn price(&self, value: f64, what: &str, market: &str) -> Result<String> {
+        match self.tick {
+            Some(tick) => priced(value, tick, what, market),
+            None => Err(BrokerError::Refused(format!(
+                "{market}: Bitvavo lists no tickSize for it, so a {what} cannot be rounded to a \
+                 price the exchange would accept ({market} was not sent)"
+            ))),
+        }
+    }
+}
+
+/// Precision assumed for a market that lists itself without saying. Eight decimals is
+/// the widest Bitvavo ever allows, so nothing a market accepts is refused for it.
+const FALLBACK_PRECISION: u32 = 8;
+
+/// Rounding an amount or a price to the market's precision may not move it further than
+/// this fraction of itself. Past that the order on the exchange is not the order the
+/// strategy asked for, so it is refused instead.
+const MAX_ROUNDING_DRIFT: f64 = 0.005;
+
+/// Amounts and prices are sent at the market's own precision, as fixed decimal strings.
+///
+/// Exponent form is never produced: the value is printed positionally at the market's
+/// decimal count and read back, so `1.2e-7` on a market that takes five decimals is a
+/// refusal rather than a silent `0`.
+fn sized(value: f64, decimals: u32, what: &str, market: &str) -> Result<String> {
+    positive(value, what, market)?;
+    fit(value, value, decimals, what, market)
+}
+
+/// A price on the market's tick: the nearest multiple of `tickSize`, printed with the
+/// tick's own decimals. The drift limit is measured from the price the strategy asked for,
+/// not from the tick it was snapped to, because a step coarse enough to move the order is a
+/// refusal and not a rounding.
+fn priced(value: f64, tick: Tick, what: &str, market: &str) -> Result<String> {
+    positive(value, what, market)?;
+    let snapped = (value / tick.step).round() * tick.step;
+    fit(value, snapped, tick.decimals, what, market)
+}
+
+/// Refuse a value the exchange could never take: an amount or price must be positive.
+fn positive(value: f64, what: &str, market: &str) -> Result<()> {
+    if !value.is_finite() || value <= 0.0 {
+        return Err(BrokerError::Refused(format!(
+            "{market}: a {what} of '{}' is not a positive amount",
+            decimal_text(value)
+        )));
+    }
+    Ok(())
+}
+
+/// Print `snapped` at `decimals` and refuse it if that moved `value` too far.
+fn fit(value: f64, snapped: f64, decimals: u32, what: &str, market: &str) -> Result<String> {
+    let decimals = decimals.min(FALLBACK_PRECISION) as usize;
+    let rounded_text = format!("{:.1$}", snapped, decimals);
+    let rounded: f64 = rounded_text
+        .parse()
+        .map_err(|error: std::num::ParseFloatError| {
+            BrokerError::Decode(format!(
+                "{market}: {what} '{rounded_text}' does not read back: {error}"
+            ))
+        })?;
+    let drift = (rounded - value).abs();
+    if rounded <= 0.0 || drift > value * MAX_ROUNDING_DRIFT {
+        return Err(BrokerError::Refused(format!(
+            "{market}: a {what} of {} would have to be sent as {rounded_text}, which moves it \
+             by {}% — past the {}% this client will round",
+            decimal_text(value),
+            decimal_text(drift / value * 100.0),
+            decimal_text(MAX_ROUNDING_DRIFT * 100.0)
+        )));
+    }
+    Ok(trim_decimals(rounded_text))
+}
+
+/// The `orderType` Bitvavo answers to, per order type this crate speaks.
+fn order_type_route(order_type: OrderType) -> &'static str {
+    match order_type {
+        OrderType::Limit => "limit",
+        OrderType::Market => "market",
+        OrderType::Stop => "stopLoss",
+        OrderType::StopLimit => "stopLossLimit",
+        OrderType::TakeProfit => "takeProfit",
+        OrderType::TakeProfitLimit => "takeProfitLimit",
+    }
+}
+
+/// `GET /markets` as a lookup table. A market that is absent from the reply stays
+/// absent: an unlisted market has no precision to honour, and inventing one would put an
+/// order on an instrument nobody checked.
+///
+/// `pricePrecision` is not read at all. Bitvavo v2.12.0 answers with `null` there and
+/// validates prices against `tickSize`, so a client that rounded by the old field would
+/// send prices the exchange rejects.
+fn market_precisions(value: &Value) -> BTreeMap<String, MarketPrecision> {
+    let mut table = BTreeMap::new();
+    let Some(rows) = value.as_array() else {
+        return table;
+    };
+    for row in rows {
+        let Some(symbol) = string_of(row, &["symbol", "market"]) else {
+            continue;
+        };
+        let digits = |keys: &[&str]| {
+            whole_of(row, keys)
+                .filter(|value| (0..=FALLBACK_PRECISION as i64).contains(value))
+                .map(|value| value as u32)
+                .unwrap_or(FALLBACK_PRECISION)
+        };
+        table.insert(
+            symbol.to_ascii_uppercase(),
+            MarketPrecision {
+                tick: string_of(row, &["tickSize"]).and_then(|text| Tick::parse(&text)),
+                quantity: digits(&["quantityDecimals", "quantityPrecision"]),
+                notional: digits(&["notionalDecimals", "notionalPrecision"]),
+            },
+        );
+    }
+    table
 }
 
 /// How long to wait after a 429. A `retry-after` wins, then the documented
@@ -577,6 +754,8 @@ pub struct BitvavoClient {
     credentials: Option<BitvavoCredentials>,
     access_window: String,
     markets: Mutex<MarketMemory>,
+    operator_id: Option<i64>,
+    precisions: Mutex<Option<BTreeMap<String, MarketPrecision>>>,
 }
 
 impl fmt::Debug for BitvavoClient {
@@ -622,6 +801,8 @@ impl BitvavoClient {
             credentials,
             access_window: DEFAULT_ACCESS_WINDOW_MS.to_string(),
             markets: Mutex::new(MarketMemory::default()),
+            operator_id: None,
+            precisions: Mutex::new(None),
         }
     }
 
@@ -646,16 +827,26 @@ impl BitvavoClient {
         self
     }
 
-    /// One request. `signed` routes get the four `Bitvavo-Access-*` headers; public
-    /// market data deliberately goes out bare, so a skewed local clock can never
-    /// turn a quote read into an authentication failure.
-    async fn send(
+    /// Name the account that owns an order. Bitvavo requires an integer `operatorId`
+    /// on `POST /order`, so a client built without one refuses every placement locally
+    /// rather than sending a body the exchange rejects: the operator, not the venue,
+    /// decides which account the strategy trades.
+    pub fn with_operator_id(mut self, operator_id: i64) -> Self {
+        self.operator_id = Some(operator_id);
+        self
+    }
+
+    /// Build one request. `signed` routes get the four `Bitvavo-Access-*` headers over
+    /// the exact method, path, query and body bytes that are about to go out; public
+    /// market data deliberately goes out bare, so a skewed local clock can never turn
+    /// a quote read into an authentication failure.
+    fn builder(
         &self,
-        method: reqwest::Method,
+        method: &reqwest::Method,
         path_with_query: &str,
-        body: Option<String>,
+        body: Option<&str>,
         signed: bool,
-    ) -> Result<Value> {
+    ) -> Result<reqwest::RequestBuilder> {
         let url = format!("{}{path_with_query}", self.base_url);
         let mut request = self
             .http
@@ -672,7 +863,7 @@ impl BitvavoClient {
                 timestamp,
                 method.as_str(),
                 path_with_query,
-                body.as_deref().unwrap_or_default(),
+                body.unwrap_or_default(),
             )?;
             request = request
                 .header(HEADER_KEY, credentials.api_key())
@@ -683,10 +874,13 @@ impl BitvavoClient {
         if let Some(body) = body {
             request = request
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(body);
+                .body(body.to_string());
         }
+        Ok(request)
+    }
 
-        let response = request.send().await.map_err(BrokerError::Transport)?;
+    /// Status, rate limit and payload, the same way for every route.
+    async fn read(response: reqwest::Response, path_with_query: &str) -> Result<Value> {
         let status = response.status();
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
             return Err(BrokerError::RateLimited {
@@ -708,6 +902,55 @@ impl BitvavoClient {
         serde_json::from_str(&text).map_err(|error| {
             BrokerError::Decode(format!("cannot decode {path_with_query}: {error}"))
         })
+    }
+
+    /// One request.
+    async fn send(
+        &self,
+        method: reqwest::Method,
+        path_with_query: &str,
+        body: Option<String>,
+        signed: bool,
+    ) -> Result<Value> {
+        let response = self
+            .builder(&method, path_with_query, body.as_deref(), signed)?
+            .send()
+            .await
+            .map_err(BrokerError::Transport)?;
+        Self::read(response, path_with_query).await
+    }
+
+    /// `POST /order`, sent exactly once. Bitvavo accepts the same `clientOrderId`
+    /// twice and has no dedupe that survives a lost answer, so a request whose reply
+    /// never arrived is reported as unknown instead of retried: a retry would be a
+    /// second order the owner never approved.
+    async fn post_order(&self, body: String, client_order_id: &str) -> Result<Value> {
+        let response = match self
+            .builder(&reqwest::Method::POST, "/order", Some(&body), true)?
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            // Nothing reached the exchange, so nothing can have been placed.
+            Err(error) if error.is_connect() => return Err(BrokerError::Transport(error)),
+            // A timeout, a reset after the request was written, anything else: Bitvavo has
+            // no dedupe that survives a lost answer, so the order may exist and a resend
+            // would place a second one nobody approved.
+            Err(_) => return Err(order_fate_unknown(client_order_id)),
+        };
+        if response.status().is_server_error() {
+            // The exchange was unhappy after the request arrived; it may still have taken it.
+            return Err(order_fate_unknown(client_order_id));
+        }
+        // A refusal (4xx) or a rate limit is an answer that says no, so it stays itself.
+        // Anything `read` reports beyond that — a truncated body, an undecodable payload —
+        // happened after the POST was sent, so the fate is unknown.
+        Self::read(response, "/order")
+            .await
+            .map_err(|error| match error {
+                BrokerError::Status { .. } | BrokerError::RateLimited { .. } => error,
+                _ => order_fate_unknown(client_order_id),
+            })
     }
 
     /// Unsigned GET: public routes need no key, and sending one would only add a
@@ -817,10 +1060,14 @@ impl BitvavoClient {
             millis_to_datetime(whole_of(&object, &["updated", "timestampUpdated"])).or(created_at);
         let order_type = match string_of(&object, &["orderType", "type"])
             .as_deref()
-            .map(str::to_ascii_lowercase)
+            .map(|raw| raw.to_ascii_lowercase().replace([' ', '-', '_'], ""))
             .as_deref()
         {
             Some("market") => OrderType::Market,
+            Some("stoploss") => OrderType::Stop,
+            Some("stoplosslimit") => OrderType::StopLimit,
+            Some("takeprofit") => OrderType::TakeProfit,
+            Some("takeprofitlimit") => OrderType::TakeProfitLimit,
             _ => OrderType::Limit,
         };
 
@@ -843,6 +1090,9 @@ impl BitvavoClient {
             requested_quantity: requested,
             filled_quantity: filled,
             limit_price: decimal_of(&object, &["price", "limitPrice"]),
+            // Bitvavo calls a stop or take-profit trigger `triggerAmount`; a plain limit
+            // or market order has none and reports `None` rather than a borrowed price.
+            stop_price: decimal_of(&object, &["triggerAmount", "stopPrice"]),
             average_fill_price: decimal_of(&object, &["avgPrice", "averageFillPrice"]),
             state: map_order_state(&raw_status, filled, requested),
             status_message: (!raw_status.trim().is_empty()).then_some(raw_status),
@@ -892,6 +1142,54 @@ impl BitvavoClient {
                 "{PAPER_ORDER_REFUSAL} ({action} was not sent)"
             ))),
         }
+    }
+
+    /// `GET /markets`, once per client and then cached: no order may be rounded by a
+    /// precision this client has not read from the venue, and asking on every order
+    /// would spend the rate limit that trading needs.
+    ///
+    /// A market missing from the cached table is refused. The lookup never re-fetches,
+    /// so a client that has already asked knows the market is not listed.
+    async fn market_precision(&self, market: &str) -> Result<MarketPrecision> {
+        let cached = self
+            .precisions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .and_then(|table| table.get(market).copied());
+        if let Some(precision) = cached {
+            return Ok(precision);
+        }
+        if self.table_is_cached() {
+            return Err(BrokerError::Refused(format!(
+                "{market} is not a market Bitvavo lists, so it has no precision to honour"
+            )));
+        }
+        let value = self.get_public("/markets").await?;
+        if !value.is_array() {
+            return Err(BrokerError::Decode(format!(
+                "expected /markets to answer with an array, got {}",
+                short_type(&value)
+            )));
+        }
+        let table = market_precisions(&value);
+        let precision = table.get(market).copied();
+        *self
+            .precisions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(table);
+        precision.ok_or_else(|| {
+            BrokerError::Refused(format!(
+                "{market} is not a market Bitvavo lists, so it has no precision to honour"
+            ))
+        })
+    }
+
+    fn table_is_cached(&self) -> bool {
+        self.precisions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
     }
 
     /// `GET /time`: the exchange clock in epoch milliseconds.
@@ -1119,29 +1417,100 @@ impl Broker for BitvavoClient {
             .collect())
     }
 
-    /// `POST /order` with `orderType: limit`. Refused outright unless this client was
-    /// built with a [`LiveAuthorization`].
+    /// `POST /order` with `orderType: limit`: the narrow door the risk engine has always
+    /// known. Anything else is refused by name, and a limit order goes through
+    /// [`Broker::place_order`] so that both doors put the same body on the wire.
     async fn place_limit_order(&self, req: &OrderRequest) -> Result<OrderStatus> {
+        if req.order_type != OrderType::Limit {
+            return Err(BrokerError::Refused(format!(
+                "place_limit_order submits a limit order, not a {}",
+                req.order_type
+            )));
+        }
+        // Checked here rather than inherited from place_order: whoever knocks on this door
+        // is told that this door was the one they were refused at.
+        self.require_live("place_limit_order")?;
+        self.place_order(req).await
+    }
+
+    /// `POST /order`, for every order type Bitvavo speaks. The request is validated, the
+    /// live seal checked, the operator named and the market's own precision read before a
+    /// single byte leaves the process, so a refusal can never be a half-submitted order.
+    ///
+    /// The body is sent exactly once: Bitvavo does not deduplicate a lost answer, so a
+    /// timeout is reported as unknown rather than retried into a second order.
+    async fn place_order(&self, req: &OrderRequest) -> Result<OrderStatus> {
         if let Err(reason) = req.validate() {
-            return Err(BrokerError::Refused(reason));
+            return Err(BrokerError::Refused(reason.join("; ")));
         }
         let market = normalize_market(&req.symbol)?;
-        self.require_live("place_limit_order")?;
-        let Some(limit_price) = req.limit_price else {
-            return Err(BrokerError::Refused(
-                "a limit order needs a limit price".to_string(),
-            ));
+        self.require_live("place_order")?;
+        let Some(operator_id) = self.operator_id else {
+            return Err(BrokerError::Refused(format!(
+                "Bitvavo requires an integer operatorId on every order and this client has \
+                 none; build it with `with_operator_id` ({market} was not sent)"
+            )));
         };
+        let precision = self.market_precision(&market).await?;
 
         let mut payload = serde_json::Map::new();
         payload.insert("market".into(), Value::String(market.clone()));
         payload.insert("side".into(), Value::String(req.side.as_str().to_string()));
-        payload.insert("orderType".into(), Value::String("limit".to_string()));
-        payload.insert("amount".into(), Value::String(decimal_text(req.quantity)));
-        payload.insert("price".into(), Value::String(decimal_text(limit_price)));
-        // Bitvavo has no day validity: a `Day` request becomes a resting GTC order,
-        // which is why the live path is gated by policy rather than by a flag.
-        payload.insert("timeInForce".into(), Value::String("GTC".to_string()));
+        payload.insert(
+            "orderType".into(),
+            Value::String(order_type_route(req.order_type).to_string()),
+        );
+        payload.insert("operatorId".into(), Value::from(operator_id));
+        if req.order_type == OrderType::Market {
+            if let Some(amount_quote) = req.amount_quote {
+                // A quote-sized market order spends the market's price currency, so it
+                // takes `notionalDecimals` rather than the base currency's count.
+                payload.insert(
+                    "amountQuote".into(),
+                    Value::String(sized(
+                        amount_quote,
+                        precision.notional,
+                        "amountQuote",
+                        &market,
+                    )?),
+                );
+            } else {
+                payload.insert(
+                    "amount".into(),
+                    Value::String(sized(req.quantity, precision.quantity, "amount", &market)?),
+                );
+            }
+        } else {
+            payload.insert(
+                "amount".into(),
+                Value::String(sized(req.quantity, precision.quantity, "amount", &market)?),
+            );
+        }
+        if let Some(limit_price) = req.limit_price {
+            payload.insert(
+                "price".into(),
+                Value::String(precision.price(limit_price, "limit price", &market)?),
+            );
+        }
+        if let Some(trigger) = req.stop_price {
+            payload.insert(
+                "triggerAmount".into(),
+                Value::String(precision.price(trigger, "triggerAmount", &market)?),
+            );
+            payload.insert("triggerType".into(), Value::String("price".to_string()));
+            payload.insert(
+                "triggerReference".into(),
+                Value::String("lastTrade".to_string()),
+            );
+        }
+        if req.order_type == OrderType::Limit {
+            // Bitvavo has no day validity: a `Day` request becomes a resting GTC order,
+            // which is why the live path is gated by policy rather than by a flag.
+            payload.insert("timeInForce".into(), Value::String("GTC".to_string()));
+            if req.post_only {
+                payload.insert("postOnly".into(), Value::Bool(true));
+            }
+        }
         if uuid_shape(&req.client_order_id) {
             payload.insert(
                 "clientOrderId".into(),
@@ -1150,9 +1519,7 @@ impl Broker for BitvavoClient {
         }
         let body = serde_json::to_string(&Value::Object(payload))
             .map_err(|error| BrokerError::Decode(format!("order payload: {error}")))?;
-        let value = self
-            .send(reqwest::Method::POST, "/order", Some(body), true)
-            .await?;
+        let value = self.post_order(body, &req.client_order_id).await?;
         self.parse_order(value, "/order", req.created_at)
     }
 
@@ -1203,6 +1570,83 @@ impl Broker for BitvavoClient {
             .await?;
         self.parse_order(value, "/order", Utc::now())
     }
+
+    /// `GET /orders?market=...&limit=...`: orders the exchange still remembers,
+    /// newest first. A read, so `PAPER` may call it too.
+    async fn order_history(&self, symbol: Option<&str>, limit: usize) -> Result<Vec<OrderStatus>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let value = self
+            .get_signed("/orders", &history_query(symbol, limit)?)
+            .await?;
+        let mut orders = list_rows(&value, "/orders")?
+            .into_iter()
+            .map(|row| self.parse_order(row, "/orders", Utc::now()))
+            .collect::<Result<Vec<OrderStatus>>>()?;
+        // The exchange pages by time, but a `market` filter can leave the answer
+        // unordered, so recency is established here rather than trusted.
+        orders.sort_by_key(|order| std::cmp::Reverse(order.created_at));
+        orders.truncate(limit);
+        Ok(orders)
+    }
+
+    /// `GET /trades?market=...&limit=...`: executions with the fee actually charged,
+    /// newest first.
+    async fn trades(&self, symbol: Option<&str>, limit: usize) -> Result<Vec<Fill>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let value = self
+            .get_signed("/trades", &history_query(symbol, limit)?)
+            .await?;
+        let mut fills = list_rows(&value, "/trades")?
+            .into_iter()
+            .filter_map(|row| {
+                let market = string_of(&row, &["market", "term"]).unwrap_or_default();
+                let quantity = decimal_of(&row, &["amount"]).filter(|amount| *amount > 0.0)?;
+                let price = decimal_of(&row, &["price"]).filter(|price| *price > 0.0)?;
+                let side = match string_of(&row, &["side"])
+                    .as_deref()
+                    .map(str::to_ascii_lowercase)
+                    .as_deref()
+                {
+                    Some("buy") => Side::Buy,
+                    Some("sell") => Side::Sell,
+                    _ => return None,
+                };
+                Some(Fill {
+                    fill_id: string_of(&row, &["tradeId", "id"])?,
+                    order_id: string_of(&row, &["orderId"]).unwrap_or_default(),
+                    symbol: market.clone(),
+                    side,
+                    quantity,
+                    price,
+                    commission: decimal_of(&row, &["feeCost"]).unwrap_or(0.0).max(0.0),
+                    // Bitvavo charges the fee in the market's quote asset, so there is
+                    // no conversion to price separately here.
+                    fx_fee: 0.0,
+                    currency: market_quote_currency(&market).unwrap_or("EUR").to_string(),
+                    timestamp: millis_to_datetime(whole_of(&row, &["timestamp"]))
+                        .unwrap_or_else(Utc::now),
+                })
+            })
+            .collect::<Vec<Fill>>();
+        fills.sort_by_key(|fill| std::cmp::Reverse(fill.timestamp));
+        fills.truncate(limit);
+        Ok(fills)
+    }
+}
+
+/// Query for the two history routes: the market the caller named, when it named one,
+/// and the page size. A bad market is refused before any request.
+fn history_query(symbol: Option<&str>, limit: usize) -> Result<Vec<(&'static str, String)>> {
+    let mut query = Vec::new();
+    if let Some(symbol) = symbol {
+        query.push(("market", normalize_market(symbol)?));
+    }
+    query.push(("limit", limit.min(HISTORY_PAGE_MAX).to_string()));
+    Ok(query)
 }
 
 /// Bitvavo documents `clientOrderId` as a UUID, so anything else is left out rather
@@ -1246,7 +1690,9 @@ mod tests {
     }
 
     fn live(server: &MockServer) -> BitvavoClient {
-        BitvavoClient::live(credentials(), authorization()).with_base_url(server.uri())
+        BitvavoClient::live(credentials(), authorization())
+            .with_base_url(server.uri())
+            .with_operator_id(1)
     }
 
     fn authorization() -> LiveAuthorization {
@@ -1708,6 +2154,13 @@ mod tests {
     #[tokio::test]
     async fn live_mode_posts_the_signed_order_payload() {
         let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/markets"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"symbol": "BTC-EUR", "pricePrecision": null, "tickSize": "0.0001", "quantityDecimals": 8, "notionalDecimals": 8}
+            ])))
+            .mount(&server)
+            .await;
         Mock::given(method("POST"))
             .and(path("/order"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -1730,8 +2183,9 @@ mod tests {
         assert_eq!(order.created_at, now());
 
         let received = server.received_requests().await.unwrap();
-        assert_eq!(received.len(), 1);
-        let request = &received[0];
+        assert_eq!(received.len(), 2, "the market table is read once");
+        assert_eq!(received[0].url.path(), "/markets");
+        let request = &received[1];
         let body: Value = request.body_json().unwrap();
         assert_eq!(body["market"], json!("BTC-EUR"));
         assert_eq!(body["side"], json!("buy"));
@@ -1751,6 +2205,13 @@ mod tests {
     #[tokio::test]
     async fn a_uuid_client_order_id_is_echoed_and_remembered_for_the_cancel() {
         let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/markets"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"symbol": "BTC-EUR", "pricePrecision": null, "tickSize": "0.0001", "quantityDecimals": 8, "notionalDecimals": 8}
+            ])))
+            .mount(&server)
+            .await;
         Mock::given(method("POST"))
             .and(path("/order"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -1783,16 +2244,17 @@ mod tests {
         let received = server.received_requests().await.unwrap();
         assert_eq!(
             received.len(),
-            2,
+            3,
             "the market was remembered, not re-queried"
         );
-        assert_eq!(received[1].method.as_str(), "DELETE");
-        let raw = String::from_utf8(received[0].body.clone()).unwrap();
+        assert_eq!(received[0].url.path(), "/markets");
+        assert_eq!(received[2].method.as_str(), "DELETE");
+        let raw = String::from_utf8(received[1].body.clone()).unwrap();
         assert!(
             raw.contains("3f2504e0-4f89-11d3-9a0c-0305e82c3301"),
             "{raw}"
         );
-        let delete = &received[1];
+        let delete = &received[2];
         assert_eq!(
             header_of(delete, HEADER_SIGNATURE),
             signature(
@@ -2103,6 +2565,402 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn history_and_fills_are_signed_reads_of_their_own_routes() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/orders"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"orderId": "o-2", "market": "BTC-EUR", "side": "buy", "orderType": "stopLossLimit",
+                 "amount": "0.5", "amountRemaining": "0.5", "price": "88000", "status": "awaitingTrigger",
+                 "created": (now() - chrono::Duration::hours(1)).timestamp_millis().to_string()},
+                {"orderId": "o-1", "market": "BTC-EUR", "side": "sell", "orderType": "limit",
+                 "amount": "0.25", "amountRemaining": "0", "price": "90000", "status": "filled",
+                 "created": now().timestamp_millis().to_string()}
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/trades"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"tradeId": "t-1", "orderId": "o-1", "market": "BTC-EUR", "side": "sell",
+                 "amount": "0.25", "price": "89000", "feeCost": "0.09",
+                 "timestamp": (now() - chrono::Duration::hours(2)).timestamp_millis()},
+                {"tradeId": "t-2", "orderId": "o-1", "market": "BTC-EUR", "side": "sell",
+                 "amount": "0.25", "price": "90000", "feeCost": "0.1",
+                 "timestamp": now().timestamp_millis()}
+            ])))
+            .mount(&server)
+            .await;
+
+        let client = paper(&server);
+        let history = client.order_history(Some("BTC-EUR"), 2).await.unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].order_id, "o-1", "the newest order comes first");
+        assert_eq!(history[0].state, OrderState::Filled);
+        assert_eq!(history[1].order_type, OrderType::StopLimit);
+        assert_eq!(history[1].state, OrderState::Pending);
+        assert_eq!(history[1].limit_price, Some(88_000.0));
+
+        let fills = client.trades(Some("BTC-EUR"), 1).await.unwrap();
+        assert_eq!(fills.len(), 1, "the caller asked for one");
+        assert_eq!(fills[0].fill_id, "t-2");
+        assert_eq!(fills[0].order_id, "o-1");
+        assert_eq!(fills[0].quantity, 0.25);
+        assert_eq!(fills[0].price, 90_000.0);
+        assert_eq!(fills[0].commission, 0.1);
+        assert_eq!(fills[0].currency, "EUR");
+        assert_eq!(fills[0].timestamp, now());
+
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 2);
+        assert_eq!(received[0].url.path(), "/orders");
+        assert_eq!(received[1].url.path(), "/trades");
+        for request in &received {
+            let market = request
+                .url
+                .query_pairs()
+                .find(|(key, _)| key == "market")
+                .expect("the named market is part of the query");
+            assert_eq!(&*market.1, "BTC-EUR");
+            assert!(
+                !header_of(request, HEADER_SIGNATURE).is_empty(),
+                "an account history is not public data"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_history_read_refuses_a_market_it_cannot_name_before_any_request() {
+        let server = MockServer::start().await;
+        let client = paper(&server);
+        for symbol in ["BTC;EUR", "BTC EUR", "btc-eur-eur", ""] {
+            let history = client.order_history(Some(symbol), 10).await.unwrap_err();
+            assert!(matches!(history, BrokerError::Refused(_)), "{history}");
+            let trades = client.trades(Some(symbol), 10).await.unwrap_err();
+            assert!(matches!(trades, BrokerError::Refused(_)), "{trades}");
+        }
+        assert!(client.order_history(None, 0).await.unwrap().is_empty());
+        assert!(client.trades(None, 0).await.unwrap().is_empty());
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "a read that cannot be named must not open a socket"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_order_this_client_cannot_place_is_refused_without_a_request() {
+        let server = MockServer::start().await;
+        let req = OrderRequest {
+            order_type: OrderType::Market,
+            ..limit_order(Side::Buy)
+        };
+        let client = paper(&server);
+        let error = client.place_order(&req).await.unwrap_err();
+        assert!(matches!(error, BrokerError::Refused(_)), "{error}");
+        let error = client.place_limit_order(&req).await.unwrap_err();
+        assert!(matches!(error, BrokerError::Refused(_)), "{error}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// Every order type this crate speaks, on the wire: one route, one body each, signed
+    /// over the exact bytes that went out, and the market table read once for all of them.
+    #[tokio::test]
+    async fn each_order_type_posts_the_payload_bitvavo_documents() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/markets"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"symbol": "BTC-EUR", "pricePrecision": null, "tickSize": "0.1", "quantityDecimals": 5, "notionalDecimals": 2},
+                {"symbol": "ETH-EUR", "pricePrecision": null, "tickSize": "0.01", "quantityDecimals": 4, "notionalDecimals": 2}
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/order"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "orderId": "o-11", "market": "BTC-EUR", "side": "buy",
+                "orderType": "stopLossLimit", "amount": "0.5", "amountRemaining": "0.5",
+                "price": "89000", "triggerAmount": "88000", "status": "awaitingTrigger",
+                "created": now().timestamp_millis().to_string()
+            })))
+            .mount(&server)
+            .await;
+
+        let market = OrderRequest {
+            order_type: OrderType::Market,
+            quantity: 0.5,
+            limit_price: None,
+            ..limit_order(Side::Buy)
+        };
+        let sized_in_euro = OrderRequest {
+            quantity: 0.0,
+            amount_quote: Some(500.0),
+            ..market.clone()
+        };
+        let post_only = OrderRequest {
+            post_only: true,
+            ..limit_order(Side::Sell)
+        };
+        let stop = OrderRequest {
+            order_type: OrderType::Stop,
+            stop_price: Some(88_000.0),
+            limit_price: None,
+            ..limit_order(Side::Buy)
+        };
+        let stop_limit = OrderRequest {
+            order_type: OrderType::StopLimit,
+            stop_price: Some(88_000.0),
+            ..limit_order(Side::Buy)
+        };
+        let take_profit = OrderRequest {
+            order_type: OrderType::TakeProfit,
+            stop_price: Some(95_000.0),
+            limit_price: None,
+            ..limit_order(Side::Sell)
+        };
+        let take_profit_limit = OrderRequest {
+            order_type: OrderType::TakeProfitLimit,
+            stop_price: Some(95_000.0),
+            ..limit_order(Side::Sell)
+        };
+
+        let client = live(&server);
+        let placed = client
+            .place_order(&stop_limit)
+            .await
+            .expect("a live client with an operator places a stop limit");
+        assert_eq!(placed.order_id, "o-11");
+        assert_eq!(
+            placed.state,
+            OrderState::Pending,
+            "awaitingTrigger is not filled"
+        );
+        assert_eq!(placed.order_type, OrderType::StopLimit);
+        assert_eq!(placed.limit_price, Some(89_000.0));
+        assert_eq!(placed.stop_price, Some(88_000.0), "the trigger reads back");
+        assert_eq!(placed.requested_quantity, 0.5);
+        assert_eq!(placed.filled_quantity, 0.0);
+        assert_eq!(placed.currency, "EUR");
+
+        for req in [
+            &market,
+            &sized_in_euro,
+            &post_only,
+            &stop,
+            &stop_limit,
+            &take_profit,
+            &take_profit_limit,
+        ] {
+            client.place_order(req).await.expect("a validated order");
+        }
+
+        let received = server.received_requests().await.unwrap();
+        let posts: Vec<&Request> = received
+            .iter()
+            .filter(|request| request.url.path() == "/order")
+            .collect();
+        assert_eq!(
+            posts.len(),
+            8,
+            "one POST per placement, including the probe"
+        );
+        let expected = [
+            json!({"market": "BTC-EUR", "side": "buy", "orderType": "market",
+                   "operatorId": 1, "amount": "0.5"}),
+            json!({"market": "BTC-EUR", "side": "buy", "orderType": "market",
+                   "operatorId": 1, "amountQuote": "500"}),
+            json!({"market": "BTC-EUR", "side": "sell", "orderType": "limit",
+                   "operatorId": 1, "amount": "0.5", "price": "90000",
+                   "timeInForce": "GTC", "postOnly": true}),
+            json!({"market": "BTC-EUR", "side": "buy", "orderType": "stopLoss",
+                   "operatorId": 1, "amount": "0.5", "triggerAmount": "88000",
+                   "triggerType": "price", "triggerReference": "lastTrade"}),
+            json!({"market": "BTC-EUR", "side": "buy", "orderType": "stopLossLimit",
+                   "operatorId": 1, "amount": "0.5", "price": "90000",
+                   "triggerAmount": "88000", "triggerType": "price",
+                   "triggerReference": "lastTrade"}),
+            json!({"market": "BTC-EUR", "side": "sell", "orderType": "takeProfit",
+                   "operatorId": 1, "amount": "0.5", "triggerAmount": "95000",
+                   "triggerType": "price", "triggerReference": "lastTrade"}),
+            json!({"market": "BTC-EUR", "side": "sell", "orderType": "takeProfitLimit",
+                   "operatorId": 1, "amount": "0.5", "price": "90000",
+                   "triggerAmount": "95000", "triggerType": "price",
+                   "triggerReference": "lastTrade"}),
+        ];
+        for (request, expected) in posts[1..].iter().zip(expected) {
+            assert_eq!(request.method.as_str(), "POST");
+            assert_eq!(
+                request.body_json::<Value>().unwrap(),
+                expected,
+                "{expected}"
+            );
+            let raw = String::from_utf8(request.body.clone()).expect("a utf-8 body");
+            assert_eq!(
+                header_of(request, HEADER_SIGNATURE),
+                signature(SECRET, timestamp_of(request), "POST", "/order", &raw).unwrap(),
+                "the signature covers the bytes that were sent"
+            );
+            assert!(!header_of(request, HEADER_KEY).is_empty());
+        }
+        assert_eq!(
+            received
+                .iter()
+                .filter(|request| request.url.path() == "/markets")
+                .count(),
+            1,
+            "the precision table is read once per client, not once per order"
+        );
+    }
+
+    /// Bitvavo requires an integer operatorId on every order. A client that was never
+    /// given one refuses locally: `POST /order` with a missing or invented operator would
+    /// be an order nobody authorised, so the table is not even fetched.
+    #[tokio::test]
+    async fn a_client_without_an_operator_id_places_nothing() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/markets"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"symbol": "BTC-EUR", "pricePrecision": null, "tickSize": "0.0001", "quantityDecimals": 8, "notionalDecimals": 8}
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/order"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"orderId": "o-12"})))
+            .mount(&server)
+            .await;
+
+        let client =
+            BitvavoClient::live(credentials(), authorization()).with_base_url(server.uri());
+        for req in [
+            limit_order(Side::Buy),
+            OrderRequest {
+                order_type: OrderType::Stop,
+                stop_price: Some(88_000.0),
+                limit_price: None,
+                ..limit_order(Side::Buy)
+            },
+        ] {
+            let error = client.place_order(&req).await.unwrap_err();
+            assert!(matches!(error, BrokerError::Refused(_)), "{error}");
+            assert!(
+                format!("{error}").contains("operatorId"),
+                "the refusal must name the missing piece: {error}"
+            );
+        }
+        let error = client
+            .place_limit_order(&limit_order(Side::Buy))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, BrokerError::Refused(_)), "{error}");
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "an order this client cannot sign for must not reach the venue"
+        );
+    }
+
+    /// Amounts and prices go out at the market's own precision, in fixed notation. A
+    /// rounding that moves the order by more than half a percent is refused instead, and
+    /// a market Bitvavo does not list has no precision to honour.
+    #[tokio::test]
+    async fn an_order_that_would_round_past_half_a_percent_is_not_sent() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/markets"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"symbol": "BTC-EUR", "pricePrecision": null, "tickSize": "0.01", "quantityDecimals": 2, "notionalDecimals": 2}
+            ])))
+            .mount(&server)
+            .await;
+
+        let client = live(&server);
+        let dust = OrderRequest {
+            quantity: 0.001,
+            ..limit_order(Side::Buy)
+        };
+        let error = client.place_order(&dust).await.unwrap_err();
+        assert!(matches!(error, BrokerError::Refused(_)), "{error}");
+        assert!(
+            format!("{error}").contains("round"),
+            "the refusal must say why: {error}"
+        );
+
+        // Two decimals are enough for 0.5 of BTC at 90000: the order goes out as sent.
+        let unlisted = OrderRequest {
+            symbol: "LTC-EUR".to_string(),
+            ..limit_order(Side::Buy)
+        };
+        assert!(matches!(
+            client.place_order(&unlisted).await.unwrap_err(),
+            BrokerError::Refused(_)
+        ));
+
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(
+            received.len(),
+            1,
+            "the table is fetched, then both orders are refused locally"
+        );
+        assert_eq!(received[0].url.path(), "/markets");
+        assert_eq!(
+            sized(0.5, 2, "amount", "BTC-EUR").unwrap(),
+            "0.5",
+            "a decimal string, never exponent form"
+        );
+        assert_eq!(sized(1.25, 2, "amount", "BTC-EUR").unwrap(), "1.25");
+        assert_eq!(sized(90_000.4, 0, "price", "BTC-EUR").unwrap(), "90000");
+        assert_eq!(sized(1.2e-7, 8, "amount", "BTC-EUR").unwrap(), "0.00000012");
+        assert!(matches!(
+            sized(1.2e-7, 5, "amount", "BTC-EUR"),
+            Err(BrokerError::Refused(_))
+        ));
+        assert!(matches!(
+            sized(0.0, 8, "amount", "BTC-EUR"),
+            Err(BrokerError::Refused(_))
+        ));
+        assert!(matches!(
+            sized(f64::NAN, 8, "amount", "BTC-EUR"),
+            Err(BrokerError::Refused(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn money_movement_is_never_a_route_this_client_builds() {
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(|request: &Request| match request.url.path() {
+                "/balance" => ResponseTemplate::new(200).set_body_json(json!([])),
+                "/ordersOpen" => ResponseTemplate::new(200).set_body_json(json!([])),
+                "/orders" => ResponseTemplate::new(200).set_body_json(json!([])),
+                "/trades" => ResponseTemplate::new(200).set_body_json(json!([])),
+                "/ticker/price" => ResponseTemplate::new(200).set_body_json(json!([])),
+                other => ResponseTemplate::new(500).set_body_string(format!("unexpected {other}")),
+            })
+            .mount(&server)
+            .await;
+
+        let client = paper(&server);
+        let _ = client.account_summary().await;
+        let _ = client.positions().await;
+        let _ = client.open_orders().await;
+        let _ = client.order_history(Some("BTC-EUR"), 5).await;
+        let _ = client.trades(Some("BTC-EUR"), 5).await;
+        let _ = client.balances().await;
+        let _ = client.euro_prices().await;
+        let live = live(&server);
+        let _ = live.cancel_order("o-1").await;
+        let _ = live.place_limit_order(&limit_order(Side::Buy)).await;
+
+        for request in server.received_requests().await.unwrap() {
+            let path = request.url.path().to_ascii_lowercase();
+            for banned in ["withdraw", "deposit", "transfer", "cash"] {
+                assert!(!path.contains(banned), "{path} moves money");
+            }
+        }
+    }
+
     #[test]
     fn order_status_mapping_covers_the_documented_vocabulary() {
         assert_eq!(map_order_state("new", 0.0, 1.0), OrderState::Pending);
@@ -2179,5 +3037,373 @@ mod tests {
         );
         assert_eq!(millis_to_datetime(None), None);
         assert_eq!(truncate("ééé", 3), "é…");
+    }
+
+    /// A BTC-EUR market that places, so an order POST is really reached.
+    async fn markets_for_btc(server: &MockServer, order: ResponseTemplate) {
+        Mock::given(method("GET"))
+            .and(path("/markets"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"symbol": "BTC-EUR", "tickSize": "0.01", "quantityDecimals": 5, "notionalDecimals": 2}
+            ])))
+            .mount(server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/order"))
+            .respond_with(order)
+            .mount(server)
+            .await;
+    }
+
+    /// A market order for 0.5 BTC: it carries no price, so only the POST can fail here.
+    fn market_order() -> OrderRequest {
+        OrderRequest {
+            order_type: OrderType::Market,
+            limit_price: None,
+            stop_price: None,
+            ..limit_order(Side::Buy)
+        }
+    }
+
+    #[tokio::test]
+    async fn an_order_post_the_exchange_answers_badly_is_never_a_plain_failure() {
+        // A 5xx from /order says the exchange was unhappy, not that the order was
+        // rejected. Called a transport failure it would invite a resend, and Bitvavo has
+        // no dedupe that survives a lost answer, so a resend places a second order.
+        for status in [500u16, 502, 503] {
+            let server = MockServer::start().await;
+            markets_for_btc(
+                &server,
+                ResponseTemplate::new(status).set_body_string("service unavailable"),
+            )
+            .await;
+            let error = live(&server)
+                .place_order(&market_order())
+                .await
+                .unwrap_err();
+            match error {
+                BrokerError::OrderStateUnknown {
+                    ref client_order_id,
+                } => {
+                    assert_eq!(
+                        client_order_id, "lucina-BTC-EUR-buy-20261207-1100",
+                        "{status} must be reported as an order that may exist"
+                    );
+                }
+                other => panic!("expected an unknown order state for {status}, got {other:?}"),
+            }
+            let posts = server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|request| request.method == reqwest::Method::POST)
+                .count();
+            assert_eq!(posts, 1, "{status} must never be resent");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_order_post_answered_with_nothing_readable_is_unknown_too() {
+        // The request arrived and the answer fell apart on the way back: the order may
+        // exist, so this is not a decode error the caller may act on as a refusal.
+        let server = MockServer::start().await;
+        markets_for_btc(
+            &server,
+            ResponseTemplate::new(200).set_body_string("<html>cloudflare</html>"),
+        )
+        .await;
+        let error = live(&server)
+            .place_order(&market_order())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                BrokerError::OrderStateUnknown {
+                    ref client_order_id
+                } if client_order_id == "lucina-BTC-EUR-buy-20261207-1100"
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|request| request.method == reqwest::Method::POST)
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_says_no_stays_itself_on_an_order_post() {
+        // A rate limit is the exchange answering, not a lost request: the caller has to be
+        // able to tell the two apart, and 4xx refusals keep their status detail.
+        let server = MockServer::start().await;
+        markets_for_btc(
+            &server,
+            ResponseTemplate::new(429)
+                .insert_header("Retry-After", "12")
+                .set_body_string("too many requests"),
+        )
+        .await;
+        let error = live(&server)
+            .place_order(&market_order())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                BrokerError::RateLimited {
+                    retry_after_secs: 12
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// Bitvavo v2.12.0 answers `pricePrecision: null` and validates a price against the
+    /// market's `tickSize`, so the tick is what a price has to land on.
+    #[test]
+    fn a_price_is_rounded_to_the_tick_it_reports() {
+        let tick = |text: &str| Tick::parse(text).expect("a documented tick");
+        assert_eq!(
+            priced(43_562.4, tick("1"), "price", "BTC-EUR").unwrap(),
+            "43562",
+            "a one-euro tick has no decimals to print"
+        );
+        assert_eq!(
+            priced(43_562.4, tick("0.01"), "price", "BTC-EUR").unwrap(),
+            "43562.4",
+            "a tick that already fits leaves the price alone"
+        );
+        assert_eq!(
+            priced(43_562.404, tick("0.1"), "price", "BTC-EUR").unwrap(),
+            "43562.4"
+        );
+        assert_eq!(
+            priced(1.0, tick("0.00010000"), "price", "DOGE-EUR").unwrap(),
+            "1",
+            "the trailing zeros of a tickSize are not decimals"
+        );
+        // A step coarse enough to move the order by more than half a percent is refused,
+        // measured from the price that was asked for and not from the tick it snapped to.
+        let error = priced(43_562.4, tick("1000"), "price", "BTC-EUR").unwrap_err();
+        assert!(matches!(error, BrokerError::Refused(_)), "{error}");
+        assert!(
+            format!("{error}").contains("round"),
+            "the refusal must say why: {error}"
+        );
+        // Text that is not a step at all is no tick, so prices get refused, not guessed.
+        for text in ["", "0", "-1", "0.0", "not a number", "1e"] {
+            assert!(Tick::parse(text).is_none(), "{text} is not a tickSize");
+        }
+        assert_eq!(
+            Tick::parse("  0.010  ").map(|tick| tick.decimals),
+            Some(2),
+            "a tickSize may arrive with padding and trailing zeros"
+        );
+    }
+
+    /// The three precisions Bitvavo documents today, applied to the three payload fields
+    /// they govern — and `pricePrecision`, which it no longer fills in, ignored.
+    #[tokio::test]
+    async fn an_order_is_placed_at_the_precision_the_market_documents() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/markets"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "symbol": "BTC-EUR",
+                    "pricePrecision": null,
+                    "tickSize": "1",
+                    "quantityDecimals": 8,
+                    "notionalDecimals": 2
+                }
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/order"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "orderId": "o-19", "market": "BTC-EUR", "side": "buy",
+                "orderType": "limit", "status": "open", "amount": "0.12345679"
+            })))
+            .mount(&server)
+            .await;
+
+        let client = live(&server);
+        client
+            .place_order(&OrderRequest {
+                limit_price: Some(43_562.4),
+                quantity: 0.123456789,
+                ..limit_order(Side::Buy)
+            })
+            .await
+            .expect("a limit order inside the market's precision");
+        client
+            .place_order(&OrderRequest {
+                order_type: OrderType::Market,
+                quantity: 0.0,
+                amount_quote: Some(25.123),
+                limit_price: None,
+                stop_price: None,
+                ..limit_order(Side::Buy)
+            })
+            .await
+            .expect("a market order sized in euro");
+
+        let posts: Vec<Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path() == "/order")
+            .map(|request| request.body_json::<Value>().unwrap())
+            .collect();
+        assert_eq!(posts.len(), 2, "one POST per placement");
+        assert_eq!(
+            posts[0]["price"],
+            json!("43562"),
+            "the tick decides a price, not the null pricePrecision"
+        );
+        assert_eq!(
+            posts[0]["amount"],
+            json!("0.12345679"),
+            "quantityDecimals still decides an amount"
+        );
+        assert_eq!(
+            posts[1]["amountQuote"],
+            json!("25.12"),
+            "notionalDecimals decides a quote amount"
+        );
+    }
+
+    /// A market row that states no `tickSize` still places what it can and refuses what it
+    /// cannot price; decimal counts it omits fall back to the widest Bitvavo allows.
+    #[tokio::test]
+    async fn a_market_without_a_tick_places_nothing_that_carries_a_price() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/markets"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!([{"symbol": "BTC-EUR", "pricePrecision": null}])),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/order"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "orderId": "o-20", "market": "BTC-EUR", "side": "buy",
+                "orderType": "market", "status": "filled", "amount": "0.5"
+            })))
+            .mount(&server)
+            .await;
+
+        let client = live(&server);
+        let error = client
+            .place_order(&limit_order(Side::Buy))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, BrokerError::Refused(_)), "{error}");
+        assert!(
+            format!("{error}").contains("tickSize"),
+            "the refusal must name the missing piece: {error}"
+        );
+        let error = client
+            .place_order(&OrderRequest {
+                order_type: OrderType::Stop,
+                stop_price: Some(88_000.0),
+                limit_price: None,
+                ..limit_order(Side::Buy)
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error}").contains("tickSize"),
+            "a trigger is a price too: {error}"
+        );
+
+        // The same market takes a market order: it carries no price to round.
+        client
+            .place_order(&OrderRequest {
+                order_type: OrderType::Market,
+                limit_price: None,
+                stop_price: None,
+                ..limit_order(Side::Buy)
+            })
+            .await
+            .expect("an amount needs no tick");
+        let posts: Vec<Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path() == "/order")
+            .map(|request| request.body_json::<Value>().unwrap())
+            .collect();
+        assert_eq!(posts.len(), 1, "a refusal must not reach the exchange");
+        assert_eq!(
+            posts[0]["amount"],
+            json!("0.5"),
+            "a missing decimal count falls back to eight, and eight prints 0.5"
+        );
+    }
+
+    /// A loopback listener that answers `GET /markets` and then hangs up on the order POST:
+    /// the request bytes were written and the answer never came. wiremock cannot cut a
+    /// connection it is serving, so this test serves the two itself and points the client at
+    /// it with `with_base_url`, exactly as it points at a mock server. No host, URL or socket
+    /// outside the adapter's own base URL is involved.
+    fn markets_then_hangup_listener() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+        let port = listener.local_addr().expect("bound address").port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buffer = [0u8; 1024];
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let Ok(read) = std::io::Read::read(&mut stream, &mut buffer) else {
+                    continue;
+                };
+                if String::from_utf8_lossy(&buffer[..read]).starts_with("GET ") {
+                    let table = r#"[{"symbol":"BTC-EUR","tickSize":"1","quantityDecimals":8}]"#;
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: \
+                         {}\r\nconnection: close\r\n\r\n{table}",
+                        table.len()
+                    );
+                    let _ = std::io::Write::write_all(&mut stream, answer.as_bytes());
+                    let _ = std::io::Write::flush(&mut stream);
+                }
+                // The order POST — and anything after it — goes unanswered.
+                drop(stream);
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    #[tokio::test]
+    async fn an_order_post_whose_connection_hangs_up_is_unknown() {
+        let client = BitvavoClient::live(credentials(), authorization())
+            .with_base_url(markets_then_hangup_listener())
+            .with_operator_id(1);
+        let error = client
+            .place_order(&limit_order(Side::Buy))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                BrokerError::OrderStateUnknown {
+                    ref client_order_id
+                } if client_order_id == "lucina-BTC-EUR-buy-20261207-1100"
+            ),
+            "a POST cut off mid-conversation is not a transport failure: {error:?}"
+        );
     }
 }

@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS orders (
     requested_quantity REAL NOT NULL,
     filled_quantity    REAL NOT NULL,
     limit_price        REAL,
+    stop_price         REAL,
     average_fill_price REAL,
     state              TEXT NOT NULL,
     status_message     TEXT,
@@ -174,6 +175,19 @@ fn add_rationale_column(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// A journal written before stop and take-profit orders existed has nowhere to keep the
+/// trigger price. The column is added in place, so an existing audit trail keeps opening
+/// and its old rows simply read back as `None`.
+fn add_stop_price_column(connection: &Connection) -> Result<()> {
+    let present = connection
+        .prepare("SELECT 1 FROM pragma_table_info('orders') WHERE name = 'stop_price'")?
+        .exists([])?;
+    if !present {
+        connection.execute("ALTER TABLE orders ADD COLUMN stop_price REAL", [])?;
+    }
+    Ok(())
+}
+
 /// A journaled order plus the execution mode it was submitted under.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JournaledOrder {
@@ -212,6 +226,7 @@ impl Journal {
         connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?;
         connection.execute_batch(SCHEMA)?;
         add_rationale_column(&connection)?;
+        add_stop_price_column(&connection)?;
         Ok(Self { connection, path })
     }
 
@@ -273,8 +288,9 @@ impl Journal {
             r#"INSERT INTO orders (
                    order_id, client_order_id, symbol, side, order_type, time_validity,
                    requested_quantity, filled_quantity, limit_price, average_fill_price,
-                   state, status_message, rationale, currency, mode, created_at, updated_at
-               ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
+                   state, status_message, rationale, currency, mode, created_at, updated_at,
+                   stop_price
+               ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
                ON CONFLICT(order_id) DO UPDATE SET
                    client_order_id = excluded.client_order_id,
                    requested_quantity = excluded.requested_quantity,
@@ -302,6 +318,7 @@ impl Journal {
                 mode.as_str(),
                 Self::text(order.created_at),
                 Self::text(order.updated_at),
+                order.stop_price,
             ],
         )?;
         Ok(())
@@ -479,7 +496,8 @@ impl Journal {
         let mut statement = self.connection.prepare(
             "SELECT order_id, client_order_id, symbol, side, order_type, time_validity,
                     requested_quantity, filled_quantity, limit_price, average_fill_price,
-                    state, status_message, rationale, currency, mode, created_at, updated_at
+                    state, status_message, rationale, currency, mode, created_at, updated_at,
+                    stop_price
              FROM orders ORDER BY created_at, order_id",
         )?;
         let rows = statement.query_map([], |row| {
@@ -501,6 +519,7 @@ impl Journal {
                 row.get::<_, String>(14)?,
                 row.get::<_, String>(15)?,
                 row.get::<_, String>(16)?,
+                row.get::<_, Option<f64>>(17)?,
             ))
         })?;
         let mut orders = Vec::new();
@@ -523,6 +542,7 @@ impl Journal {
                 mode,
                 created_at,
                 updated_at,
+                stop_price,
             ) = row?;
             orders.push(JournaledOrder {
                 rationale,
@@ -538,6 +558,7 @@ impl Journal {
                     requested_quantity,
                     filled_quantity,
                     limit_price,
+                    stop_price,
                     average_fill_price,
                     state: parse_state(&state)?,
                     status_message,
@@ -912,6 +933,10 @@ fn parse_order_type(value: &str) -> Result<OrderType> {
     match value {
         "limit" => Ok(OrderType::Limit),
         "market" => Ok(OrderType::Market),
+        "stop" => Ok(OrderType::Stop),
+        "stop_limit" => Ok(OrderType::StopLimit),
+        "take_profit" => Ok(OrderType::TakeProfit),
+        "take_profit_limit" => Ok(OrderType::TakeProfitLimit),
         other => Err(JournalError::Corrupt(format!(
             "unknown order type '{other}'"
         ))),
@@ -974,6 +999,7 @@ mod tests {
             requested_quantity: 2.0,
             filled_quantity: filled,
             limit_price: Some(11.0),
+            stop_price: None,
             average_fill_price: (filled > 0.0).then_some(10.9),
             state,
             status_message: None,
@@ -1180,6 +1206,118 @@ mod tests {
         // The added column is durable: reopening does not migrate twice.
         let journal = Journal::open(&path).expect("the migrated journal reopens");
         assert_eq!(journal.load_orders().unwrap().len(), 1);
+    }
+
+    /// The whole order vocabulary, trigger price included, is what a journal must be able
+    /// to answer years later: a stored order that cannot be read back as the order that
+    /// was placed is an audit trail with a hole in it.
+    #[test]
+    fn every_order_type_and_its_trigger_survive_the_journal() {
+        let temp = tempfile::tempdir().unwrap();
+        let written = [
+            (OrderType::Limit, None),
+            (OrderType::Market, None),
+            (OrderType::Stop, Some(9.5)),
+            (OrderType::StopLimit, Some(9.5)),
+            (OrderType::TakeProfit, Some(12.5)),
+            (OrderType::TakeProfitLimit, Some(12.5)),
+        ];
+        {
+            let journal = journal(temp.path());
+            for (index, (order_type, stop_price)) in written.into_iter().enumerate() {
+                let mut order = status(&format!("o-{index}"), OrderState::Pending, 0.0);
+                order.order_type = order_type;
+                order.stop_price = stop_price;
+                journal.record_order(ExecutionMode::Live, &order).unwrap();
+            }
+        }
+
+        let orders = journal(temp.path()).load_orders().unwrap();
+        assert_eq!(orders.len(), written.len());
+        for (index, stored) in orders.iter().enumerate() {
+            assert_eq!(
+                stored.status.order_type, written[index].0,
+                "{}",
+                stored.status.order_id
+            );
+            assert_eq!(stored.status.stop_price, written[index].1);
+            assert_eq!(stored.mode, ExecutionMode::Live);
+        }
+        assert_eq!(
+            orders[0].status,
+            journal(temp.path())
+                .load_orders_for_symbol("VWCEd_EQ")
+                .unwrap()[0]
+                .status,
+            "an order reads back whole, not column by column"
+        );
+    }
+
+    /// A journal written before any order had a trigger price must keep opening: the
+    /// operator's history is not a file this tool is allowed to invalidate.
+    #[test]
+    fn a_journal_written_without_a_trigger_column_is_upgraded_in_place() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("old-stop.db");
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection.execute_batch(SCHEMA).unwrap();
+            connection
+                .execute_batch("ALTER TABLE orders DROP COLUMN stop_price")
+                .unwrap();
+            let present = connection
+                .prepare("SELECT 1 FROM pragma_table_info('orders') WHERE name = 'stop_price'")
+                .unwrap()
+                .exists([])
+                .unwrap();
+            assert!(!present, "the fixture must not already have the column");
+            connection
+                .execute(
+                    r#"INSERT INTO orders (
+                       order_id, client_order_id, symbol, side, order_type, time_validity,
+                       requested_quantity, filled_quantity, limit_price, average_fill_price,
+                       state, status_message, currency, mode, created_at, updated_at
+                   ) VALUES ('o-legacy',NULL,'BTC-EUR','sell','limit','GTC',0.5,0.5,90000.0,NULL,
+                             'filled',NULL,'EUR','live',?1,?2)"#,
+                    params![Journal::text(ts()), Journal::text(ts())],
+                )
+                .unwrap();
+        }
+
+        let journal = Journal::open(&path).expect("a journal with no trigger column opens");
+        let orders = journal.load_orders().unwrap();
+        assert_eq!(orders.len(), 1);
+        assert_eq!(
+            orders[0].status.stop_price, None,
+            "an older row has no trigger to report"
+        );
+        assert_eq!(orders[0].status.state, OrderState::Filled);
+        assert_eq!(orders[0].mode, ExecutionMode::Live);
+
+        let mut stop = orders[0].status.clone();
+        stop.order_id = "o-stop".to_string();
+        stop.order_type = OrderType::StopLimit;
+        stop.stop_price = Some(88_000.0);
+        journal.record_order(ExecutionMode::Live, &stop).unwrap();
+
+        let journal = Journal::open(&path).expect("the migrated journal reopens");
+        let orders = journal.load_orders().unwrap();
+        assert_eq!(orders.len(), 2, "the migration loses nothing");
+        let stop = orders
+            .iter()
+            .find(|order| order.status.order_id == "o-stop")
+            .expect("the stop order is there");
+        assert_eq!(stop.status.stop_price, Some(88_000.0));
+        assert_eq!(stop.status.order_type, OrderType::StopLimit);
+        assert_eq!(
+            orders
+                .iter()
+                .find(|order| order.status.order_id == "o-legacy")
+                .expect("the legacy row survived")
+                .status
+                .stop_price,
+            None
+        );
     }
 
     #[test]

@@ -3343,6 +3343,7 @@ VWCEd_EQ = "global-equities"
             requested_quantity: 5.0,
             filled_quantity: filled,
             limit_price: Some(100.0),
+            stop_price: None,
             average_fill_price: (filled > 0.0).then_some(99.5),
             state,
             status_message: None,
