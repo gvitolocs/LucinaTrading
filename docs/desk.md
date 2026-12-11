@@ -103,10 +103,12 @@ logged.
 
 ## The token file
 
-`--token-file` names a file that must exist, be a regular file, carry mode `0600`, be owned
-by the user this process runs as, and hold at least 32 bytes. Anything else is a refusal to
-start rather than a weaker rule: a world readable token on a loopback port is a token every
-other account on the machine holds, and loopback is not a secret (`mod.rs:100`).
+`--token-file` names a file that must exist, be a regular file and not a symbolic link,
+carry mode `0600`, be owned by the user this process runs as, and hold at least 32 bytes.
+Anything else is a refusal to start rather than a weaker rule: a world readable token on a
+loopback port is a token every other account on the machine holds, and loopback is not a
+secret (`mod.rs:104`). The metadata is read with `symlink_metadata`, so the link itself is
+what is inspected and a token cannot be moved or swapped somewhere else on the machine.
 
 Every route except `GET /plugin.json` and `GET /health` requires the header
 `X-Lucina-Plugin-Token: <token>` to equal the file's contents; otherwise the desk answers

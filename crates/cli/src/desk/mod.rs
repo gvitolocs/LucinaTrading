@@ -92,13 +92,17 @@ pub struct Token {
 impl Token {
     /// Read the token file, or refuse.
     ///
-    /// The file must exist, be a regular file, carry mode `0600`, be owned by the
-    /// user this process runs as, and hold at least [`TOKEN_MIN_BYTES`] bytes.
-    /// Anything else is a refusal to start rather than a weaker rule: a world
-    /// readable token on a loopback port is a token every other account on the
-    /// machine holds, and loopback is not a secret.
+    /// The file must exist, be a regular file — and not a symbolic link to one —
+    /// carry mode `0600`, be owned by the user this process runs as, and hold at
+    /// least [`TOKEN_MIN_BYTES`] bytes. Anything else is a refusal to start rather
+    /// than a weaker rule: a world readable token on a loopback port is a token
+    /// every other account on the machine holds, and loopback is not a secret.
+    ///
+    /// The metadata is read with `symlink_metadata` so the link itself is what is
+    /// inspected. Following it would let a token live anywhere on the machine and
+    /// be swapped under a running desk by whoever owns the far end of the link.
     pub fn load(path: &Path) -> Result<Self> {
-        let metadata = std::fs::metadata(path).with_context(|| {
+        let metadata = std::fs::symlink_metadata(path).with_context(|| {
             format!(
                 "cannot read the token file {}: the desk needs one that exists, is a regular \
                  file, has mode 0600 and is owned by the running user",
@@ -710,6 +714,23 @@ mod tests {
         let scratch = dir();
         let error = Token::load(scratch.path()).expect_err("a directory is refused");
         assert!(error.to_string().contains("not a regular file"));
+    }
+
+    /// A link to a good file is not a good file. The desk inspects the link
+    /// itself, so a token cannot be moved or swapped somewhere else on the
+    /// machine and still be read as the owner's.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_token_file_refuses_the_desk() {
+        let scratch = dir();
+        let real = good_token(scratch.path());
+        let link = scratch.path().join("link-token");
+        std::os::unix::fs::symlink(&real, &link).expect("the link is made");
+        let error = Token::load(&link).expect_err("a symbolic link is refused");
+        assert!(
+            error.to_string().contains("not a regular file"),
+            "the refusal says so: {error}"
+        );
     }
 
     #[test]
