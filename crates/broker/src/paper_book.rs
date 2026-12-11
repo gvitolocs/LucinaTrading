@@ -376,6 +376,7 @@ impl PaperBook {
                 requested_quantity: req.quantity,
                 filled_quantity: 0.0,
                 limit_price: req.limit_price,
+                stop_price: req.stop_price,
                 average_fill_price: None,
                 state: OrderState::Pending,
                 status_message: Some("resting in the paper book".to_string()),

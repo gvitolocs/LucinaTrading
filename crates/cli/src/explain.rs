@@ -990,6 +990,7 @@ mod tests {
                 0.0
             },
             limit_price: Some(112.4),
+            stop_price: None,
             average_fill_price: (state_value == OrderState::Filled).then_some(112.4),
             state: state_value,
             status_message: None,

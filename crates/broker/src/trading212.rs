@@ -197,6 +197,7 @@ struct OrderDto {
     order_type: Option<String>,
     quantity: Option<f64>,
     limit_price: Option<f64>,
+    stop_price: Option<f64>,
     filled_quantity: Option<f64>,
     executed_price: Option<f64>,
     average_fill_price: Option<f64>,
@@ -548,6 +549,7 @@ impl Trading212Client {
             requested_quantity,
             filled_quantity,
             limit_price: dto.limit_price,
+            stop_price: dto.stop_price,
             average_fill_price,
             state,
             status_message: message,
@@ -1760,6 +1762,60 @@ mod tests {
         assert_eq!(fills[1].order_id, "o-1");
         assert_eq!(fills[1].quantity, 2.0);
         assert_eq!(fills[1].commission, 0.0, "history reports no fee");
+    }
+
+    /// A resting stop is only auditable if the venue's own answer carries the trigger it
+    /// waits for. Both the placement reply and the history row report it, and an order with
+    /// no trigger reports `None` rather than a borrowed price.
+    #[tokio::test]
+    async fn a_stop_order_reports_the_trigger_the_venue_answered_with() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/equity/orders/stop"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "o-stop", "ticker": "VWCEd_EQ", "type": "Stop", "quantity": -2.0,
+                "stopPrice": 10.5, "filledQuantity": 0.0, "status": "ACTIVE",
+                "created": "2026-01-15T10:00:00.000Z"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/equity/history/orders"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [
+                    { "id": "o-sell-stop", "ticker": "VWCEd_EQ", "type": "StopLimit",
+                      "quantity": -2.0, "stopPrice": 10.5, "limitPrice": 10.4,
+                      "filledQuantity": 0.0, "status": "ACTIVE", "timeValidity": "GTC",
+                      "created": "2026-01-15T10:00:00.000Z" },
+                    request("o-limit", 2.0, 0.0, "ACTIVE")
+                ],
+                "nextCursor": null
+            })))
+            .mount(&server)
+            .await;
+
+        let client = client_for(&server);
+        let placed = client
+            .place_order(&stop_request(OrderType::Stop))
+            .await
+            .expect("a stop order is accepted");
+        assert_eq!(placed.order_type, OrderType::Stop);
+        assert_eq!(placed.stop_price, Some(10.5));
+        assert_eq!(
+            placed.limit_price, None,
+            "a stop that has not become an order has no limit price"
+        );
+
+        let history = client.order_history(Some("VWCEd_EQ"), 5).await.unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].order_type, OrderType::StopLimit);
+        assert_eq!(history[0].stop_price, Some(10.5));
+        assert_eq!(history[0].limit_price, Some(10.4));
+        assert_eq!(history[0].time_validity, TimeValidity::Gtc);
+        assert_eq!(
+            history[1].stop_price, None,
+            "a plain limit order invents no trigger"
+        );
     }
 
     #[tokio::test]

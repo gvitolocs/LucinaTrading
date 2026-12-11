@@ -294,6 +294,7 @@ mod tests {
             requested_quantity: 4.0,
             filled_quantity: filled,
             limit_price: Some(11.0),
+            stop_price: None,
             average_fill_price: None,
             state,
             status_message: None,

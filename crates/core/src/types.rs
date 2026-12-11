@@ -349,6 +349,10 @@ pub struct OrderStatus {
     pub requested_quantity: f64,
     pub filled_quantity: f64,
     pub limit_price: Option<f64>,
+    /// Price at which a stop or take-profit order becomes a live order. Read back from
+    /// the venue, never invented: an order with no trigger reports `None`.
+    #[serde(default)]
+    pub stop_price: Option<f64>,
     /// Volume weighted average price of everything filled so far.
     pub average_fill_price: Option<f64>,
     pub state: OrderState,
@@ -1100,6 +1104,21 @@ mod tests {
     }
 
     #[test]
+    fn an_old_order_status_still_deserializes() {
+        let legacy = r#"{"order_id":"o-1","client_order_id":null,"symbol":"VWCEd_EQ",
+            "side":"buy","order_type":"limit","time_validity":"day","currency":"EUR",
+            "requested_quantity":4.0,"filled_quantity":0.0,"limit_price":11.0,
+            "average_fill_price":null,"state":"pending","status_message":null,
+            "created_at":"2026-01-15T10:00:00Z","updated_at":"2026-01-15T10:00:00Z"}"#;
+        let parsed: OrderStatus = serde_json::from_str(legacy).expect("journal payload");
+        assert_eq!(parsed.stop_price, None, "a status with no trigger field");
+        assert_eq!(parsed.state, OrderState::Pending);
+        let round_trip: OrderStatus =
+            serde_json::from_str(&serde_json::to_string(&parsed).unwrap()).unwrap();
+        assert_eq!(round_trip, parsed);
+    }
+
+    #[test]
     fn bar_validation_rejects_impossible_sessions() {
         assert_eq!(bar(10.0, 11.0, 9.0, 10.5, 1000.0).validate(), Ok(()));
         // Zero volume bars happen in thin Nordic listings and stay valid.
@@ -1140,6 +1159,7 @@ mod tests {
             requested_quantity: 4.0,
             filled_quantity: 1.0,
             limit_price: Some(10.0),
+            stop_price: None,
             average_fill_price: Some(9.9),
             state: OrderState::PartiallyFilled,
             status_message: None,

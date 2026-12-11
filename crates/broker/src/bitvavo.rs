@@ -849,6 +849,9 @@ impl BitvavoClient {
             requested_quantity: requested,
             filled_quantity: filled,
             limit_price: decimal_of(&object, &["price", "limitPrice"]),
+            // Bitvavo calls a stop or take-profit trigger `triggerAmount`; a plain limit
+            // or market order has none and reports `None` rather than a borrowed price.
+            stop_price: decimal_of(&object, &["triggerAmount", "stopPrice"]),
             average_fill_price: decimal_of(&object, &["avgPrice", "averageFillPrice"]),
             state: map_order_state(&raw_status, filled, requested),
             status_message: (!raw_status.trim().is_empty()).then_some(raw_status),
