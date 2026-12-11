@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use lucina_trading_core::{
-    AccountSummary, ExecutionMode, OrderRequest, OrderState, OrderStatus, Position, RiskEngine,
+    AccountSummary, ExecutionMode, Fill, OrderRequest, OrderState, OrderStatus, Position,
+    RiskEngine,
 };
 
 pub mod bitvavo;
@@ -45,20 +46,56 @@ pub enum BrokerError {
     Credentials(String),
     #[error("operation refused: {0}")]
     Refused(String),
+    #[error("order {client_order_id} left this process unanswered: it may or may not exist at the broker, so reconcile it from the working orders and never send it again")]
+    OrderStateUnknown { client_order_id: String },
 }
 
 pub type Result<T> = std::result::Result<T, BrokerError>;
 
-/// Everything the pipeline can ask of an execution venue.
+/// Anything the pipeline can ask of an execution venue.
+///
+/// The three methods with a default body are the ones a venue only answers if it
+/// really can: a venue that does not place an order type, or does not remember
+/// history, says so instead of inventing an answer.
 #[async_trait]
 pub trait Broker {
     fn mode(&self) -> ExecutionMode;
     async fn account_summary(&self) -> Result<AccountSummary>;
     async fn positions(&self) -> Result<Vec<Position>>;
     async fn open_orders(&self) -> Result<Vec<OrderStatus>>;
+
+    /// Submit any request the type can describe. `place_limit_order` is the
+    /// narrower, older door and stays available.
+    async fn place_order(&self, req: &OrderRequest) -> Result<OrderStatus> {
+        Err(BrokerError::Refused(format!(
+            "{} cannot place a {} order",
+            self.mode(),
+            req.order_type
+        )))
+    }
+
     async fn place_limit_order(&self, req: &OrderRequest) -> Result<OrderStatus>;
     async fn cancel_order(&self, order_id: &str) -> Result<()>;
     async fn get_order(&self, order_id: &str) -> Result<OrderStatus>;
+
+    /// Orders the venue remembers, most recent first, capped at `limit`. A
+    /// `symbol` narrows the answer to one instrument.
+    async fn order_history(&self, symbol: Option<&str>, limit: usize) -> Result<Vec<OrderStatus>> {
+        let _ = (symbol, limit);
+        Err(BrokerError::Refused(format!(
+            "{} reports no order history",
+            self.mode()
+        )))
+    }
+
+    /// Executions the venue reports, most recent first, capped at `limit`.
+    async fn trades(&self, symbol: Option<&str>, limit: usize) -> Result<Vec<Fill>> {
+        let _ = (symbol, limit);
+        Err(BrokerError::Refused(format!(
+            "{} reports no trades",
+            self.mode()
+        )))
+    }
 }
 
 /// Proof that the owner's policy actually authorizes LIVE trading. Only
@@ -369,6 +406,64 @@ mod tests {
             .map(|d| d.order_id.as_str())
             .collect();
         assert_eq!(ids, vec!["o-3", "o-5", "o-9"]);
+    }
+
+    /// A venue that answers only the original five methods.
+    struct BareVenue;
+
+    #[async_trait]
+    impl Broker for BareVenue {
+        fn mode(&self) -> ExecutionMode {
+            ExecutionMode::Backtest
+        }
+
+        async fn account_summary(&self) -> Result<AccountSummary> {
+            unreachable!("not part of this test")
+        }
+
+        async fn positions(&self) -> Result<Vec<Position>> {
+            unreachable!("not part of this test")
+        }
+
+        async fn open_orders(&self) -> Result<Vec<OrderStatus>> {
+            unreachable!("not part of this test")
+        }
+
+        async fn place_limit_order(&self, _req: &OrderRequest) -> Result<OrderStatus> {
+            unreachable!("not part of this test")
+        }
+
+        async fn cancel_order(&self, _order_id: &str) -> Result<()> {
+            unreachable!("not part of this test")
+        }
+
+        async fn get_order(&self, _order_id: &str) -> Result<OrderStatus> {
+            unreachable!("not part of this test")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_venue_that_does_not_answer_the_new_methods_says_so() {
+        let req = OrderRequest::limit(
+            "cid-1",
+            "VWCEd_EQ",
+            Side::Buy,
+            1.0,
+            10.0,
+            TimeValidity::Day,
+            "EUR",
+            ts(),
+        );
+        for error in [
+            BareVenue.place_order(&req).await.unwrap_err(),
+            BareVenue.order_history(None, 10).await.unwrap_err(),
+            BareVenue.trades(Some("VWCEd_EQ"), 10).await.unwrap_err(),
+        ] {
+            assert!(
+                matches!(error, BrokerError::Refused(_)),
+                "an unimplemented venue must not invent an answer: {error:?}"
+            );
+        }
     }
 
     #[test]

@@ -1122,8 +1122,14 @@ impl Broker for BitvavoClient {
     /// `POST /order` with `orderType: limit`. Refused outright unless this client was
     /// built with a [`LiveAuthorization`].
     async fn place_limit_order(&self, req: &OrderRequest) -> Result<OrderStatus> {
+        if req.order_type != OrderType::Limit {
+            return Err(BrokerError::Refused(format!(
+                "place_limit_order submits a limit order, not a {}",
+                req.order_type
+            )));
+        }
         if let Err(reason) = req.validate() {
-            return Err(BrokerError::Refused(reason));
+            return Err(BrokerError::Refused(reason.join("; ")));
         }
         let market = normalize_market(&req.symbol)?;
         self.require_live("place_limit_order")?;

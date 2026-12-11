@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use lucina_trading_core::{
     floor_to_step, instrument_quantity_step, AccountSummary, Bar, ExecutionMode, Fill,
-    OrderRequest, OrderState, OrderStatus, Position, Side, TimeValidity,
+    OrderRequest, OrderState, OrderStatus, OrderType, Position, Side, TimeValidity,
 };
 
 use crate::{Broker, BrokerError, Result};
@@ -285,9 +285,17 @@ impl SimBroker {
     /// Submit an order for the *next* bar, so signals never trade on the bar
     /// that produced them.
     pub fn submit(&self, req: &OrderRequest) -> Result<OrderStatus> {
-        // `validate` is what keeps this venue limit-only.
+        // A backtest fills a resting limit by asking whether the next bar crossed
+        // it. Nothing in a historical bar answers for an order that becomes a
+        // market order on a trigger, so this venue stays limit-only and says so.
+        if req.order_type != OrderType::Limit {
+            return Err(BrokerError::Refused(format!(
+                "{} orders are not permitted in phase 1",
+                req.order_type
+            )));
+        }
         if let Err(reason) = req.validate() {
-            return Err(BrokerError::Refused(reason));
+            return Err(BrokerError::Refused(reason.join("; ")));
         }
         let mut state = self.lock();
         let order_id = format!("sim-{}", state.next_order_number);
@@ -626,6 +634,33 @@ impl Broker for SimBroker {
 
     async fn place_limit_order(&self, req: &OrderRequest) -> Result<OrderStatus> {
         self.submit(req)
+    }
+
+    /// The same door: this venue takes a resting limit and nothing else.
+    async fn place_order(&self, req: &OrderRequest) -> Result<OrderStatus> {
+        self.submit(req)
+    }
+
+    /// Everything the simulation has submitted, newest first.
+    async fn order_history(&self, symbol: Option<&str>, limit: usize) -> Result<Vec<OrderStatus>> {
+        Ok(self
+            .orders()
+            .into_iter()
+            .rev()
+            .filter(|order| symbol.is_none_or(|wanted| order.symbol == wanted))
+            .take(limit)
+            .collect())
+    }
+
+    /// Every fill the simulation booked, newest first.
+    async fn trades(&self, symbol: Option<&str>, limit: usize) -> Result<Vec<Fill>> {
+        Ok(self
+            .fills()
+            .into_iter()
+            .rev()
+            .filter(|fill| symbol.is_none_or(|wanted| fill.symbol == wanted))
+            .take(limit)
+            .collect())
     }
 
     async fn cancel_order(&self, order_id: &str) -> Result<()> {
@@ -1204,6 +1239,69 @@ mod tests {
         assert!(sim.submit(&order(Side::Buy, 1.0, 0.0)).is_err());
         assert!(sim.submit(&order(Side::Buy, f64::NAN, 10.0)).is_err());
         assert!(sim.orders().is_empty());
+    }
+
+    #[tokio::test]
+    async fn no_triggered_order_is_answered_with_a_made_up_fill() {
+        let sim = book(SimConfig::frictionless(Some("EUR".into())), 1_000.0);
+        for order_type in [
+            OrderType::Stop,
+            OrderType::StopLimit,
+            OrderType::TakeProfit,
+            OrderType::TakeProfitLimit,
+        ] {
+            let request = OrderRequest {
+                order_type,
+                stop_price: Some(9.0),
+                ..order(Side::Buy, 1.0, 10.0)
+            };
+            let error = sim.place_order(&request).await.unwrap_err();
+            assert!(
+                matches!(error, BrokerError::Refused(_)),
+                "{order_type}: {error}"
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("{order_type} orders are not permitted")),
+                "{order_type}: {error}"
+            );
+        }
+        assert!(sim.orders().is_empty(), "a refusal books nothing");
+        assert_eq!(sim.cash(), 1_000.0);
+    }
+
+    #[tokio::test]
+    async fn history_and_fills_come_from_the_journal_newest_first() {
+        let sim = book(SimConfig::frictionless(Some("EUR".into())), 1_000.0);
+        sim.submit(&order(Side::Buy, 2.0, 10.0)).unwrap();
+        sim.submit(&OrderRequest {
+            symbol: "SAPd_EQ".to_string(),
+            ..order(Side::Buy, 1.0, 8.0)
+        })
+        .unwrap();
+        sim.push_bar(&bar("VWCEd_EQ", 3, 10.0, 10.5, 9.0, 10.2));
+
+        let symbols: Vec<String> = sim
+            .order_history(None, 10)
+            .await
+            .unwrap()
+            .iter()
+            .map(|order| order.symbol.clone())
+            .collect();
+        assert_eq!(symbols, vec!["SAPd_EQ", "VWCEd_EQ"]);
+        assert_eq!(sim.order_history(None, 1).await.unwrap().len(), 1);
+        assert!(sim
+            .order_history(Some("VWCEd_EQ"), 10)
+            .await
+            .unwrap()
+            .iter()
+            .all(|order| order.symbol == "VWCEd_EQ"));
+
+        let fills = sim.trades(None, 10).await.unwrap();
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].symbol, "VWCEd_EQ");
+        assert!(sim.trades(Some("SAPd_EQ"), 10).await.unwrap().is_empty());
     }
 
     #[tokio::test]
