@@ -1231,7 +1231,7 @@ impl Broker for BitvavoClient {
             .collect::<Result<Vec<OrderStatus>>>()?;
         // The exchange pages by time, but a `market` filter can leave the answer
         // unordered, so recency is established here rather than trusted.
-        orders.sort_by(|left, right| right.created_at.cmp(&left.created_at));
+        orders.sort_by_key(|order| std::cmp::Reverse(order.created_at));
         orders.truncate(limit);
         Ok(orders)
     }
@@ -1277,7 +1277,7 @@ impl Broker for BitvavoClient {
                 })
             })
             .collect::<Vec<Fill>>();
-        fills.sort_by(|left, right| right.timestamp.cmp(&left.timestamp));
+        fills.sort_by_key(|fill| std::cmp::Reverse(fill.timestamp));
         fills.truncate(limit);
         Ok(fills)
     }
