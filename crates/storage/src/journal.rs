@@ -174,7 +174,8 @@ CREATE INDEX IF NOT EXISTS idx_proposals_symbol ON proposals (symbol);
 CREATE TABLE IF NOT EXISTS approvals (
     proposal_id TEXT PRIMARY KEY,
     code_hash   TEXT NOT NULL,
-    expires_at  TEXT NOT NULL
+    expires_at  TEXT NOT NULL,
+    wrong_codes INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS placements (
@@ -232,6 +233,22 @@ fn add_stop_price_column(connection: &Connection) -> Result<()> {
         .exists([])?;
     if !present {
         connection.execute("ALTER TABLE orders ADD COLUMN stop_price REAL", [])?;
+    }
+    Ok(())
+}
+
+/// A journal written before the desk counted wrong confirm codes has nowhere to keep
+/// the tally. The column is added in place, so an existing approval simply starts again
+/// from zero rather than the journal refusing to open.
+fn add_wrong_codes_column(connection: &Connection) -> Result<()> {
+    let present = connection
+        .prepare("SELECT 1 FROM pragma_table_info('approvals') WHERE name = 'wrong_codes'")?
+        .exists([])?;
+    if !present {
+        connection.execute(
+            "ALTER TABLE approvals ADD COLUMN wrong_codes INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
     }
     Ok(())
 }
@@ -328,6 +345,7 @@ impl Journal {
         connection.execute_batch(SCHEMA)?;
         add_rationale_column(&connection)?;
         add_stop_price_column(&connection)?;
+        add_wrong_codes_column(&connection)?;
         Ok(Self { connection, path })
     }
 
@@ -1125,6 +1143,9 @@ impl Journal {
 
     /// Store the hash of a confirm code. The code itself is never written down: a
     /// journal is a readable file, and a live order sits behind this row.
+    ///
+    /// A fresh approval starts the wrong-code tally at zero, so the count belongs to
+    /// this approval and not to the proposal across every code it has been given.
     pub fn save_approval(
         &self,
         proposal_id: &str,
@@ -1132,9 +1153,10 @@ impl Journal {
         expires_at: DateTime<Utc>,
     ) -> Result<()> {
         self.connection.execute(
-            "INSERT INTO approvals (proposal_id, code_hash, expires_at) VALUES (?1,?2,?3)
+            "INSERT INTO approvals (proposal_id, code_hash, expires_at, wrong_codes)
+             VALUES (?1,?2,?3,0)
              ON CONFLICT(proposal_id) DO UPDATE SET code_hash = excluded.code_hash,
-                 expires_at = excluded.expires_at",
+                 expires_at = excluded.expires_at, wrong_codes = 0",
             params![proposal_id, code_hash, Self::text(expires_at)],
         )?;
         Ok(())
@@ -1162,6 +1184,23 @@ impl Journal {
             params![proposal_id],
         )?;
         Ok(())
+    }
+
+    /// Count one wrong confirm code against the approval, and answer how many have
+    /// now been spent on it. A proposal with no approval pending counts nothing:
+    /// there is no code there to have got wrong.
+    pub fn note_wrong_code(&self, proposal_id: &str) -> Result<u32> {
+        self.connection.execute(
+            "UPDATE approvals SET wrong_codes = wrong_codes + 1 WHERE proposal_id = ?1",
+            params![proposal_id],
+        )?;
+        let spent: Option<i64> = self
+            .connection
+            .prepare("SELECT wrong_codes FROM approvals WHERE proposal_id = ?1")?
+            .query_map(params![proposal_id], |row| row.get(0))?
+            .next()
+            .transpose()?;
+        Ok(spent.unwrap_or(0).max(0) as u32)
     }
 
     /// Record one placement attempt and its outcome.
@@ -1714,6 +1753,57 @@ mod tests {
         let journal = Journal::open(&path).expect("the upgraded journal reopens");
         assert_eq!(journal.load_orders().unwrap().len(), 1);
         assert_eq!(journal.load_watchlist().unwrap().len(), 1);
+    }
+
+    /// A journal written before the desk counted wrong confirm codes still opens. The
+    /// tally column is added in place, the approval already stored keeps its hash and
+    /// its expiry, and the tally starts from zero rather than refusing to open.
+    #[test]
+    fn a_journal_written_before_wrong_codes_are_counted_is_upgraded_in_place() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("old.db");
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection.execute_batch(SCHEMA).unwrap();
+            // What an approval looked like before the desk counted guesses.
+            connection
+                .execute_batch("ALTER TABLE approvals DROP COLUMN wrong_codes")
+                .unwrap();
+            let rows = connection
+                .prepare("SELECT 1 FROM pragma_table_info('approvals') WHERE name = 'wrong_codes'")
+                .unwrap()
+                .exists([])
+                .unwrap();
+            assert!(!rows, "the fixture must not already have the column");
+            connection
+                .execute(
+                    "INSERT INTO approvals (proposal_id, code_hash, expires_at)
+                     VALUES ('prop-1', 'salt$hash', '2026-01-15T10:00:00.000Z')",
+                    [],
+                )
+                .unwrap();
+        }
+
+        let journal = Journal::open(&path).expect("a journal from before the tally opens");
+        let (hash, expires) = journal
+            .load_approval("prop-1")
+            .unwrap()
+            .expect("the approval written before the upgrade is there");
+        assert_eq!(hash, "salt$hash");
+        assert_eq!(expires, ts());
+        assert_eq!(journal.note_wrong_code("prop-1").unwrap(), 1);
+        assert_eq!(journal.note_wrong_code("prop-1").unwrap(), 2);
+
+        // A fresh approval starts the tally over, and a proposal with no approval
+        // pending counts nothing at all.
+        journal
+            .save_approval("prop-1", "salt2$hash2", ts())
+            .unwrap();
+        assert_eq!(journal.note_wrong_code("prop-1").unwrap(), 1);
+        assert_eq!(journal.note_wrong_code("prop-2").unwrap(), 0);
+
+        journal.clear_approval("prop-1").unwrap();
+        assert!(journal.load_approval("prop-1").unwrap().is_none());
     }
 
     /// The whole order vocabulary, trigger price included, is what a journal must be able

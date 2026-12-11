@@ -37,7 +37,7 @@ use crate::commands::{self, IngestBitvavoRun, DEFAULT_BITVAVO_DAYS};
 use crate::desk::venues::{self, Venue};
 use crate::desk::{
     constant_time_eq, hex, later, new_confirm_code, new_id, random_bytes, Desk, DeskError,
-    CONFIRM_TTL, DISCLAIMER, MAX_PLACED_PER_UTC_DAY, PROPOSAL_TTL,
+    CONFIRM_TTL, DISCLAIMER, MAX_PLACED_PER_UTC_DAY, MAX_WRONG_CODES, PROPOSAL_TTL,
 };
 use crate::pnl;
 use crate::yahoo;
@@ -55,6 +55,9 @@ pub const T212_SELL_PRICE: f64 = 0.998;
 pub const PROPOSAL_PAGE: usize = 200;
 /// The capital one consensus backtest starts from, as `lucina-trading strategies` does.
 pub const BACKTEST_CAPITAL: f64 = 1_000.0;
+/// The error a proposal carries once its approval is handed back because the code
+/// was spent on guesses.
+const WRONG_CODES_SPENT: &str = "three wrong codes: approve again";
 
 // ---------------------------------------------------------------------------
 // Symbols
@@ -1224,9 +1227,19 @@ pub async fn confirm(
     })?;
     let presented = code_hash(salt, code.trim());
     if !constant_time_eq(digest.as_bytes(), presented.as_bytes()) {
-        return Err(DeskError::conflict(
-            "the confirm code does not match; nothing was sent",
-        ));
+        let spent = desk
+            .with_journal(|journal| journal.note_wrong_code(id))
+            .map_err(DeskError::internal)?;
+        if spent < MAX_WRONG_CODES {
+            return Err(DeskError::conflict(format!(
+                "the confirm code does not match; nothing was sent ({MAX_WRONG_CODES} wrong \
+                 codes spend the approval, {spent} spent)"
+            )));
+        }
+        // The third wrong code clears the approval and hands the proposal back, so a
+        // code guessed at in a loop cannot keep probing one that is already approved.
+        reopen(desk, id, WRONG_CODES_SPENT, now)?;
+        return Err(DeskError::conflict(WRONG_CODES_SPENT));
     }
 
     let placed_today = desk
@@ -1328,6 +1341,25 @@ pub fn expire(desk: &Desk, id: &str) -> Result<(), DeskError> {
         journal.save_proposal(&proposal)?;
         journal.clear_approval(id)?;
         Ok(())
+    })
+    .map_err(|error| DeskError::internal(error.to_string()))?;
+    Ok(())
+}
+
+/// Hand an approved proposal back to the owner: the approval is cleared and the
+/// proposal goes back to `open` with `why` recorded on it, so it can be approved
+/// again and issued a fresh code. Without this a spent or missing code would leave
+/// the proposal approved with nothing able to confirm it.
+fn reopen(desk: &Desk, id: &str, why: &str, now: DateTime<Utc>) -> Result<(), DeskError> {
+    desk.with_journal(|journal| {
+        let Some(mut proposal) = journal.load_proposal(id)? else {
+            return Ok(());
+        };
+        journal.clear_approval(id)?;
+        proposal.status = "open".to_string();
+        proposal.updated_at = now;
+        proposal.error = Some(why.to_string());
+        journal.save_proposal(&proposal)
     })
     .map_err(|error| DeskError::internal(error.to_string()))?;
     Ok(())
@@ -1857,6 +1889,67 @@ operator_id = 4711
             placed.error.unwrap_or_default()
         );
         assert_eq!(order_posts(&bitvavo).await, 1);
+    }
+
+    /// Three wrong codes spend the approval: the code is cleared, the proposal goes
+    /// back to open carrying why, and nothing was sent at any point. A code guessed
+    /// at in a loop cannot keep probing a proposal that is already approved.
+    #[tokio::test]
+    async fn three_wrong_confirm_codes_spend_the_approval() {
+        let bitvavo = MockServer::start().await;
+        let t212 = MockServer::start().await;
+        mount_bitvavo(&bitvavo).await;
+        mount_t212(&t212).await;
+
+        let sandbox = Sandbox::new(LIVE_POLICY, true);
+        let desk = sandbox.desk((&bitvavo.uri(), &t212.uri()));
+        seed(&desk, "BTCEUR", &ramp(40));
+
+        let now = Utc::now();
+        let proposal = own_order(&desk, &buy_body(), now).await.expect("proposed");
+        let (_, answer) = approve(&desk, &proposal.id, now).await.expect("approved");
+        let issued = answer["code"].as_str().expect("a code").to_string();
+        let wrong = format!(
+            "{:06}",
+            (issued.parse::<u64>().expect("digits") + 1) % 1_000_000
+        );
+        assert_ne!(wrong, issued, "the guess has to be a guess");
+
+        for attempt in 1..MAX_WRONG_CODES {
+            let error = confirm(&desk, &proposal.id, &wrong, now)
+                .await
+                .expect_err("a wrong code is refused");
+            assert_eq!(error.status, 409);
+            let still = load(&desk, &proposal.id).expect("the proposal reads");
+            assert_eq!(
+                still.status, "approved",
+                "attempt {attempt} of {MAX_WRONG_CODES} leaves the approval standing"
+            );
+        }
+
+        let error = confirm(&desk, &proposal.id, &wrong, now)
+            .await
+            .expect_err("the third wrong code is refused");
+        assert_eq!(error.status, 409);
+        assert!(error.message.contains("three wrong codes"), "{error}");
+
+        let spent = load(&desk, &proposal.id).expect("the proposal reads");
+        assert_eq!(spent.status, "open", "the proposal is handed back");
+        assert_eq!(
+            spent.error.as_deref(),
+            Some("three wrong codes: approve again")
+        );
+        let pending = desk
+            .with_journal(|journal| journal.load_approval(&proposal.id))
+            .expect("the approval reads");
+        assert!(pending.is_none(), "the approval is cleared");
+
+        // The code that was issued no longer places, because the approval is gone.
+        let error = confirm(&desk, &proposal.id, &issued, now)
+            .await
+            .expect_err("a spent approval cannot place");
+        assert_eq!(error.status, 409);
+        assert_eq!(order_posts(&bitvavo).await, 0, "nothing was sent");
     }
 
     /// A code older than its minute is spent without sending anything.

@@ -48,6 +48,9 @@ pub const MAX_PLACED_PER_UTC_DAY: u32 = 10;
 pub const PROPOSAL_TTL: Duration = Duration::from_secs(6 * 3600);
 /// A confirm code is valid for one minute and is spent on first use.
 pub const CONFIRM_TTL: Duration = Duration::from_secs(60);
+/// Wrong codes the owner may spend on one approval before it is cleared, so a code
+/// guessed at in a loop cannot keep probing a proposal that is already approved.
+pub const MAX_WRONG_CODES: u32 = 3;
 /// The proposer looks for a new daily bar every fifteen minutes.
 pub const REFRESH_EVERY: Duration = Duration::from_secs(15 * 60);
 /// Every proposal carries this, because no proposal is advice.

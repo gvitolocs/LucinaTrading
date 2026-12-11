@@ -82,6 +82,7 @@ The rules the path holds to:
 | a wrong or expired code sends nothing | `proposals.rs:1217`, `proposals.rs:1226` |
 | `place_order` is called once; `OrderStateUnknown` becomes `unknown` and is never retried | `proposals.rs:1253` |
 | at most 10 placed orders per UTC day, then `409` (`MAX_PLACED_PER_UTC_DAY`) | `proposals.rs:1235` |
+| three wrong codes spend the approval: it is cleared and the proposal goes back to `open` with the error "three wrong codes: approve again" (`MAX_WRONG_CODES`) | `proposals.rs`, `note_wrong_code` |
 
 ## How live is switched on
 
