@@ -604,6 +604,121 @@ fn an_unknown_profile_is_refused_by_name() {
     assert!(err.contains("baseline") && err.contains("crypto"), "{err}");
 }
 
+/// The synthetic fixture prints a bar on every calendar day, so the run must
+/// annualise by 365 and say so, on the page and in the json.
+#[test]
+fn the_backtest_reports_what_it_annualised_with() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mybook = dir.path().join("mybook");
+    std::fs::create_dir_all(&mybook).unwrap();
+    let policy = funded_policy(dir.path());
+    let mybook = mybook.to_string_lossy().into_owned();
+    let run = |name: &str, extra: &[&str]| -> (String, String, bool) {
+        let journal = dir.path().join(name).to_string_lossy().into_owned();
+        let args: Vec<&str> = vec![
+            "backtest",
+            "--symbol",
+            "VWCEd_EQ",
+            "--policy",
+            &policy,
+            "--mybook",
+            &mybook,
+            "--journal",
+            &journal,
+            "--synthetic-demo",
+            "--bars",
+            "200",
+            "--seed",
+            "11",
+        ]
+        .into_iter()
+        .chain(extra.iter().copied())
+        .collect();
+        stdout(dir.path(), &args)
+    };
+
+    let (out, err, ok) = run("auto.db", &["--json"]);
+    assert!(ok, "{err}");
+    let auto: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+    assert_eq!(
+        auto["report"]["periods_per_year"], 365.0,
+        "every calendar day is a bar: {auto}"
+    );
+
+    let (out, err, ok) = run("auto-text.db", &[]);
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("annualised     365 periods/yr (bars trade every day)"),
+        "{out}"
+    );
+
+    let (out, err, ok) = run("forced.db", &["--periods-per-year", "252", "--json"]);
+    assert!(ok, "{err}");
+    let forced: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+    assert_eq!(forced["report"]["periods_per_year"], 252.0, "{forced}");
+    assert!(
+        (forced["report"]["sharpe_ratio"].as_f64().unwrap()
+            - auto["report"]["sharpe_ratio"].as_f64().unwrap() * (252.0f64 / 365.0).sqrt())
+        .abs()
+            < 1e-9,
+        "the flag only rescales: {} vs {}",
+        forced["report"]["sharpe_ratio"],
+        auto["report"]["sharpe_ratio"]
+    );
+
+    let (out, err, ok) = run("forced-text.db", &["--periods-per-year", "252"]);
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("annualised     252 periods/yr (--periods-per-year)"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_periods_per_year_of_zero_is_refused() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mybook = dir.path().join("mybook");
+    std::fs::create_dir_all(&mybook).unwrap();
+    let policy = funded_policy(dir.path());
+    for bad in ["0", "-252"] {
+        let journal = dir.path().join(format!("bad-{bad}.db"));
+        let flag = format!("--periods-per-year={bad}");
+        let (out, err, ok) = stdout(
+            dir.path(),
+            &[
+                "backtest",
+                "--symbol",
+                "VWCEd_EQ",
+                "--policy",
+                &policy,
+                "--mybook",
+                &mybook.to_string_lossy(),
+                "--journal",
+                &journal.to_string_lossy(),
+                "--synthetic-demo",
+                &flag,
+            ],
+        );
+        assert!(!ok, "{bad} cannot be a number of periods a year: {out}");
+        assert!(err.contains("periods_per_year"), "{err}");
+        assert!(!journal.exists(), "a refused run journals nothing: {out}");
+    }
+}
+
+#[test]
+fn backtest_documents_the_periods_per_year_flag() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (out, err, ok) = stdout(dir.path(), &["backtest", "--help"]);
+    assert!(ok, "{err}");
+    let text = format!("{out}{err}").to_ascii_lowercase();
+    for expected in ["--periods-per-year", "annualisation", "weekends", "252"] {
+        assert!(
+            text.contains(expected),
+            "backtest --help lacks {expected}:\n{text}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // hold-check
 // ---------------------------------------------------------------------------
