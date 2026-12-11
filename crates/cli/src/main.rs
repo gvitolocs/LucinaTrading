@@ -3,7 +3,8 @@
 //! Subcommands map one-to-one onto the pipeline: check the machine (`status`),
 //! archive market data (`ingest-csv`, `ingest-eu`, `ingest-bitvavo`), judge a rule
 //! before risking anything (`backtest`), ask that rule about a position you already
-//! hold (`hold-check`), read the book (`report`), look at the demo account
+//! hold (`hold-check`), read the gauge for a market and the rules behind it (`meter`,
+//! `strategies`), read the book (`report`), look at the demo account
 //! (`paper-check`), run one fully audited decision cycle against it
 //! (`paper-cycle`), or leave the cycles to a timer and watch them over a read-only
 //! local interface (`serve`). `bitvavo-balance` reads that exchange's account and
@@ -190,6 +191,39 @@ enum Command {
         #[arg(long, value_name = "NAME", default_value = "baseline")]
         profile: String,
     },
+    /// Read the Lucina meter for one market: the gauge, its parts and their reasons.
+    /// Read-only — it informs a decision, it never places one.
+    Meter {
+        /// Instrument key as archived in MyBook, e.g. BTCEUR.
+        #[arg(long)]
+        symbol: String,
+        /// Comma-separated rule ids whose consensus counts, e.g. `sma-cross,macd-trend`.
+        /// Defaults to every rule the registry holds.
+        #[arg(long, value_delimiter = ',', value_name = "IDS")]
+        strategies: Vec<String>,
+        /// Venue fee the consensus backtests charge, in basis points.
+        #[arg(long, value_name = "BPS", default_value_t = 0.0)]
+        fee_bps: f64,
+        /// Adverse price moved against every simulated fill, in basis points.
+        #[arg(long, value_name = "BPS", default_value_t = 0.0)]
+        slippage_bps: f64,
+        #[arg(long, value_name = "PATH")]
+        mybook: Option<PathBuf>,
+    },
+    /// List the selectable strategies, and how each would have done on a symbol's bars.
+    Strategies {
+        /// Instrument key to backtest each rule on. Omit to only list the registry.
+        #[arg(long)]
+        symbol: Option<String>,
+        /// Venue fee on every fill, buy and sell, in basis points.
+        #[arg(long, value_name = "BPS", default_value_t = 0.0)]
+        fee_bps: f64,
+        /// Adverse price moved against every simulated fill, in basis points.
+        #[arg(long, value_name = "BPS", default_value_t = 0.0)]
+        slippage_bps: f64,
+        #[arg(long, value_name = "PATH")]
+        mybook: Option<PathBuf>,
+    },
     /// Read the Bitvavo account balance. Read-only: prices in, nothing out.
     BitvavoBalance {
         /// Directory holding the API key and secret files.
@@ -281,6 +315,17 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// A cost quoted in basis points has to be a finite, non-negative number to mean
+/// anything; a negative fee is a subsidy nobody negotiated.
+fn checked_bps(name: &str, value: f64) -> Result<()> {
+    if !value.is_finite() || value < 0.0 {
+        return Err(anyhow::anyhow!(
+            "--{name} must be a finite non-negative number"
+        ));
+    }
+    Ok(())
 }
 
 async fn dispatch(cli: &Cli) -> Result<commands::Rendered> {
@@ -455,6 +500,46 @@ async fn dispatch(cli: &Cli) -> Result<commands::Rendered> {
                 },
             };
             commands::hold_check(&run).context("hold check failed")
+        }
+        Command::Meter {
+            symbol,
+            strategies,
+            fee_bps,
+            slippage_bps,
+            mybook,
+        } => {
+            checked_bps("fee-bps", *fee_bps)?;
+            checked_bps("slippage-bps", *slippage_bps)?;
+            let run = commands::MeterRun {
+                symbol: symbol.clone(),
+                strategies: strategies.clone(),
+                fee_bps: *fee_bps,
+                slippage_bps: *slippage_bps,
+                paths: Paths {
+                    mybook: mybook.clone(),
+                    journal: None,
+                },
+            };
+            commands::meter(&run).context("meter failed")
+        }
+        Command::Strategies {
+            symbol,
+            fee_bps,
+            slippage_bps,
+            mybook,
+        } => {
+            checked_bps("fee-bps", *fee_bps)?;
+            checked_bps("slippage-bps", *slippage_bps)?;
+            let run = commands::StrategiesRun {
+                symbol: symbol.clone(),
+                fee_bps: *fee_bps,
+                slippage_bps: *slippage_bps,
+                paths: Paths {
+                    mybook: mybook.clone(),
+                    journal: None,
+                },
+            };
+            commands::strategies(&run).context("strategies failed")
         }
         Command::BitvavoBalance { secrets_dir } => {
             commands::bitvavo_balance(secrets_dir.as_deref())

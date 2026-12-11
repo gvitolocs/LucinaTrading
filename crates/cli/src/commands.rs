@@ -27,9 +27,13 @@ use lucina_trading_core::{
 };
 use lucina_trading_storage::{Journal, JournalHealth, MyBook, MyBookHealth, MARKET_DATA_SUBDIR};
 use lucina_trading_strategy::backtest::edge::EdgeConfig;
+// `meter::read` and `registry::backtest` are aliased because this module already owns
+// functions named after the subcommands that call them.
+use lucina_trading_strategy::meter::read as read_meter;
+use lucina_trading_strategy::registry::backtest as registry_backtest;
 use lucina_trading_strategy::{
     synthetic_bars, Action, BacktestOutcome, BacktestSetup, BnfParams, BnfProfile, BnfStrategy,
-    Holding, Signal, ATR_WINDOW, CALENDAR_DAYS_PER_YEAR,
+    Holding, MeterConfig, Registry, RuleCosts, Signal, ATR_WINDOW, CALENDAR_DAYS_PER_YEAR,
 };
 
 use crate::csv::read_bars;
@@ -1282,6 +1286,260 @@ pub fn hold_check(run: &HoldCheckRun) -> Result<Rendered> {
             run.policy_path.display()
         ));
     }
+    out.line("note           read-only: no order placed or prepared, no network, no journal write");
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// meter / strategies
+// ---------------------------------------------------------------------------
+
+/// Bars for one symbol from the archive the operator pointed at, with the same advice
+/// whichever command asked for them.
+fn archived_bars(symbol: &str, paths: &Paths) -> Result<Vec<Bar>> {
+    let book = paths.mybook();
+    let health = book.check_health();
+    let bars = book.load_bars(symbol).with_context(|| {
+        format!(
+            "cannot read archived bars for {symbol} from MyBook at {}",
+            health.root.display()
+        )
+    })?;
+    if bars.is_empty() {
+        return Err(anyhow!(
+            "no archived bars for {symbol} — run `ingest-csv --symbol {symbol} --input <csv>` first"
+        ));
+    }
+    Ok(bars)
+}
+
+/// The score drawn on a scale, so the number has a shape next to the words.
+fn gauge_bar(score: f64) -> String {
+    const CELLS: usize = 21;
+    let marker = (((score + 1.0) / 2.0) * (CELLS as f64 - 1.0))
+        .round()
+        .clamp(0.0, CELLS as f64 - 1.0) as usize;
+    let mut bar = String::with_capacity(CELLS + 2);
+    bar.push('[');
+    for cell in 0..CELLS {
+        bar.push(if cell == marker {
+            '*'
+        } else if cell == CELLS / 2 {
+            '+'
+        } else {
+            '-'
+        });
+    }
+    bar.push(']');
+    bar
+}
+
+/// What `lucina-trading meter` needs, already parsed from the command line.
+#[derive(Debug, Clone)]
+pub struct MeterRun {
+    pub symbol: String,
+    /// Rule ids to consult. Empty means every rule the registry holds.
+    pub strategies: Vec<String>,
+    /// Friction the consensus backtests charge, in basis points.
+    pub fee_bps: f64,
+    pub slippage_bps: f64,
+    pub paths: Paths,
+}
+
+/// What `lucina-trading strategies` needs. Without a symbol it only lists the registry.
+#[derive(Debug, Clone)]
+pub struct StrategiesRun {
+    pub symbol: Option<String>,
+    pub fee_bps: f64,
+    pub slippage_bps: f64,
+    pub paths: Paths,
+}
+
+/// The cost fields both commands report, so the JSON says what it was charged.
+fn costs_json(fee_bps: f64, slippage_bps: f64) -> Value {
+    json!({ "fee_bps": fee_bps, "slippage_bps": slippage_bps })
+}
+
+/// Read the gauge for one symbol: the blend, its three parts and their top reasons.
+pub fn meter(run: &MeterRun) -> Result<Rendered> {
+    let bars = archived_bars(&run.symbol, &run.paths)?;
+    let library = Registry::builtin();
+    let picked = library
+        .select(&run.strategies)
+        .map_err(|reason| anyhow!(reason))?;
+    let config = MeterConfig {
+        fee_bps: run.fee_bps,
+        slippage_bps: run.slippage_bps,
+        ..Default::default()
+    };
+    let reading = read_meter(&run.symbol, &bars, &picked, &config);
+    let mut out = Rendered::new(
+        "meter",
+        json!({
+            "symbol": reading.symbol,
+            "as_of": reading.at,
+            "score": reading.score,
+            "label": reading.label.to_string(),
+            "confidence": reading.confidence,
+            "close": bars.last().map(|bar| bar.close),
+            "bars_available": bars.len(),
+            "strategies_consulted": picked.iter().map(|strategy| strategy.id()).collect::<Vec<_>>(),
+            "costs": costs_json(run.fee_bps, run.slippage_bps),
+            "disclaimer": reading.disclaimer,
+            "components": reading.components,
+        }),
+    );
+    out.line(format!(
+        "{}  {}  {}  score {:+.3}  confidence {:.0}%",
+        reading.symbol,
+        reading.label,
+        gauge_bar(reading.score),
+        reading.score,
+        reading.confidence * 100.0,
+    ));
+    out.line(format!(
+        "as of          {}, close {:.4}, {} bars read",
+        reading
+            .at
+            .map_or_else(|| "no bar".to_string(), |day| day.date_naive().to_string()),
+        bars.last().map_or(0.0, |bar| bar.close),
+        bars.len(),
+    ));
+    for part in &reading.components {
+        let split = if part.groups.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "  ({})",
+                part.groups
+                    .iter()
+                    .map(|group| format!("{} {:+.3}", group.name, group.score))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        out.line(format!(
+            "{:<17} {:+.3}  weight {:.2}{split}",
+            part.name, part.score, part.weight
+        ));
+        for reason in part.reasons(3) {
+            out.line(format!(
+                "  {:<16} {:+.0}  {}",
+                reason.indicator, reason.vote, reason.reason
+            ));
+        }
+        if part.votes.iter().all(|vote| !vote.answered()) {
+            out.line(format!(
+                "  {:<16}      {}",
+                "evidence", "nothing could be measured from this history"
+            ));
+        }
+    }
+    out.line(format!("disclaimer     {}", reading.disclaimer));
+    if run.fee_bps == 0.0 && run.slippage_bps == 0.0 {
+        out.line(
+            "warning        the consensus backtests charge no fee and no slippage; pass \
+             --fee-bps and --slippage-bps to judge the rules the way a broker would",
+        );
+    }
+    out.line("note           read-only: no order placed or prepared, no network, no journal write");
+    Ok(out)
+}
+
+/// List the selectable rules, and when a symbol is given, how each one would have done.
+pub fn strategies(run: &StrategiesRun) -> Result<Rendered> {
+    let library = Registry::builtin();
+    let costs = RuleCosts {
+        fee_bps: run.fee_bps,
+        slippage_bps: run.slippage_bps,
+    };
+    let bars = match &run.symbol {
+        Some(symbol) => Some(archived_bars(symbol, &run.paths)?),
+        None => None,
+    };
+    let mut rows = Vec::new();
+    let mut out = Rendered::new(
+        "strategies",
+        json!({
+            "symbol": run.symbol,
+            "count": library.len(),
+            "ids": library.ids(),
+            "bars_available": bars.as_ref().map(Vec::len),
+            "costs": costs_json(run.fee_bps, run.slippage_bps),
+        }),
+    );
+    match (&bars, &run.symbol) {
+        (Some(bars), Some(symbol)) => {
+            out.line(format!(
+                "{symbol}: {} rules over {} bars, fee {:.1} bps, slippage {:.1} bps",
+                library.len(),
+                bars.len(),
+                run.fee_bps,
+                run.slippage_bps,
+            ));
+            out.line(format!(
+                "{:<14} {:>9} {:>9} {:>7} {:>7} {:>8}  {}",
+                "rule", "return", "maxDD", "Sharpe", "trades", "now", "edge"
+            ));
+            for strategy in library.strategies() {
+                let result = registry_backtest(strategy, bars, 1_000.0, &costs);
+                let verdict = match &result.edge {
+                    Some(edge) => edge.verdict.as_str().to_string(),
+                    None => result
+                        .edge_unavailable
+                        .clone()
+                        .unwrap_or_else(|| "not judged".to_string()),
+                };
+                out.line(format!(
+                    "{:<14} {:>8.1}% {:>8.1}% {:>7.2} {:>7} {:>8}  {}",
+                    strategy.id(),
+                    result.total_return * 100.0,
+                    result.max_drawdown * 100.0,
+                    result.sharpe,
+                    result.trades,
+                    result.last_signal,
+                    verdict,
+                ));
+                rows.push(json!({
+                    "id": strategy.id(),
+                    "name": strategy.name(),
+                    "description": strategy.description(),
+                    "params": strategy.params(),
+                    "bars": result.bars,
+                    "total_return": result.total_return,
+                    "max_drawdown": result.max_drawdown,
+                    "sharpe": result.sharpe,
+                    "trades": result.trades,
+                    "periods_per_year": result.periods_per_year,
+                    "last_signal": result.last_signal.to_string(),
+                    "edge": result.edge.as_ref().map(|edge| edge.verdict.as_str()),
+                    "edge_unavailable": result.edge_unavailable,
+                }));
+            }
+        }
+        _ => {
+            out.line(format!(
+                "{} selectable rules; pass --symbol to backtest each one on archived bars",
+                library.len()
+            ));
+            for strategy in library.strategies() {
+                out.line(format!(
+                    "{:<14} {} — {}",
+                    strategy.id(),
+                    strategy.name(),
+                    strategy.description()
+                ));
+                out.line(format!("  params         {}", strategy.params()));
+                rows.push(json!({
+                    "id": strategy.id(),
+                    "name": strategy.name(),
+                    "description": strategy.description(),
+                    "params": strategy.params(),
+                }));
+            }
+        }
+    }
+    out.set("rules", Value::Array(rows));
     out.line("note           read-only: no order placed or prepared, no network, no journal write");
     Ok(out)
 }
