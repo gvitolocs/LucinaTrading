@@ -13,6 +13,10 @@
 //! costs or regime change. A high PSR only says the sample mean is unlikely to be
 //! a fluke, which is a much weaker claim than "this strategy makes money".
 
+use serde::{Deserialize, Serialize};
+
+use super::ANNUAL_TRADING_DAYS;
+
 /// Probability of a true positive Sharpe required for `Verdict::LooksReal`.
 pub const REAL_PROB: f64 = 0.975;
 /// Probability of a true positive Sharpe required for `Verdict::Promising`.
@@ -233,9 +237,236 @@ fn tail_seed(q: f64) -> f64 {
     x.max(1e-6)
 }
 
+/// What the check assumes about the series it is handed.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct EdgeConfig {
+    /// Periods per year, used to annualise: 252 for a daily series.
+    pub periods_per_year: f64,
+    /// How many variants were tried before this one was kept.
+    pub n_trials: u32,
+    /// Spread of the trials' Sharpes. Estimated from the sample when absent.
+    pub trials_sharpe_std: Option<f64>,
+    /// Annual risk-free rate the mean return is discounted by.
+    pub risk_free: f64,
+    /// Confidence level behind VaR, expected shortfall and the minimum track
+    /// record.
+    pub confidence: f64,
+}
+
+impl Default for EdgeConfig {
+    fn default() -> Self {
+        Self {
+            periods_per_year: ANNUAL_TRADING_DAYS,
+            n_trials: 1,
+            trials_sharpe_std: None,
+            risk_free: 0.0,
+            confidence: 0.95,
+        }
+    }
+}
+
+/// What the numbers add up to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    NoEvidence,
+    Promising,
+    LooksReal,
+}
+
+impl Verdict {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Verdict::NoEvidence => "no evidence of edge",
+            Verdict::Promising => "promising but unproven",
+            Verdict::LooksReal => "edge looks real",
+        }
+    }
+}
+
+/// Why a series could not be judged at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum EdgeError {
+    #[error("too few observations to judge an edge (at least 10 are needed)")]
+    TooShort,
+    #[error("the return series contains a NaN or an infinite value")]
+    NonFinite,
+    #[error("a return of -100% or worse ends the compounding, so no statistic holds")]
+    Ruin,
+    #[error("the series never moves, so no Sharpe can be measured")]
+    ZeroVolatility,
+    #[error("invalid edge configuration: {0}")]
+    BadConfig(&'static str),
+}
+
+/// Sharpe the luckiest of `n_trials` genuinely worthless strategies is expected
+/// to show by luck alone, from the Gumbel limit of `n` normal maxima.
+pub fn expected_max_sharpe(n_trials: u32, sr_std: f64) -> Result<f64, EdgeError> {
+    if n_trials == 0 {
+        return Err(EdgeError::BadConfig("n_trials must be at least 1"));
+    }
+    if !sr_std.is_finite() {
+        return Err(EdgeError::BadConfig("trials_sharpe_std must be finite"));
+    }
+    if sr_std < 0.0 {
+        return Err(EdgeError::BadConfig(
+            "trials_sharpe_std must not be negative",
+        ));
+    }
+    if n_trials == 1 {
+        return Ok(0.0);
+    }
+    let n = f64::from(n_trials);
+    let expected_max = (1.0 - EULER_GAMMA) * norm_ppf(1.0 - 1.0 / n)
+        + EULER_GAMMA * norm_ppf(1.0 - 1.0 / (n * std::f64::consts::E));
+    Ok(sr_std * expected_max)
+}
+
+/// Probability that the true Sharpe exceeds `sr_benchmark`, corrected for the
+/// skew and fat tails of the observed returns.
+///
+/// `kurtosis` is raw (3 for a normal distribution), not excess.
+pub fn probabilistic_sharpe_ratio(
+    sr: f64,
+    sr_benchmark: f64,
+    n_obs: usize,
+    skew: f64,
+    kurtosis: f64,
+) -> Result<f64, EdgeError> {
+    if n_obs < 2 {
+        return Err(EdgeError::TooShort);
+    }
+    if !(sr.is_finite() && sr_benchmark.is_finite() && skew.is_finite() && kurtosis.is_finite()) {
+        return Err(EdgeError::NonFinite);
+    }
+    let variance = variance_of_sr(sr, skew, kurtosis);
+    if variance <= 0.0 {
+        return Err(EdgeError::BadConfig(
+            "skew and kurtosis cannot support a Sharpe of this size",
+        ));
+    }
+    let z = (sr - sr_benchmark) * ((n_obs - 1) as f64).sqrt() / variance.sqrt();
+    Ok(norm_cdf(z))
+}
+
+/// `PSR` against the best of `n_trials` draws instead of against zero.
+pub fn deflated_sharpe_ratio(
+    sr: f64,
+    n_trials: u32,
+    sr_std: f64,
+    n_obs: usize,
+    skew: f64,
+    kurtosis: f64,
+) -> Result<f64, EdgeError> {
+    let benchmark = expected_max_sharpe(n_trials, sr_std)?;
+    probabilistic_sharpe_ratio(sr, benchmark, n_obs, skew, kurtosis)
+}
+
+/// How many periods this Sharpe would need before it clears `confidence`.
+///
+/// `None` when the Sharpe does not beat the benchmark, since then no amount of
+/// history would be enough.
+pub fn min_track_record_length(
+    sr: f64,
+    sr_benchmark: f64,
+    skew: f64,
+    kurtosis: f64,
+    confidence: f64,
+) -> Option<f64> {
+    if !(sr.is_finite()
+        && sr_benchmark.is_finite()
+        && skew.is_finite()
+        && kurtosis.is_finite()
+        && (0.0..1.0).contains(&confidence))
+    {
+        return None;
+    }
+    if sr <= sr_benchmark {
+        return None;
+    }
+    let variance = variance_of_sr(sr, skew, kurtosis);
+    if variance <= 0.0 {
+        return None;
+    }
+    let z = norm_ppf(confidence);
+    let length = 1.0 + variance * (z / (sr - sr_benchmark)).powi(2);
+    length.is_finite().then_some(length)
+}
+
+/// Asymptotic variance of the Sharpe ratio estimator, from the sample's own
+/// skew and raw kurtosis.
+fn variance_of_sr(sr: f64, skew: f64, kurtosis: f64) -> f64 {
+    1.0 - skew * sr + (kurtosis - 1.0) / 4.0 * sr * sr
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probabilistic_sharpe_matches_the_reference_values() {
+        let psr = probabilistic_sharpe_ratio(0.1, 0.0, 100, 0.0, 3.0).unwrap();
+        assert!((psr - 0.8395).abs() < 1e-3, "{psr}");
+        let zero = probabilistic_sharpe_ratio(0.0, 0.0, 100, 0.0, 3.0).unwrap();
+        assert!((zero - 0.5).abs() < 1e-12, "{zero}");
+        assert_eq!(
+            probabilistic_sharpe_ratio(0.1, 0.0, 1, 0.0, 3.0),
+            Err(EdgeError::TooShort)
+        );
+        assert!(matches!(
+            probabilistic_sharpe_ratio(0.0, 0.0, 100, 0.0, f64::NAN),
+            Err(EdgeError::NonFinite)
+        ));
+        // A negative SR with enough skew can invert the estimator's variance.
+        assert!(matches!(
+            probabilistic_sharpe_ratio(6.0, 0.0, 100, 40.0, 3.0),
+            Err(EdgeError::BadConfig(_))
+        ));
+        // A better benchmark is a harder test.
+        assert!(probabilistic_sharpe_ratio(0.1, 0.05, 100, 0.0, 3.0).unwrap() < psr);
+    }
+
+    #[test]
+    fn expected_max_sharpe_matches_the_reference_values() {
+        assert!((expected_max_sharpe(50, 0.5).unwrap() - 1.14).abs() < 0.005);
+        let hundred = expected_max_sharpe(100, 0.5).unwrap();
+        assert!((hundred - 1.265).abs() < 0.005, "{hundred}");
+        assert!(hundred > expected_max_sharpe(50, 0.5).unwrap());
+        assert_eq!(expected_max_sharpe(1, 0.5).unwrap(), 0.0);
+        assert_eq!(expected_max_sharpe(50, 0.0).unwrap(), 0.0);
+        assert_eq!(
+            expected_max_sharpe(0, 0.5),
+            Err(EdgeError::BadConfig("n_trials must be at least 1"))
+        );
+        assert!(matches!(
+            expected_max_sharpe(10, -0.1),
+            Err(EdgeError::BadConfig(_))
+        ));
+    }
+
+    #[test]
+    fn deflated_sharpe_penalises_many_trials() {
+        assert!(deflated_sharpe_ratio(0.5, 1, 0.1, 100, 0.0, 3.0).unwrap() > 0.99);
+        let one_trial = deflated_sharpe_ratio(0.5, 1, 0.1, 100, 0.0, 3.0).unwrap();
+        let hundred = deflated_sharpe_ratio(0.5, 100, 0.1, 100, 0.0, 3.0).unwrap();
+        assert!(hundred < one_trial, "{hundred} vs {one_trial}");
+        assert!(matches!(
+            deflated_sharpe_ratio(0.5, 0, 0.1, 100, 0.0, 3.0),
+            Err(EdgeError::BadConfig(_))
+        ));
+    }
+
+    #[test]
+    fn min_track_record_matches_the_reference_values() {
+        let periods = min_track_record_length(0.1, 0.0, 0.0, 3.0, 0.95).unwrap();
+        assert_eq!(periods.round(), 273.0, "{periods}");
+        assert_eq!(min_track_record_length(0.0, 0.0, 0.0, 3.0, 0.95), None);
+        assert_eq!(min_track_record_length(-0.1, 0.0, 0.0, 3.0, 0.95), None);
+        // A higher bar, or a thinner sample of Sharpe, needs more history.
+        assert!(min_track_record_length(0.1, 0.05, 0.0, 3.0, 0.95).unwrap() > periods);
+        assert!(min_track_record_length(0.1, 0.0, 0.0, 3.0, 0.99).unwrap() > periods);
+        assert_eq!(min_track_record_length(0.1, 0.0, 0.0, 3.0, 1.0), None);
+    }
 
     #[test]
     fn the_normal_cdf_hits_the_reference_values() {
