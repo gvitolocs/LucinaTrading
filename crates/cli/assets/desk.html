@@ -1862,13 +1862,19 @@ function openApproveSheet(proposal, code, deadline) {
               body: { code: entered }
             });
           } catch (error) {
-            button.disabled = false;
-            button.textContent = "Confirm";
             if (error && error.status === 409) {
+              button.disabled = false;
+              button.textContent = "Confirm";
               const notice = el("div", "notice bad", describe(error));
               outcome.insertBefore(notice, outcome.firstChild);
               return;
             }
+            if (sheet.countdown) { clearInterval(sheet.countdown); sheet.countdown = null; }
+            countdown.textContent = "countdown stopped";
+            countdown.className = "cd expired";
+            button.disabled = true;
+            button.textContent = "Confirm";
+            input.disabled = true;
             result = { status: "unknown", error: describe(error) };
           }
           if (sheet.countdown) { clearInterval(sheet.countdown); sheet.countdown = null; }
@@ -1914,7 +1920,11 @@ function showOutcome(outcome, proposal, result) {
   }
   outcome.appendChild(box);
   const send = $("confirm-send");
-  if (send) send.hidden = true;
+  if (send) {
+    send.hidden = status !== "unknown";
+    send.disabled = status === "unknown";
+    send.textContent = "Confirm";
+  }
   const cancel = $("approve-cancel");
   if (cancel) cancel.textContent = "Done";
   loadProposals();
