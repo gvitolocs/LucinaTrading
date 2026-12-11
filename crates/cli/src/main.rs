@@ -7,13 +7,16 @@
 //! `strategies`), read the book (`report`), look at the demo account
 //! (`paper-check`), run one fully audited decision cycle against it
 //! (`paper-cycle`), or leave the cycles to a timer and watch them over a read-only
-//! local interface (`serve`). `bitvavo-balance` reads that exchange's account and
-//! nothing else; `ingest-bitvavo` reads its public candles and nothing else. There
-//! is no live trading subcommand by design, and `serve` refuses a policy that asks
-//! for one.
+//! local interface (`serve`). `desk` is the owner's own surface: Lucina proposes,
+//! the owner approves, and an order goes out only after a confirmation code.
+//! `bitvavo-balance` reads that exchange's account and nothing else;
+//! `ingest-bitvavo` reads its public candles and nothing else. No subcommand sends
+//! an order the owner has not confirmed, and `serve` refuses a policy that asks
+//! for live trading.
 
 mod commands;
 mod csv;
+mod desk;
 mod explain;
 mod pnl;
 mod serve;
@@ -274,6 +277,32 @@ enum Command {
         /// new entries, and a cancel-and-hold policy pulls every working order.
         #[arg(long)]
         halt: bool,
+    },
+    /// Run the trading desk: Lucina proposes, the owner approves, and only then
+    /// does an order go out. Loopback HTTP, authenticated by a token file.
+    Desk {
+        /// Policy file, for the authorized instruments, the limits and the capital.
+        #[arg(long, value_name = "PATH")]
+        policy: PathBuf,
+        /// Address to serve on. Outside the loopback range it needs --allow-non-loopback.
+        #[arg(long, default_value = serve::DEFAULT_BIND, value_name = "ADDR:PORT")]
+        bind: String,
+        /// The file holding the token every authenticated route demands: a regular
+        /// file, mode 0600, owned by the running user, at least 32 bytes.
+        #[arg(long, value_name = "PATH")]
+        token_file: PathBuf,
+        /// MyBook archive root. Defaults to $LUCINA_MYBOOK_ROOT or the host mount.
+        #[arg(long, value_name = "PATH")]
+        mybook: Option<PathBuf>,
+        /// Local SQLite journal. Defaults to $LUCINA_JOURNAL_PATH or ./lucina-journal.db.
+        #[arg(long, value_name = "PATH")]
+        journal: Option<PathBuf>,
+        /// Directory holding the venue API key and secret files.
+        #[arg(long, value_name = "PATH")]
+        secrets_dir: Option<PathBuf>,
+        /// Allow a bind address other than 127.0.0.1 or ::1.
+        #[arg(long)]
+        allow_non_loopback: bool,
     },
     /// Run paper cycles on a timer and serve read-only status over loopback HTTP.
     Serve {
@@ -609,6 +638,29 @@ async fn dispatch(cli: &Cli) -> Result<commands::Rendered> {
             commands::paper_cycle(&run)
                 .await
                 .context("paper cycle failed")
+        }
+        Command::Desk {
+            policy,
+            bind,
+            token_file,
+            mybook,
+            journal,
+            secrets_dir,
+            allow_non_loopback,
+        } => {
+            let config = desk::DeskConfig {
+                policy_path: policy.clone(),
+                bind: bind.clone(),
+                token_file: token_file.clone(),
+                secrets_dir: secrets_dir.clone(),
+                paths: Paths {
+                    mybook: mybook.clone(),
+                    journal: journal.clone(),
+                },
+                allow_non_loopback: *allow_non_loopback,
+                json: cli.json,
+            };
+            desk::run(config).await.context("desk failed")
         }
         Command::Serve {
             policy,

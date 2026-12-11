@@ -356,7 +356,7 @@
   .prop-head .status { font: 11px var(--mono); text-transform: uppercase; letter-spacing: .06em; }
   .prop-head .status.open { color: var(--accent); }
   .prop-head .status.placed { color: var(--good); }
-  .prop-head .status.rejected, .prop-head .status.failed, .prop-head .status.unknown { color: var(--bad); }
+  .prop-head .status.rejected, .prop-head .status.failed, .prop-head .status.unknown, .prop-head .status.sending { color: var(--bad); }
   .prop-head .status.expired, .prop-head .status.approved { color: var(--dim); }
   .prop ul { margin: 8px 0 0; padding-left: 20px; font-size: 13px; }
   .prop ul li { margin-bottom: 3px; }
@@ -375,11 +375,11 @@
   .outcome { border-radius: 10px; padding: 12px; margin-top: 12px; font-size: 13.5px; border: 1px solid var(--line); }
   .outcome.placed { border-color: var(--good); }
   .outcome.failed { border-color: var(--bad); }
-  .outcome.unknown { border-color: var(--warn); }
+  .outcome.unknown, .outcome.sending { border-color: var(--warn); }
   .outcome h4 { margin: 0 0 6px; font-size: 14px; }
   .outcome.placed h4 { color: var(--good); }
   .outcome.failed h4 { color: var(--bad); }
-  .outcome.unknown h4 { color: var(--warn); }
+  .outcome.unknown h4, .outcome.sending h4 { color: var(--warn); }
 
   /* ---- strategies / watchlist ---- */
 
@@ -1689,6 +1689,9 @@ function proposalCard(proposal) {
   }
 
   if (proposal.error) card.appendChild(el("div", "notice bad", asText(proposal.error)));
+  if (proposal.status === "sending") {
+    card.appendChild(el("div", "notice warn", "the desk stopped while sending: check open orders"));
+  }
 
   const expiry = toDate(proposal.expiresAt);
   if (proposal.status === "open" && expiry) {
@@ -1906,14 +1909,18 @@ function openApproveSheet(proposal, code, deadline) {
 function showOutcome(outcome, proposal, result) {
   clear(outcome);
   const status = asText(result.status) || "unknown";
-  const box = el("div", "outcome " + (status === "placed" ? "placed" : status === "failed" ? "failed" : "unknown"));
-  box.appendChild(el("h4", null, status === "placed" ? "Placed" : status === "failed" ? "Failed" : "Outcome unknown"));
+  const stopped = status === "sending";
+  const kind = status === "placed" || status === "failed" || stopped ? status : "unknown";
+  const box = el("div", "outcome " + kind);
+  box.appendChild(el("h4", null, status === "placed" ? "Placed" : status === "failed" ? "Failed" : stopped ? "Stopped while sending" : "Outcome unknown"));
   if (status === "placed") {
     box.appendChild(el("p", null, "The order is on the book at " + venueLabel(proposal.venue) + "."));
     const view = orderView(result.order);
     if (view.id) box.appendChild(el("p", "muted", "order " + view.id + " · " + prettyToken(view.state)));
   } else if (status === "failed") {
     box.appendChild(el("p", null, asText(result.error) || "the venue refused the order."));
+  } else if (stopped) {
+    box.appendChild(el("p", null, "the desk stopped while sending: check open orders"));
   } else {
     box.appendChild(el("p", null, asText(result.error) || "The desk could not tell whether the order went through."));
     box.appendChild(el("p", null, "Check the open orders on the Desk before trying again."));
@@ -1921,8 +1928,8 @@ function showOutcome(outcome, proposal, result) {
   outcome.appendChild(box);
   const send = $("confirm-send");
   if (send) {
-    send.hidden = status !== "unknown";
-    send.disabled = status === "unknown";
+    send.hidden = status !== "unknown" && status !== "sending";
+    send.disabled = status === "unknown" || status === "sending";
     send.textContent = "Confirm";
   }
   const cancel = $("approve-cancel");
