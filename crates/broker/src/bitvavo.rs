@@ -450,7 +450,15 @@ fn map_order_state(raw: &str, filled: f64, requested: f64) -> OrderState {
 /// Decimal text for Bitvavo's string-typed amounts: fixed notation, at most twelve
 /// decimals where the exchange needs eight, no trailing zeros.
 fn decimal_text(value: f64) -> String {
-    let mut text = format!("{value:.12}");
+    trim_decimals(format!("{value:.12}"))
+}
+
+/// Drop the padding of a fixed-notation decimal string. This is how a price or an amount
+/// loses the zeros its precision added, and it works on the text rather than re-printing
+/// the parsed number because a value like 43562.4 is not exactly representable and would
+/// come back with the float's own noise in the twelfth decimal.
+fn trim_decimals(text: String) -> String {
+    let mut text = text;
     if text.contains('.') {
         while text.ends_with('0') {
             text.pop();
@@ -465,12 +473,61 @@ fn decimal_text(value: f64) -> String {
     text
 }
 
-/// How many decimals Bitvavo publishes for one market: a price as fine as the market
-/// quotes, and an amount as fine as the market settles.
+/// How Bitvavo publishes one market's rounding.
+///
+/// Since v2.12.0 `pricePrecision` is always `null` and prices are validated against
+/// `tickSize` instead, so a price is snapped to that step rather than to a decimal count,
+/// while an amount and a quote amount keep their own decimal counts.
 #[derive(Clone, Copy, Debug)]
 struct MarketPrecision {
-    price: u32,
+    /// `tickSize`: the multiple a price has to land on, if the market states one at all.
+    tick: Option<Tick>,
+    /// `quantityDecimals`: how finely an amount of the base currency may be cut.
     quantity: u32,
+    /// `notionalDecimals`: how finely an amount of the price currency may be cut.
+    notional: u32,
+}
+
+/// A documented price step: the multiple itself, and the decimals it is written with.
+#[derive(Clone, Copy, Debug)]
+struct Tick {
+    step: f64,
+    decimals: u32,
+}
+
+impl Tick {
+    /// Read a `tickSize` decimal string. The decimals come from the step itself rather
+    /// than from the text, so `"0.00010000"` is the four-decimal step it means.
+    fn parse(text: &str) -> Option<Self> {
+        let step: f64 = text.trim().parse().ok()?;
+        if !step.is_finite() || step <= 0.0 {
+            return None;
+        }
+        let decimals = decimal_text(step)
+            .split('.')
+            .nth(1)
+            .map_or(0, |tail| tail.chars().count());
+        Some(Self {
+            step,
+            decimals: decimals as u32,
+        })
+    }
+}
+
+impl MarketPrecision {
+    /// A price on this market's tick. A market that states no `tickSize` is a refusal
+    /// rather than a guess: without the step there is no way to know what price the
+    /// exchange would take, and an order placed at an invented rounding is not the order
+    /// the strategy asked for.
+    fn price(&self, value: f64, what: &str, market: &str) -> Result<String> {
+        match self.tick {
+            Some(tick) => priced(value, tick, what, market),
+            None => Err(BrokerError::Refused(format!(
+                "{market}: Bitvavo lists no tickSize for it, so a {what} cannot be rounded to a \
+                 price the exchange would accept ({market} was not sent)"
+            ))),
+        }
+    }
 }
 
 /// Precision assumed for a market that lists itself without saying. Eight decimals is
@@ -488,14 +545,35 @@ const MAX_ROUNDING_DRIFT: f64 = 0.005;
 /// decimal count and read back, so `1.2e-7` on a market that takes five decimals is a
 /// refusal rather than a silent `0`.
 fn sized(value: f64, decimals: u32, what: &str, market: &str) -> Result<String> {
+    positive(value, what, market)?;
+    fit(value, value, decimals, what, market)
+}
+
+/// A price on the market's tick: the nearest multiple of `tickSize`, printed with the
+/// tick's own decimals. The drift limit is measured from the price the strategy asked for,
+/// not from the tick it was snapped to, because a step coarse enough to move the order is a
+/// refusal and not a rounding.
+fn priced(value: f64, tick: Tick, what: &str, market: &str) -> Result<String> {
+    positive(value, what, market)?;
+    let snapped = (value / tick.step).round() * tick.step;
+    fit(value, snapped, tick.decimals, what, market)
+}
+
+/// Refuse a value the exchange could never take: an amount or price must be positive.
+fn positive(value: f64, what: &str, market: &str) -> Result<()> {
     if !value.is_finite() || value <= 0.0 {
         return Err(BrokerError::Refused(format!(
             "{market}: a {what} of '{}' is not a positive amount",
             decimal_text(value)
         )));
     }
+    Ok(())
+}
+
+/// Print `snapped` at `decimals` and refuse it if that moved `value` too far.
+fn fit(value: f64, snapped: f64, decimals: u32, what: &str, market: &str) -> Result<String> {
     let decimals = decimals.min(FALLBACK_PRECISION) as usize;
-    let rounded_text = format!("{:.1$}", value, decimals);
+    let rounded_text = format!("{:.1$}", snapped, decimals);
     let rounded: f64 = rounded_text
         .parse()
         .map_err(|error: std::num::ParseFloatError| {
@@ -513,7 +591,7 @@ fn sized(value: f64, decimals: u32, what: &str, market: &str) -> Result<String> 
             decimal_text(MAX_ROUNDING_DRIFT * 100.0)
         )));
     }
-    Ok(decimal_text(rounded))
+    Ok(trim_decimals(rounded_text))
 }
 
 /// The `orderType` Bitvavo answers to, per order type this crate speaks.
@@ -531,6 +609,10 @@ fn order_type_route(order_type: OrderType) -> &'static str {
 /// `GET /markets` as a lookup table. A market that is absent from the reply stays
 /// absent: an unlisted market has no precision to honour, and inventing one would put an
 /// order on an instrument nobody checked.
+///
+/// `pricePrecision` is not read at all. Bitvavo v2.12.0 answers with `null` there and
+/// validates prices against `tickSize`, so a client that rounded by the old field would
+/// send prices the exchange rejects.
 fn market_precisions(value: &Value) -> BTreeMap<String, MarketPrecision> {
     let mut table = BTreeMap::new();
     let Some(rows) = value.as_array() else {
@@ -549,8 +631,9 @@ fn market_precisions(value: &Value) -> BTreeMap<String, MarketPrecision> {
         table.insert(
             symbol.to_ascii_uppercase(),
             MarketPrecision {
-                price: digits(&["pricePrecision", "priceDecimals"]),
+                tick: string_of(row, &["tickSize"]).and_then(|text| Tick::parse(&text)),
                 quantity: digits(&["quantityDecimals", "quantityPrecision"]),
+                notional: digits(&["notionalDecimals", "notionalPrecision"]),
             },
         );
     }
@@ -1380,13 +1463,13 @@ impl Broker for BitvavoClient {
         payload.insert("operatorId".into(), Value::from(operator_id));
         if req.order_type == OrderType::Market {
             if let Some(amount_quote) = req.amount_quote {
-                // A quote-sized market order spends the market's price currency, so the
-                // euro amount takes the price precision rather than the quantity's.
+                // A quote-sized market order spends the market's price currency, so it
+                // takes `notionalDecimals` rather than the base currency's count.
                 payload.insert(
                     "amountQuote".into(),
                     Value::String(sized(
                         amount_quote,
-                        precision.price,
+                        precision.notional,
                         "amountQuote",
                         &market,
                     )?),
@@ -1406,13 +1489,13 @@ impl Broker for BitvavoClient {
         if let Some(limit_price) = req.limit_price {
             payload.insert(
                 "price".into(),
-                Value::String(sized(limit_price, precision.price, "limit price", &market)?),
+                Value::String(precision.price(limit_price, "limit price", &market)?),
             );
         }
         if let Some(trigger) = req.stop_price {
             payload.insert(
                 "triggerAmount".into(),
-                Value::String(sized(trigger, precision.price, "triggerAmount", &market)?),
+                Value::String(precision.price(trigger, "triggerAmount", &market)?),
             );
             payload.insert("triggerType".into(), Value::String("price".to_string()));
             payload.insert(
@@ -2074,7 +2157,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/markets"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-                {"symbol": "BTC-EUR", "pricePrecision": 8, "quantityDecimals": 8}
+                {"symbol": "BTC-EUR", "pricePrecision": null, "tickSize": "0.0001", "quantityDecimals": 8, "notionalDecimals": 8}
             ])))
             .mount(&server)
             .await;
@@ -2125,7 +2208,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/markets"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-                {"symbol": "BTC-EUR", "pricePrecision": 8, "quantityDecimals": 8}
+                {"symbol": "BTC-EUR", "pricePrecision": null, "tickSize": "0.0001", "quantityDecimals": 8, "notionalDecimals": 8}
             ])))
             .mount(&server)
             .await;
@@ -2588,8 +2671,8 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/markets"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-                {"symbol": "BTC-EUR", "pricePrecision": 5, "quantityDecimals": 5},
-                {"symbol": "ETH-EUR", "pricePrecision": 4, "quantityDecimals": 4}
+                {"symbol": "BTC-EUR", "pricePrecision": null, "tickSize": "0.1", "quantityDecimals": 5, "notionalDecimals": 2},
+                {"symbol": "ETH-EUR", "pricePrecision": null, "tickSize": "0.01", "quantityDecimals": 4, "notionalDecimals": 2}
             ])))
             .mount(&server)
             .await;
@@ -2739,7 +2822,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/markets"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-                {"symbol": "BTC-EUR", "pricePrecision": 8, "quantityDecimals": 8}
+                {"symbol": "BTC-EUR", "pricePrecision": null, "tickSize": "0.0001", "quantityDecimals": 8, "notionalDecimals": 8}
             ])))
             .mount(&server)
             .await;
@@ -2787,7 +2870,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/markets"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-                {"symbol": "BTC-EUR", "pricePrecision": 2, "quantityDecimals": 2}
+                {"symbol": "BTC-EUR", "pricePrecision": null, "tickSize": "0.01", "quantityDecimals": 2, "notionalDecimals": 2}
             ])))
             .mount(&server)
             .await;
@@ -3079,6 +3162,248 @@ mod tests {
                 }
             ),
             "{error:?}"
+        );
+    }
+
+    /// Bitvavo v2.12.0 answers `pricePrecision: null` and validates a price against the
+    /// market's `tickSize`, so the tick is what a price has to land on.
+    #[test]
+    fn a_price_is_rounded_to_the_tick_it_reports() {
+        let tick = |text: &str| Tick::parse(text).expect("a documented tick");
+        assert_eq!(
+            priced(43_562.4, tick("1"), "price", "BTC-EUR").unwrap(),
+            "43562",
+            "a one-euro tick has no decimals to print"
+        );
+        assert_eq!(
+            priced(43_562.4, tick("0.01"), "price", "BTC-EUR").unwrap(),
+            "43562.4",
+            "a tick that already fits leaves the price alone"
+        );
+        assert_eq!(
+            priced(43_562.404, tick("0.1"), "price", "BTC-EUR").unwrap(),
+            "43562.4"
+        );
+        assert_eq!(
+            priced(1.0, tick("0.00010000"), "price", "DOGE-EUR").unwrap(),
+            "1",
+            "the trailing zeros of a tickSize are not decimals"
+        );
+        // A step coarse enough to move the order by more than half a percent is refused,
+        // measured from the price that was asked for and not from the tick it snapped to.
+        let error = priced(43_562.4, tick("1000"), "price", "BTC-EUR").unwrap_err();
+        assert!(matches!(error, BrokerError::Refused(_)), "{error}");
+        assert!(
+            format!("{error}").contains("round"),
+            "the refusal must say why: {error}"
+        );
+        // Text that is not a step at all is no tick, so prices get refused, not guessed.
+        for text in ["", "0", "-1", "0.0", "not a number", "1e"] {
+            assert!(Tick::parse(text).is_none(), "{text} is not a tickSize");
+        }
+        assert_eq!(
+            Tick::parse("  0.010  ").map(|tick| tick.decimals),
+            Some(2),
+            "a tickSize may arrive with padding and trailing zeros"
+        );
+    }
+
+    /// The three precisions Bitvavo documents today, applied to the three payload fields
+    /// they govern — and `pricePrecision`, which it no longer fills in, ignored.
+    #[tokio::test]
+    async fn an_order_is_placed_at_the_precision_the_market_documents() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/markets"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "symbol": "BTC-EUR",
+                    "pricePrecision": null,
+                    "tickSize": "1",
+                    "quantityDecimals": 8,
+                    "notionalDecimals": 2
+                }
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/order"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "orderId": "o-19", "market": "BTC-EUR", "side": "buy",
+                "orderType": "limit", "status": "open", "amount": "0.12345679"
+            })))
+            .mount(&server)
+            .await;
+
+        let client = live(&server);
+        client
+            .place_order(&OrderRequest {
+                limit_price: Some(43_562.4),
+                quantity: 0.123456789,
+                ..limit_order(Side::Buy)
+            })
+            .await
+            .expect("a limit order inside the market's precision");
+        client
+            .place_order(&OrderRequest {
+                order_type: OrderType::Market,
+                quantity: 0.0,
+                amount_quote: Some(25.123),
+                limit_price: None,
+                stop_price: None,
+                ..limit_order(Side::Buy)
+            })
+            .await
+            .expect("a market order sized in euro");
+
+        let posts: Vec<Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path() == "/order")
+            .map(|request| request.body_json::<Value>().unwrap())
+            .collect();
+        assert_eq!(posts.len(), 2, "one POST per placement");
+        assert_eq!(
+            posts[0]["price"],
+            json!("43562"),
+            "the tick decides a price, not the null pricePrecision"
+        );
+        assert_eq!(
+            posts[0]["amount"],
+            json!("0.12345679"),
+            "quantityDecimals still decides an amount"
+        );
+        assert_eq!(
+            posts[1]["amountQuote"],
+            json!("25.12"),
+            "notionalDecimals decides a quote amount"
+        );
+    }
+
+    /// A market row that states no `tickSize` still places what it can and refuses what it
+    /// cannot price; decimal counts it omits fall back to the widest Bitvavo allows.
+    #[tokio::test]
+    async fn a_market_without_a_tick_places_nothing_that_carries_a_price() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/markets"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!([{"symbol": "BTC-EUR", "pricePrecision": null}])),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/order"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "orderId": "o-20", "market": "BTC-EUR", "side": "buy",
+                "orderType": "market", "status": "filled", "amount": "0.5"
+            })))
+            .mount(&server)
+            .await;
+
+        let client = live(&server);
+        let error = client
+            .place_order(&limit_order(Side::Buy))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, BrokerError::Refused(_)), "{error}");
+        assert!(
+            format!("{error}").contains("tickSize"),
+            "the refusal must name the missing piece: {error}"
+        );
+        let error = client
+            .place_order(&OrderRequest {
+                order_type: OrderType::Stop,
+                stop_price: Some(88_000.0),
+                limit_price: None,
+                ..limit_order(Side::Buy)
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error}").contains("tickSize"),
+            "a trigger is a price too: {error}"
+        );
+
+        // The same market takes a market order: it carries no price to round.
+        client
+            .place_order(&OrderRequest {
+                order_type: OrderType::Market,
+                limit_price: None,
+                stop_price: None,
+                ..limit_order(Side::Buy)
+            })
+            .await
+            .expect("an amount needs no tick");
+        let posts: Vec<Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path() == "/order")
+            .map(|request| request.body_json::<Value>().unwrap())
+            .collect();
+        assert_eq!(posts.len(), 1, "a refusal must not reach the exchange");
+        assert_eq!(
+            posts[0]["amount"],
+            json!("0.5"),
+            "a missing decimal count falls back to eight, and eight prints 0.5"
+        );
+    }
+
+    /// A loopback listener that answers `GET /markets` and then hangs up on the order POST:
+    /// the request bytes were written and the answer never came. wiremock cannot cut a
+    /// connection it is serving, so this test serves the two itself and points the client at
+    /// it with `with_base_url`, exactly as it points at a mock server. No host, URL or socket
+    /// outside the adapter's own base URL is involved.
+    fn markets_then_hangup_listener() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+        let port = listener.local_addr().expect("bound address").port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buffer = [0u8; 1024];
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let Ok(read) = std::io::Read::read(&mut stream, &mut buffer) else {
+                    continue;
+                };
+                if String::from_utf8_lossy(&buffer[..read]).starts_with("GET ") {
+                    let table = r#"[{"symbol":"BTC-EUR","tickSize":"1","quantityDecimals":8}]"#;
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: \
+                         {}\r\nconnection: close\r\n\r\n{table}",
+                        table.len()
+                    );
+                    let _ = std::io::Write::write_all(&mut stream, answer.as_bytes());
+                    let _ = std::io::Write::flush(&mut stream);
+                }
+                // The order POST — and anything after it — goes unanswered.
+                drop(stream);
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    #[tokio::test]
+    async fn an_order_post_whose_connection_hangs_up_is_unknown() {
+        let client = BitvavoClient::live(credentials(), authorization())
+            .with_base_url(markets_then_hangup_listener())
+            .with_operator_id(1);
+        let error = client
+            .place_order(&limit_order(Side::Buy))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                BrokerError::OrderStateUnknown {
+                    ref client_order_id
+                } if client_order_id == "lucina-BTC-EUR-buy-20261207-1100"
+            ),
+            "a POST cut off mid-conversation is not a transport failure: {error:?}"
         );
     }
 }
