@@ -1,0 +1,2522 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<title>Lucina Trading · Desk</title>
+<style>
+  :root {
+    --bg: #f4f6f9;
+    --panel: #ffffff;
+    --panel-2: #eceff4;
+    --line: #d9dee6;
+    --line-soft: #e7ebf1;
+    --ink: #141b25;
+    --dim: #5c6878;
+    --accent: #2f6feb;
+    --accent-ink: #ffffff;
+    --good: #0d7a52;
+    --bad: #b3261e;
+    --warn: #8a5a00;
+    --band-1: #8f1d14;
+    --band-2: #d1584b;
+    --band-3: #98a2b1;
+    --band-4: #3f9e6e;
+    --band-5: #0d7a52;
+    --shadow: 0 1px 2px rgba(16, 24, 40, .05), 0 2px 6px rgba(16, 24, 40, .07);
+    --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0b0e14;
+      --panel: #131824;
+      --panel-2: #1a2130;
+      --line: #252f42;
+      --line-soft: #1e2735;
+      --ink: #d8dfeb;
+      --dim: #8b97ad;
+      --accent: #6aa6ff;
+      --accent-ink: #08101d;
+      --good: #4fd1a5;
+      --bad: #ff7b72;
+      --warn: #ffc46b;
+      --band-1: #ff7b72;
+      --band-2: #e0917f;
+      --band-3: #6b7688;
+      --band-4: #4fd1a5;
+      --band-5: #23a97c;
+      --shadow: 0 1px 2px rgba(0, 0, 0, .5);
+    }
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+    font-variant-numeric: tabular-nums;
+    padding: 0 clamp(10px, 3vw, 28px) 28px;
+    padding-bottom: calc(28px + env(safe-area-inset-bottom));
+  }
+
+  [hidden] { display: none !important; }
+
+  .wrap { max-width: 1120px; margin: 0 auto; }
+
+  .sr-only {
+    position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+    overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+  }
+
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+
+  /* ---- header ---- */
+
+  header.top {
+    display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px;
+    padding: 16px 0 12px; border-bottom: 1px solid var(--line); margin-bottom: 14px;
+  }
+  header.top h1 { font-size: 18px; margin: 0; letter-spacing: .2px; }
+  header.top .sub { font-size: 12.5px; color: var(--dim); }
+  header.top .spacer { flex: 1 1 auto; }
+  header.top .stamp { font: 12px var(--mono); color: var(--dim); }
+
+  .banner {
+    border: 1px solid var(--line); background: var(--panel); color: var(--ink);
+    border-radius: 10px; padding: 10px 12px; font-size: 13.5px; margin-bottom: 14px;
+    display: flex; gap: 10px; align-items: flex-start; box-shadow: var(--shadow);
+  }
+  .banner.error { border-color: var(--bad); color: var(--bad); background: var(--panel); }
+  .banner.warn { border-color: var(--warn); color: var(--warn); }
+  .banner .spacer { flex: 1 1 auto; }
+  .banner button { min-height: 36px; padding: 4px 10px; font-size: 12.5px; }
+
+  /* ---- tabs ---- */
+
+  .tabs {
+    display: flex; gap: 6px; overflow-x: auto; padding: 2px 0 10px;
+    scrollbar-width: thin; -webkit-overflow-scrolling: touch;
+  }
+  .tab {
+    flex: 0 0 auto; min-height: 44px; padding: 8px 15px; font: inherit; font-size: 14px;
+    color: var(--dim); background: var(--panel); border: 1px solid var(--line);
+    border-radius: 999px; cursor: pointer; white-space: nowrap;
+  }
+  .tab[aria-selected="true"] {
+    background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600;
+  }
+  .tab .count {
+    font: 11px var(--mono); margin-left: 6px; opacity: .8;
+  }
+  @media (max-width: 420px) {
+    .tab { padding: 8px 11px; font-size: 13px; }
+    .tabs { flex-wrap: wrap; overflow-x: visible; }
+  }
+
+  /* ---- panels, cards ---- */
+
+  .panel { padding-bottom: 8px; }
+  .panel-head {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 4px 0 12px;
+  }
+  .panel-head h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .09em; color: var(--dim); margin: 0; font-weight: 600; }
+  .panel-head .spacer { flex: 1 1 auto; }
+
+  .card {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+    padding: 14px; margin-bottom: 12px; box-shadow: var(--shadow);
+  }
+  .card > h3 { font-size: 15px; margin: 0; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .card > h4 {
+    font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--dim);
+    margin: 16px 0 6px; font-weight: 600;
+  }
+  .card .foot { font-size: 12px; color: var(--dim); margin-top: 10px; }
+
+  dl.kv, .card dl, .prop dl, .sheet dl {
+    display: grid; grid-template-columns: auto 1fr; gap: 4px 16px; margin: 10px 0 0; font-size: 13px;
+  }
+  dl.kv dt, .card dl dt, .prop dl dt, .sheet dl dt { color: var(--dim); }
+  dl.kv dd, .card dl dd, .prop dl dd, .sheet dl dd { margin: 0; font-family: var(--mono); word-break: break-word; }
+
+  .venues { display: grid; gap: 12px; grid-template-columns: 1fr; }
+  @media (min-width: 860px) { .venues { grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); } }
+
+  .kpi { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px; }
+  .kpi .value { font: 30px/1.1 var(--mono); letter-spacing: -.5px; }
+  .kpi .unit { font: 13px var(--mono); color: var(--dim); }
+
+  /* ---- badges, chips, pills ---- */
+
+  .badge {
+    font: 11px/1.6 var(--mono); text-transform: uppercase; letter-spacing: .06em;
+    border: 1px solid var(--line); border-radius: 999px; padding: 1px 9px; color: var(--dim);
+    background: var(--panel-2);
+  }
+  .badge.live { color: var(--bad); border-color: var(--bad); }
+  .badge.paper { color: var(--accent); border-color: var(--accent); }
+  .badge.off { color: var(--dim); }
+
+  .chip {
+    display: inline-flex; align-items: center; gap: 6px; font: 12px var(--mono);
+    border: 1px solid var(--line); border-radius: 8px; padding: 3px 8px; background: var(--panel-2);
+  }
+  .chip.enter { color: var(--good); border-color: var(--good); }
+  .chip.exit { color: var(--bad); border-color: var(--bad); }
+  .chip.hold { color: var(--dim); }
+
+  .pill {
+    font: 10.5px/1.7 var(--mono); border: 1px solid var(--line); border-radius: 999px;
+    padding: 0 7px; color: var(--dim); background: var(--panel);
+  }
+  .pill.real { color: var(--good); border-color: var(--good); }
+  .pill.promising { color: var(--warn); border-color: var(--warn); }
+  .pill.none { color: var(--dim); }
+
+  .muted { color: var(--dim); }
+  .pos { color: var(--good); }
+  .neg { color: var(--bad); }
+  .mono { font-family: var(--mono); }
+  .right { text-align: right; }
+
+  /* ---- tables ---- */
+
+  .scroller { overflow-x: auto; -webkit-overflow-scrolling: touch; margin: 0 -4px; }
+  table.data { width: 100%; border-collapse: collapse; font: 12.5px var(--mono); }
+  table.data th, table.data td {
+    text-align: right; padding: 7px 8px; border-bottom: 1px solid var(--line-soft); white-space: nowrap;
+    vertical-align: top;
+  }
+  table.data th {
+    color: var(--dim); font-weight: 600; font-size: 10.5px; text-transform: uppercase; letter-spacing: .06em;
+    position: sticky; top: 0; background: var(--panel);
+  }
+  table.data th:first-child, table.data td:first-child { text-align: left; }
+  table.data tbody tr:last-child td { border-bottom: 0; }
+  table.data td.wrap { white-space: normal; min-width: 180px; text-align: left; font-family: inherit; }
+  table.data caption { text-align: left; }
+
+  .empty { font-size: 13px; color: var(--dim); padding: 8px 2px; }
+
+  /* ---- controls ---- */
+
+  button.btn {
+    font: inherit; font-size: 14px; min-height: 44px; padding: 8px 14px; cursor: pointer;
+    color: var(--ink); background: var(--panel-2); border: 1px solid var(--line); border-radius: 9px;
+  }
+  button.btn:hover:not(:disabled) { border-color: var(--accent); }
+  button.btn:disabled { opacity: .45; cursor: not-allowed; }
+  button.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+  button.btn.danger { color: var(--bad); border-color: var(--bad); }
+  button.btn.small { min-height: 44px; font-size: 13px; padding: 6px 12px; }
+  button.btn.block { width: 100%; }
+
+  .btn-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  .btn-row .spacer { flex: 1 1 auto; }
+
+  input, select, textarea {
+    font: inherit; font-size: 15px; color: var(--ink); background: var(--panel);
+    border: 1px solid var(--line); border-radius: 9px; padding: 9px 11px; min-height: 44px; width: 100%;
+  }
+  input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+  input[type="checkbox"] { width: 22px; min-height: 22px; height: 22px; padding: 0; accent-color: var(--accent); }
+  select { appearance: none; -webkit-appearance: none; background-image: none; padding-right: 30px; }
+
+  .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; }
+  .field > label { font-size: 12.5px; color: var(--dim); font-weight: 600; }
+  .field .hint { font-size: 11.5px; color: var(--dim); }
+  .field-row { display: flex; flex-wrap: wrap; gap: 12px; }
+  .field-row > .field { flex: 1 1 150px; }
+  .check { display: flex; align-items: center; gap: 9px; min-height: 44px; font-size: 14px; }
+
+  /* ---- strategies ---- */
+
+  .watch-row {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+    border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin-bottom: 8px;
+  }
+  .watch-row .name { font-weight: 600; font-size: 15px; }
+  .watch-row .chips { display: flex; flex-wrap: wrap; gap: 6px; flex: 1 1 100%; }
+  .watch-row .btn { margin-left: auto; }
+  .id-line { font: 11px var(--mono); color: var(--dim); }
+  .check > label { flex: 1 1 auto; }
+
+  .segmented { display: inline-flex; border: 1px solid var(--line); border-radius: 9px; overflow: hidden; background: var(--panel); }
+  .segmented button {
+    font: inherit; font-size: 13px; min-height: 44px; padding: 8px 14px; border: 0; cursor: pointer;
+    background: transparent; color: var(--dim);
+  }
+  .segmented button + button { border-left: 1px solid var(--line); }
+  .segmented button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
+
+  /* ---- notices ---- */
+
+  .notice {
+    border: 1px solid var(--line); border-left: 3px solid var(--accent); background: var(--panel);
+    border-radius: 9px; padding: 9px 12px; font-size: 13px; margin: 10px 0;
+  }
+  .notice.warn { border-left-color: var(--warn); }
+  .notice.bad { border-left-color: var(--bad); }
+  .notice.good { border-left-color: var(--good); }
+  .notice p { margin: 0 0 6px; }
+  .notice p:last-child { margin-bottom: 0; }
+
+  .err-box {
+    border: 1px solid var(--bad); color: var(--bad); background: var(--panel);
+    border-radius: 9px; padding: 9px 12px; font-size: 13px; margin-bottom: 12px;
+  }
+
+  /* ---- meter ---- */
+
+  .gauge-wrap { display: flex; flex-direction: column; align-items: center; gap: 4px; }
+  .gauge { width: 100%; max-width: 340px; height: auto; display: block; }
+  .gauge .band { fill: none; stroke-width: 15; }
+  .gauge .tick { stroke: var(--dim); stroke-width: 1; opacity: .55; }
+  .gauge .tick-label { font: 10px var(--mono); fill: var(--dim); }
+  .gauge .needle { stroke: var(--ink); stroke-width: 3; stroke-linecap: round; }
+  .gauge .hub { fill: var(--ink); }
+  .gauge .hub-ring { fill: var(--panel); stroke: var(--ink); stroke-width: 2; }
+  .gauge-reading { text-align: center; }
+  .gauge-reading .label { font-size: 22px; font-weight: 650; letter-spacing: .2px; }
+  .gauge-reading .score { font: 13px var(--mono); color: var(--dim); margin-top: 2px; }
+  .gauge-reading .conf { font: 12px var(--mono); color: var(--dim); margin-top: 6px; }
+
+  .conf-track { height: 6px; border-radius: 3px; background: var(--panel-2); border: 1px solid var(--line); overflow: hidden; max-width: 260px; margin: 6px auto 0; }
+  .conf-fill { height: 100%; background: var(--accent); }
+
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 14px; justify-content: center; font-size: 11px; color: var(--dim); margin-top: 10px; }
+  .legend .swatch { width: 10px; height: 10px; border-radius: 3px; display: inline-block; margin-right: 5px; vertical-align: -1px; }
+
+  .comp { border-top: 1px solid var(--line-soft); padding: 12px 0 4px; }
+  .comp:first-of-type { border-top: 0; }
+  .comp-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+  .comp-head .name { font-size: 14px; font-weight: 600; }
+  .comp-head .weight { font: 11.5px var(--mono); color: var(--dim); }
+  .comp-head .score { font: 13px var(--mono); margin-left: auto; }
+  .comp-groups { font: 11.5px var(--mono); color: var(--dim); margin-top: 4px; }
+
+  .bar-track {
+    position: relative; height: 12px; margin: 8px 0 4px; border-radius: 6px;
+    background: var(--panel-2); border: 1px solid var(--line); overflow: hidden;
+  }
+  .bar-track::after {
+    content: ""; position: absolute; left: 50%; top: 0; bottom: 0; width: 1px; background: var(--line);
+  }
+  .bar-fill { position: absolute; top: 0; bottom: 0; background: var(--accent); }
+  .bar-fill.pos { background: var(--good); }
+  .bar-fill.neg { background: var(--bad); }
+  .bar-scale { display: flex; justify-content: space-between; font: 10px var(--mono); color: var(--dim); }
+
+  details.votes { margin-top: 8px; border: 1px solid var(--line-soft); border-radius: 9px; background: var(--panel); }
+  details.votes > summary {
+    cursor: pointer; min-height: 44px; display: flex; align-items: center; gap: 8px;
+    padding: 8px 12px; font-size: 13px; list-style: none;
+  }
+  details.votes > summary::-webkit-details-marker { display: none; }
+  details.votes > summary::before { content: "▸"; color: var(--dim); font-size: 12px; }
+  details.votes[open] > summary::before { content: "▾"; }
+  details.votes > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  details.votes .inner { padding: 0 10px 10px; overflow-x: auto; }
+
+  .disclaimer {
+    border: 1px dashed var(--line); border-radius: 9px; padding: 10px 12px;
+    font-size: 12.5px; color: var(--dim); margin-top: 14px; background: var(--panel);
+  }
+
+  /* ---- signals ---- */
+
+  .sig-row { border-bottom: 1px solid var(--line-soft); padding: 12px 0; }
+  .sig-row:last-child { border-bottom: 0; }
+  .sig-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .sig-top .symbol { font: 15px var(--mono); font-weight: 600; }
+  .sig-top .spacer { flex: 1 1 auto; }
+  .sig-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .sig-holding { margin-top: 9px; font-size: 13px; }
+  .meter-chip {
+    display: inline-flex; align-items: center; gap: 7px; font: 12px var(--mono);
+    border: 1px solid var(--line); border-radius: 999px; padding: 3px 10px; background: var(--panel-2);
+  }
+  .meter-chip .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dim); }
+  .meter-chip.strong-buy .dot, .meter-chip.buy .dot { background: var(--good); }
+  .meter-chip.sell .dot, .meter-chip.strong-sell .dot { background: var(--bad); }
+  .meter-chip.neutral .dot { background: var(--band-3); }
+
+  /* ---- proposals ---- */
+
+  .prop { border: 1px solid var(--line); border-radius: 12px; background: var(--panel); padding: 14px; margin-bottom: 12px; box-shadow: var(--shadow); }
+  .prop-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .prop-head .symbol { font: 16px var(--mono); font-weight: 650; }
+  .prop-head .spacer { flex: 1 1 auto; }
+  .prop-head .status { font: 11px var(--mono); text-transform: uppercase; letter-spacing: .06em; }
+  .prop-head .status.open { color: var(--accent); }
+  .prop-head .status.placed { color: var(--good); }
+  .prop-head .status.rejected, .prop-head .status.failed, .prop-head .status.unknown { color: var(--bad); }
+  .prop-head .status.expired, .prop-head .status.approved { color: var(--dim); }
+  .prop ul { margin: 8px 0 0; padding-left: 20px; font-size: 13px; }
+  .prop ul li { margin-bottom: 3px; }
+  .prop .label { font-size: 11px; text-transform: uppercase; letter-spacing: .07em; color: var(--dim); margin-top: 12px; font-weight: 600; }
+  .countdown { font: 12px var(--mono); color: var(--warn); }
+  .countdown.expired { color: var(--bad); }
+
+  .code-input {
+    font: 26px/1.2 var(--mono); letter-spacing: 10px; text-align: center; width: 100%;
+    max-width: 240px; margin: 0 auto; display: block;
+  }
+  .code-value { font: 24px var(--mono); letter-spacing: 8px; text-align: center; margin-bottom: 10px; }
+  .code-wrap { text-align: center; margin: 14px 0; }
+  .code-wrap .cd { font: 12px var(--mono); color: var(--dim); margin-top: 6px; }
+
+  .outcome { border-radius: 10px; padding: 12px; margin-top: 12px; font-size: 13.5px; border: 1px solid var(--line); }
+  .outcome.placed { border-color: var(--good); }
+  .outcome.failed { border-color: var(--bad); }
+  .outcome.unknown { border-color: var(--warn); }
+  .outcome h4 { margin: 0 0 6px; font-size: 14px; }
+  .outcome.placed h4 { color: var(--good); }
+  .outcome.failed h4 { color: var(--bad); }
+  .outcome.unknown h4 { color: var(--warn); }
+
+  /* ---- strategies / watchlist ---- */
+
+  .reg { display: grid; gap: 10px; }
+  .reg-item { border: 1px solid var(--line-soft); border-radius: 10px; padding: 10px 12px; background: var(--panel); }
+  .reg-item .id { font: 12.5px var(--mono); color: var(--accent); }
+  .reg-item .nm { font-size: 14px; font-weight: 600; margin-top: 2px; }
+  .reg-item .ds { font-size: 12.5px; color: var(--dim); margin-top: 4px; }
+  .reg-item .pm { font: 11.5px var(--mono); color: var(--dim); margin-top: 6px; word-break: break-word; }
+
+  .wl-item { border: 1px solid var(--line-soft); border-radius: 10px; padding: 12px; margin-bottom: 10px; background: var(--panel); }
+  .wl-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .wl-head .symbol { font: 15px var(--mono); font-weight: 650; }
+  .wl-head .spacer { flex: 1 1 auto; }
+  .strat-pick { display: grid; gap: 2px; margin-top: 8px; }
+
+  .unsaved { font-size: 12.5px; color: var(--warn); }
+
+  /* ---- sheet ---- */
+
+  .overlay {
+    position: fixed; inset: 0; z-index: 60; background: rgba(6, 10, 16, .55);
+    display: flex; align-items: flex-end; justify-content: center;
+  }
+  .sheet {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 16px 16px 0 0;
+    width: 100%; max-width: 560px; max-height: 90vh; overflow-y: auto; padding: 18px;
+    padding-bottom: calc(18px + env(safe-area-inset-bottom));
+    -webkit-overflow-scrolling: touch;
+  }
+  .sheet h3 { margin: 0 0 4px; font-size: 17px; }
+  .sheet .sheet-sub { font-size: 12.5px; color: var(--dim); margin-bottom: 12px; }
+  .sheet dl { font-size: 13.5px; }
+  .sheet ul { margin: 8px 0 0; padding-left: 20px; font-size: 13.5px; }
+  .sheet .btn-row { position: sticky; bottom: 0; background: var(--panel); padding-top: 12px; }
+  @media (min-width: 720px) {
+    .overlay { align-items: center; padding: 24px; }
+    .sheet { border-radius: 16px; max-height: 86vh; }
+  }
+
+  footer.site {
+    margin-top: 26px; padding-top: 14px; border-top: 1px solid var(--line);
+    font-size: 12px; color: var(--dim);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { animation-duration: .001ms !important; transition-duration: .001ms !important; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header class="top">
+    <h1>Lucina Trading</h1>
+    <span class="sub">the desk</span>
+    <span class="spacer"></span>
+    <span class="stamp" id="stamp">not loaded yet</span>
+  </header>
+
+  <div class="banner" id="banner" role="status" aria-live="polite" hidden>
+    <span id="banner-text"></span>
+    <span class="spacer"></span>
+    <button class="btn small" id="banner-action" type="button" hidden></button>
+  </div>
+
+  <div class="tabs" role="tablist" aria-label="Desk sections" id="tabs">
+    <button class="tab" id="tab-desk" type="button" role="tab" aria-selected="true" aria-controls="panel-desk">Desk</button>
+    <button class="tab" id="tab-meter" type="button" role="tab" aria-selected="false" aria-controls="panel-meter" tabindex="-1">Meter</button>
+    <button class="tab" id="tab-signals" type="button" role="tab" aria-selected="false" aria-controls="panel-signals" tabindex="-1">Signals</button>
+    <button class="tab" id="tab-proposals" type="button" role="tab" aria-selected="false" aria-controls="panel-proposals" tabindex="-1">Proposals</button>
+    <button class="tab" id="tab-strategies" type="button" role="tab" aria-selected="false" aria-controls="panel-strategies" tabindex="-1">Strategies</button>
+  </div>
+
+  <main id="main">
+
+    <section class="panel" id="panel-desk" role="tabpanel" aria-labelledby="tab-desk" tabindex="0">
+      <div class="panel-head">
+        <h2>Account</h2>
+        <span class="spacer"></span>
+        <button class="btn small" id="desk-refresh" type="button">Refresh</button>
+      </div>
+      <div class="err-box" id="desk-error" role="alert" hidden></div>
+      <div id="desk-body"></div>
+    </section>
+
+    <section class="panel" id="panel-meter" role="tabpanel" aria-labelledby="tab-meter" tabindex="0" hidden>
+      <div class="panel-head">
+        <h2>Meter</h2>
+        <span class="spacer"></span>
+        <button class="btn small" id="meter-refresh" type="button">Refresh</button>
+      </div>
+      <div class="err-box" id="meter-error" role="alert" hidden></div>
+      <div class="card">
+        <div class="field">
+          <label for="meter-symbol">Symbol</label>
+          <select id="meter-symbol"></select>
+          <span class="hint">the watchlist decides what the meter can read</span>
+        </div>
+        <div class="gauge-wrap">
+          <svg class="gauge" viewBox="0 0 220 150" role="img" aria-labelledby="gauge-title">
+            <title id="gauge-title">The Lucina meter, from strong sell to strong buy</title>
+            <g id="gauge-bands"></g>
+            <g id="gauge-ticks"></g>
+            <text class="tick-label" x="18" y="140" text-anchor="middle">−1</text>
+            <text class="tick-label" x="110" y="146" text-anchor="middle">0</text>
+            <text class="tick-label" x="202" y="140" text-anchor="middle">+1</text>
+            <line id="gauge-needle" class="needle" x1="110" y1="120" x2="110" y2="44"></line>
+            <circle class="hub-ring" cx="110" cy="120" r="9"></circle>
+            <circle class="hub" cx="110" cy="120" r="4.5"></circle>
+          </svg>
+          <div class="gauge-reading">
+            <div class="label" id="meter-label">—</div>
+            <div class="score" id="meter-score">score —</div>
+            <div class="conf" id="meter-confidence">confidence —</div>
+            <div class="conf-track" aria-hidden="true"><div class="conf-fill" id="meter-conf-fill" style="width:0%"></div></div>
+          </div>
+          <div class="legend" id="meter-legend"></div>
+        </div>
+        <div class="foot" id="meter-context"></div>
+      </div>
+      <div id="meter-components"></div>
+      <div class="disclaimer" id="meter-disclaimer"></div>
+    </section>
+
+    <section class="panel" id="panel-signals" role="tabpanel" aria-labelledby="tab-signals" tabindex="0" hidden>
+      <div class="panel-head">
+        <h2>Signals</h2>
+        <span class="spacer"></span>
+        <button class="btn small" id="signals-refresh" type="button">Refresh</button>
+      </div>
+      <div class="err-box" id="signals-error" role="alert" hidden></div>
+      <div id="signals-body"></div>
+    </section>
+
+    <section class="panel" id="panel-proposals" role="tabpanel" aria-labelledby="tab-proposals" tabindex="0" hidden>
+      <div class="panel-head">
+        <h2>Proposals</h2>
+        <span class="spacer"></span>
+        <div class="segmented" role="group" aria-label="Which proposals to show">
+          <button type="button" id="props-open" aria-pressed="true">Open</button>
+          <button type="button" id="props-all" aria-pressed="false">History</button>
+        </div>
+        <button class="btn small" id="proposals-refresh" type="button">Refresh</button>
+      </div>
+      <div class="err-box" id="proposals-error" role="alert" hidden></div>
+      <div class="btn-row">
+        <button class="btn" id="proposal-ask" type="button">Ask Lucina now</button>
+        <span class="spacer"></span>
+        <button class="btn primary" id="proposal-new" type="button">New order</button>
+      </div>
+      <div id="proposals-body"></div>
+    </section>
+
+    <section class="panel" id="panel-strategies" role="tabpanel" aria-labelledby="tab-strategies" tabindex="0" hidden>
+      <div class="panel-head">
+        <h2>Strategies</h2>
+        <span class="spacer"></span>
+        <button class="btn small" id="strategies-refresh" type="button">Refresh</button>
+      </div>
+      <div class="err-box" id="strategies-error" role="alert" hidden></div>
+      <div class="card">
+        <h3>Backtest by symbol</h3>
+        <div class="field">
+          <label for="strat-symbol">Symbol</label>
+          <select id="strat-symbol"></select>
+          <span class="hint">what the archive says about each rule on this symbol, and which ones the desk trades</span>
+        </div>
+        <div id="backtest-body"></div>
+        <div class="btn-row">
+          <button class="btn primary" id="strat-save" type="button" disabled>Save selection</button>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Watchlist</h3>
+        <div id="watchlist-body"></div>
+        <div class="field-row">
+          <div class="field">
+            <label for="watch-new-symbol">Add a symbol</label>
+            <input id="watch-new-symbol" type="text" autocomplete="off" placeholder="BTC-EUR">
+          </div>
+          <div class="field">
+            <label for="watch-new-venue">Venue</label>
+            <select id="watch-new-venue"></select>
+          </div>
+        </div>
+        <div class="btn-row">
+          <button class="btn primary" id="watch-add" type="button">Add to watchlist</button>
+        </div>
+      </div>
+      <div class="card">
+        <h3>The registry</h3>
+        <p class="muted">every rule the desk knows how to trade</p>
+        <div id="registry-body"></div>
+      </div>
+    </section>
+
+  </main>
+
+  <footer class="site">
+    <p>This page holds nothing between reloads: every number here was read from the desk a moment ago and is kept in memory only.
+    Nothing is placed, cancelled or approved without the confirmation step that asks for it.</p>
+  </footer>
+
+</div>
+
+<div class="overlay" id="overlay" hidden>
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" id="sheet">
+    <h3 id="sheet-title"></h3>
+    <div class="sheet-sub" id="sheet-sub"></div>
+    <div id="sheet-body"></div>
+    <div class="btn-row" id="sheet-actions"></div>
+  </div>
+</div>
+
+<script>
+"use strict";
+
+/* ------------------------------------------------------------------ helpers */
+
+function $(id) { return document.getElementById(id); }
+
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== null && text !== undefined) node.textContent = String(text);
+  return node;
+}
+
+function clear(node) {
+  while (node.firstChild) node.removeChild(node.firstChild);
+  return node;
+}
+
+function pick(source, names) {
+  if (!source) return null;
+  for (let i = 0; i < names.length; i++) {
+    const value = source[names[i]];
+    if (value !== null && value !== undefined) return value;
+  }
+  return null;
+}
+
+function has(source, names) {
+  return pick(source, names) !== null;
+}
+
+function asArray(value) {
+  return Array.isArray(value) ? value : [];
+}
+
+function asText(value) {
+  if (value === null || value === undefined) return "";
+  return String(value);
+}
+
+/* ------------------------------------------------------------- formatting */
+
+function groupDigits(intPart) {
+  return intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
+function fmtNum(value, decimals) {
+  const n = Number(value);
+  if (!isFinite(n)) return "—";
+  const dp = decimals === undefined ? 2 : decimals;
+  const fixed = Math.abs(n).toFixed(dp);
+  const parts = fixed.split(".");
+  const grouped = groupDigits(parts[0]);
+  const sign = n < 0 ? "−" : "";
+  return sign + (parts.length > 1 ? grouped + "." + parts[1] : grouped);
+}
+
+function fmtSigned(value, decimals) {
+  const n = Number(value);
+  if (!isFinite(n)) return "—";
+  const body = fmtNum(Math.abs(n), decimals);
+  if (n === 0) return body;
+  return (n > 0 ? "+" : "−") + body;
+}
+
+function fmtQty(value) {
+  const n = Number(value);
+  if (!isFinite(n)) return "—";
+  const fixed = n.toFixed(8);
+  return fixed.replace(/\.?0+$/, "") || "0";
+}
+
+function fmtPrice(value) {
+  const n = Number(value);
+  if (!isFinite(n)) return "—";
+  const abs = Math.abs(n);
+  const dp = abs >= 100 ? 2 : abs >= 1 ? 4 : 6;
+  return fmtNum(n, dp);
+}
+
+function fmtPct(value, decimals) {
+  const n = Number(value);
+  if (!isFinite(n)) return "—";
+  return fmtNum(n * 100, decimals === undefined ? 1 : decimals) + "%";
+}
+
+function currencyOf(overview) {
+  const base = pick(overview && overview.policy, ["baseCurrency", "base_currency"]);
+  return asText(base) || "EUR";
+}
+
+function fmtMoney(value, currency) {
+  const n = Number(value);
+  if (!isFinite(n)) return "—";
+  return fmtNum(n, 2) + " " + (currency || "EUR");
+}
+
+function toneClass(value) {
+  const n = Number(value);
+  if (!isFinite(n) || n === 0) return "muted";
+  return n > 0 ? "pos" : "neg";
+}
+
+function toDate(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "number") {
+    if (!isFinite(value)) return null;
+    return new Date(value > 1e12 ? value : value * 1000);
+  }
+  const text = String(value).trim();
+  if (!text) return null;
+  if (/^-?\d+(\.\d+)?$/.test(text)) {
+    const n = Number(text);
+    return new Date(n > 1e12 ? n : n * 1000);
+  }
+  const parsed = Date.parse(text);
+  return isFinite(parsed) ? new Date(parsed) : null;
+}
+
+function fmtStamp(value) {
+  const date = toDate(value);
+  if (!date) return "—";
+  const hh = String(date.getHours()).padStart(2, "0");
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  return day + "-" + month + " " + hh + ":" + mm;
+}
+
+function fmtClock(date) {
+  const hh = String(date.getHours()).padStart(2, "0");
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  const ss = String(date.getSeconds()).padStart(2, "0");
+  return hh + ":" + mm + ":" + ss;
+}
+
+function prettyToken(value) {
+  const text = asText(value);
+  if (!text) return "—";
+  return text.replace(/[_-]+/g, " ").replace(/\b\w/g, function (c) { return c.toUpperCase(); });
+}
+
+function scoreTone(score) {
+  const n = Number(score);
+  if (!isFinite(n)) return "muted";
+  if (n > 0.5) return "pos";
+  if (n > 0.1) return "pos";
+  if (n < -0.5) return "neg";
+  if (n < -0.1) return "neg";
+  return "muted";
+}
+
+function labelKey(label) {
+  return asText(label).toLowerCase().replace(/[\s_]+/g, "-");
+}
+
+/* --------------------------------------------------------------- the api */
+
+function ApiError(code, message, status) {
+  this.name = "ApiError";
+  this.code = code || "error";
+  this.message = message || "the desk did not say why";
+  this.status = status || 0;
+}
+ApiError.prototype = Object.create(Error.prototype);
+
+const state = {
+  overview: null,
+  watchlist: null,
+  strategies: null,
+  backtests: null,
+  stratChoice: null,
+  meter: null,
+  signals: null,
+  proposals: null,
+  proposalStatus: "open",
+  activeTab: "desk",
+  unauthorized: false,
+  booting: false,
+  lastRefresh: null
+};
+
+async function api(path, options) {
+  const init = options || {};
+  const request = {
+    method: init.method || "GET",
+    headers: { Accept: "application/json" }
+  };
+  if (init.body !== undefined) {
+    request.headers["Content-Type"] = "application/json";
+    request.body = JSON.stringify(init.body);
+  }
+  let response;
+  try {
+    response = await fetch("api/" + path, request);
+  } catch (cause) {
+    throw new ApiError("network", "the desk did not answer: " + asText(cause && cause.message));
+  }
+  let body = null;
+  const type = response.headers.get("content-type") || "";
+  if (type.indexOf("json") >= 0) {
+    try { body = await response.json(); } catch (ignored) { body = null; }
+  }
+  if (!response.ok) {
+    const code = pick(body && body.error, ["code"]) || "error";
+    const message = pick(body && body.error, ["message"]) || ("the desk answered " + response.status);
+    throw new ApiError(code, message, response.status);
+  }
+  return body;
+}
+
+/* ------------------------------------------------------------- banners */
+
+function showBanner(message, kind, action) {
+  const banner = $("banner");
+  const text = $("banner-text");
+  const button = $("banner-action");
+  banner.className = "banner" + (kind ? " " + kind : "");
+  text.textContent = message;
+  banner.hidden = false;
+  if (action) {
+    button.hidden = false;
+    button.textContent = action.label;
+    button.onclick = function () { hideBanner(); action.run(); };
+  } else {
+    button.hidden = true;
+    button.onclick = null;
+  }
+}
+
+function hideBanner() {
+  $("banner").hidden = true;
+  $("banner-text").textContent = "";
+  $("banner-action").hidden = true;
+}
+
+function sectionError(panelId, error) {
+  const box = $(panelId + "-error");
+  if (!box) return;
+  clear(box);
+  if (!error) { box.hidden = true; return; }
+  if (error.status === 401) {
+    box.textContent = "the desk is not reachable from this app";
+  } else {
+    box.textContent = asText(error.message);
+  }
+  box.hidden = false;
+}
+
+function describe(error) {
+  if (error && error.status === 401) return "the desk is not reachable from this app";
+  if (error && error.message) return asText(error.message);
+  return "the desk did not answer";
+}
+
+/* ---------------------------------------------------------------- sheet */
+
+const sheet = {
+  open: false,
+  previousFocus: null,
+  onClose: null,
+  expired: false,
+  countdown: null
+};
+
+function focusables(root) {
+  const found = root.querySelectorAll(
+    "button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])"
+  );
+  return Array.prototype.filter.call(found, function (node) {
+    return node.getClientRects().length > 0;
+  });
+}
+
+function openSheet(options) {
+  const overlay = $("overlay");
+  sheet.previousFocus = document.activeElement;
+  sheet.onClose = options.onClose || null;
+  sheet.expired = false;
+  clear($("sheet-body"));
+  clear($("sheet-actions"));
+  $("sheet-title").textContent = options.title || "";
+  const sub = $("sheet-sub");
+  sub.textContent = options.subtitle || "";
+  sub.hidden = !options.subtitle;
+  if (options.body) options.body.forEach(function (node) { $("sheet-body").appendChild(node); });
+  (options.actions || []).forEach(function (action) {
+    const button = el("button", "btn" + (action.kind ? " " + action.kind : ""), action.label);
+    button.type = "button";
+    if (action.id) button.id = action.id;
+    button.addEventListener("click", function () { action.run(button); });
+    $("sheet-actions").appendChild(button);
+  });
+  overlay.hidden = false;
+  sheet.open = true;
+  const targets = focusables($("sheet"));
+  if (targets.length) targets[0].focus();
+}
+
+function closeSheet() {
+  if (!sheet.open) return;
+  $("overlay").hidden = true;
+  sheet.open = false;
+  if (sheet.countdown) { clearInterval(sheet.countdown); sheet.countdown = null; }
+  clear($("sheet-body"));
+  clear($("sheet-actions"));
+  if (sheet.onClose) { const done = sheet.onClose; sheet.onClose = null; done(); }
+  if (sheet.previousFocus && sheet.previousFocus.focus) sheet.previousFocus.focus();
+  sheet.previousFocus = null;
+}
+
+document.addEventListener("keydown", function (event) {
+  if (!sheet.open) return;
+  if (event.key === "Escape") { event.preventDefault(); closeSheet(); return; }
+  if (event.key !== "Tab") return;
+  const targets = focusables($("sheet"));
+  if (!targets.length) return;
+  const first = targets[0];
+  const last = targets[targets.length - 1];
+  if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+  else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+});
+
+$("overlay").addEventListener("mousedown", function (event) {
+  if (event.target === $("overlay")) closeSheet();
+});
+
+function confirmSheet(options) {
+  return new Promise(function (resolve) {
+    let settled = false;
+    function finish(answer) {
+      if (settled) return;
+      settled = true;
+      resolve(answer);
+    }
+    const body = [];
+    if (options.message) body.push(el("p", null, options.message));
+    asArray(options.details).forEach(function (line) { body.push(el("p", "muted", line)); });
+    openSheet({
+      title: options.title,
+      subtitle: options.subtitle,
+      body: body,
+      actions: [
+        { label: options.cancelLabel || "Cancel", kind: "", run: function () { finish(false); closeSheet(); } },
+        {
+          label: options.confirmLabel || "Confirm",
+          kind: options.danger ? "danger" : "primary",
+          run: function () { finish(true); closeSheet(); }
+        }
+      ],
+      onClose: function () { finish(false); }
+    });
+  });
+}
+
+/* ------------------------------------------------------------- countdowns */
+
+function startCountdowns() {
+  setInterval(tickCountdowns, 1000);
+}
+
+function tickCountdowns() {
+  Array.prototype.forEach.call(document.querySelectorAll("[data-unix]"), function (node) {
+    const unix = Number(node.getAttribute("data-unix"));
+    const remaining = unix * 1000 - Date.now();
+    if (remaining <= 0) {
+      node.textContent = "expired";
+      node.classList.add("expired");
+      const target = node.getAttribute("data-unix-for");
+      if (target) {
+        Array.prototype.forEach.call(document.querySelectorAll("[data-approve-for]"), function (button) {
+          if (button.getAttribute("data-approve-for") === target) {
+            button.disabled = true;
+            button.title = "this proposal expired";
+          }
+        });
+      }
+      return;
+    }
+    const total = Math.floor(remaining / 1000);
+    const minutes = Math.floor(total / 60);
+    node.textContent = minutes > 0
+      ? "expires in " + minutes + "m " + (total % 60) + "s"
+      : "expires in " + total + "s";
+  });
+}
+
+/* ------------------------------------------------------------- building */
+
+function dataTable(columns, rows, emptyText) {
+  const holder = el("div", "scroller");
+  if (!rows.length) {
+    holder.appendChild(el("div", "empty", emptyText || "nothing here"));
+    return holder;
+  }
+  const table = el("table", "data");
+  const head = el("thead");
+  const headRow = el("tr");
+  columns.forEach(function (column) {
+    const th = el("th", column.headerClass || null, column.label);
+    th.scope = "col";
+    headRow.appendChild(th);
+  });
+  head.appendChild(headRow);
+  table.appendChild(head);
+  const tbody = el("tbody");
+  rows.forEach(function (row) {
+    const tr = el("tr");
+    columns.forEach(function (column) {
+      const td = el("td", column.cellClass || null);
+      const value = column.get(row);
+      if (value instanceof Node) td.appendChild(value);
+      else td.textContent = value === null || value === undefined ? "—" : String(value);
+      if (column.tone) {
+        const tone = column.tone(row);
+        if (tone) td.classList.add(tone);
+      }
+      tr.appendChild(td);
+    });
+    tbody.appendChild(tr);
+  });
+  table.appendChild(tbody);
+  holder.appendChild(table);
+  return holder;
+}
+
+function badge(mode) {
+  const key = asText(mode).toLowerCase();
+  const known = { live: "live", paper: "paper", off: "off" };
+  return el("span", "badge " + (known[key] || "off"), known[key] || key || "off");
+}
+
+function venueLabel(venue) {
+  const key = asText(venue).toLowerCase();
+  if (key === "bitvavo") return "Bitvavo";
+  if (key === "t212") return "Trading 212";
+  return prettyToken(venue);
+}
+
+/* ------------------------------------------------------------------ desk */
+
+function orderView(order) {
+  return {
+    id: asText(pick(order, ["order_id", "orderId", "id"])),
+    symbol: asText(pick(order, ["symbol"])),
+    side: asText(pick(order, ["side"])),
+    orderType: asText(pick(order, ["order_type", "orderType"])),
+    currency: asText(pick(order, ["currency"])),
+    requested: Number(pick(order, ["requested_quantity", "requestedQuantity", "quantity"])),
+    filled: Number(pick(order, ["filled_quantity", "filledQuantity"])),
+    limitPrice: pick(order, ["limit_price", "limitPrice"]),
+    stopPrice: pick(order, ["stop_price", "stopPrice"]),
+    averageFillPrice: pick(order, ["average_fill_price", "averageFillPrice"]),
+    state: asText(pick(order, ["state", "status"])),
+    message: asText(pick(order, ["status_message", "statusMessage"])),
+    createdAt: pick(order, ["created_at", "createdAt"])
+  };
+}
+
+function renderDesk() {
+  const body = clear($("desk-body"));
+  const overview = state.overview;
+  if (!overview) {
+    body.appendChild(el("div", "empty", "the desk has not answered yet"));
+    return;
+  }
+  const currency = currencyOf(overview);
+
+  const total = el("div", "card");
+  const kpi = el("div", "kpi");
+  kpi.appendChild(el("span", "value", fmtNum(pick(overview, ["totalValueEur", "total_value_eur"]), 2)));
+  kpi.appendChild(el("span", "unit", currency));
+  total.appendChild(kpi);
+  const asOf = pick(overview, ["asOf", "as_of"]);
+  total.appendChild(el("div", "foot", asOf ? "as of " + fmtStamp(asOf) : "no timestamp from the desk"));
+  body.appendChild(total);
+
+  const policy = pick(overview, ["policy"]) || {};
+  if (policy && Object.keys(policy).length) {
+    const policyCard = el("div", "card");
+    policyCard.appendChild(el("h3", null, "Policy"));
+    const list = el("dl");
+    const rows = [
+      ["Live authorised", policy.liveAuthorized === true || policy.liveAuthorized === "true" ? "yes" : "no"],
+      ["Base currency", currency],
+      ["Maximum position size", fmtNum(policy.maximumPositionSize, 2)],
+      ["Maximum daily loss", fmtNum(policy.maximumDailyLoss, 2)],
+      ["Experimental capital", fmtNum(policy.experimentalCapital, 2)]
+    ];
+    rows.forEach(function (row) {
+      list.appendChild(el("dt", null, row[0]));
+      list.appendChild(el("dd", null, row[1]));
+    });
+    policyCard.appendChild(list);
+    if (policy.liveAuthorized !== true && policy.liveAuthorized !== "true") {
+      policyCard.appendChild(el("div", "foot", "live orders are refused while this is no — every venue below runs paper or is off"));
+    }
+    body.appendChild(policyCard);
+  }
+
+  const venues = el("div", "venues");
+  const list = asArray(pick(overview, ["venues"]));
+  if (!list.length) {
+    venues.appendChild(el("div", "card", "the desk reported no venues"));
+  }
+  list.forEach(function (venue) { venues.appendChild(venueCard(venue, currency)); });
+  body.appendChild(venues);
+}
+
+function venueCard(venue, currency) {
+  const card = el("div", "card");
+  const head = el("h3");
+  head.appendChild(el("span", null, venueLabel(pick(venue, ["venue"]))));
+  head.appendChild(badge(pick(venue, ["mode"])));
+  card.appendChild(head);
+
+  const venueError = pick(venue, ["error"]);
+  if (venueError) {
+    card.appendChild(el("div", "notice bad", asText(venueError)));
+  }
+
+  const cash = asArray(pick(venue, ["cash"]));
+  card.appendChild(el("h4", null, "Cash"));
+  card.appendChild(dataTable(
+    [
+      { label: "Currency", get: function (row) { return asText(row.currency); } },
+      { label: "Available", get: function (row) { return fmtNum(row.available, 2); } },
+      { label: "In order", get: function (row) { return fmtNum(row.inOrder, 2); } }
+    ],
+    cash,
+    "no cash reported"
+  ));
+
+  const positions = asArray(pick(venue, ["positions"]));
+  card.appendChild(el("h4", null, "Positions"));
+  card.appendChild(dataTable(
+    [
+      { label: "Symbol", get: function (row) { return asText(row.symbol); } },
+      { label: "Quantity", get: function (row) { return fmtQty(row.quantity); } },
+      { label: "Average", get: function (row) { return fmtPrice(row.avgPrice); } },
+      { label: "Last", get: function (row) { return fmtPrice(row.lastPrice); } },
+      { label: "Value", get: function (row) { return fmtNum(row.valueEur, 2); } },
+      {
+        label: "Unrealised",
+        get: function (row) { return fmtSigned(row.unrealisedEur, 2); },
+        tone: function (row) { return toneClass(row.unrealisedEur); }
+      }
+    ],
+    positions,
+    "no open positions"
+  ));
+
+  const orders = asArray(pick(venue, ["openOrders", "open_orders"])).map(orderView);
+  card.appendChild(el("h4", null, "Open orders"));
+  card.appendChild(openOrdersTable(venue, orders));
+
+  if (positions.length || cash.length) {
+    card.appendChild(el("div", "foot", "amounts in " + currency + " unless the venue prices them otherwise"));
+  }
+  return card;
+}
+
+function openOrdersTable(venue, orders) {
+  if (!orders.length) return el("div", "empty", "no open orders");
+  const holder = el("div", "scroller");
+  const table = el("table", "data");
+  const head = el("thead");
+  const headRow = el("tr");
+  ["Id", "Symbol", "Side", "Type", "Filled", "Limit", "Stop", "State", "Placed", ""].forEach(function (label) {
+    const th = el("th", null, label);
+    th.scope = "col";
+    headRow.appendChild(th);
+  });
+  head.appendChild(headRow);
+  table.appendChild(head);
+
+  const tbody = el("tbody");
+  orders.forEach(function (order) {
+    const tr = el("tr");
+    const cells = [
+      order.id,
+      order.symbol,
+      prettyToken(order.side),
+      prettyToken(order.orderType),
+      fmtQty(order.filled) + " / " + fmtQty(order.requested),
+      order.limitPrice === null || order.limitPrice === undefined ? "—" : fmtPrice(order.limitPrice),
+      order.stopPrice === null || order.stopPrice === undefined ? "—" : fmtPrice(order.stopPrice),
+      prettyToken(order.state),
+      fmtStamp(order.createdAt)
+    ];
+    cells.forEach(function (value, index) {
+      const td = el("td");
+      td.textContent = value === "" ? "" : value;
+      if (index === 2) td.className = order.side === "buy" ? "pos" : "neg";
+      tr.appendChild(td);
+    });
+    const actionCell = el("td");
+    const button = el("button", "btn small danger", "Cancel");
+    button.type = "button";
+    button.setAttribute("aria-label", "Cancel order " + order.id + " on " + venueLabel(pick(venue, ["venue"])));
+    button.addEventListener("click", function () { cancelOrder(pick(venue, ["venue"]), order); });
+    actionCell.appendChild(button);
+    tr.appendChild(actionCell);
+    tbody.appendChild(tr);
+  });
+  table.appendChild(tbody);
+  holder.appendChild(table);
+  return holder;
+}
+
+async function cancelOrder(venue, order) {
+  const answer = await confirmSheet({
+    title: "Cancel this order?",
+    subtitle: venueLabel(venue) + " · " + order.symbol,
+    message: "The order leaves the book and cannot be undone from here.",
+    details: [
+      "order " + order.id,
+      prettyToken(order.side) + " " + fmtQty(order.requested) + " " + order.symbol + ", " + prettyToken(order.orderType),
+      fmtQty(order.filled) + " already filled"
+    ],
+    confirmLabel: "Cancel order",
+    danger: true
+  });
+  if (!answer) return;
+  const path = "orders/" + encodeURIComponent(asText(venue)) + "/" + encodeURIComponent(order.id);
+  try {
+    await api(path, { method: "DELETE" });
+    showBanner("Cancelled order " + order.id + " on " + venueLabel(venue) + ".", "");
+  } catch (error) {
+    showBanner(describe(error), "error");
+  }
+  await loadOverview();
+}
+
+async function loadOverview() {
+  try {
+    state.overview = await api("overview");
+    state.lastRefresh = new Date();
+    sectionError("desk", null);
+  } catch (error) {
+    sectionError("desk", error);
+    if (error && error.status === 401) markUnreachable(error);
+    return;
+  }
+  if (state.activeTab === "desk") renderDesk();
+  updateStamp();
+}
+
+function updateStamp() {
+  const stamp = $("stamp");
+  if (state.lastRefresh) stamp.textContent = "refreshed " + fmtClock(state.lastRefresh);
+  else stamp.textContent = "not loaded yet";
+}
+
+function markUnreachable(error) {
+  state.unauthorized = true;
+  showBanner("the desk is not reachable from this app", "error");
+  stopPolling();
+}
+
+/* ---------------------------------------------------------------- meter */
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+const GAUGE_CENTER_Y = 120;
+const GAUGE_BANDS = [
+  { from: -1, to: -0.5, color: "var(--band-1)", label: "strong sell" },
+  { from: -0.5, to: -0.1, color: "var(--band-2)", label: "sell" },
+  { from: -0.1, to: 0.1, color: "var(--band-3)", label: "neutral" },
+  { from: 0.1, to: 0.5, color: "var(--band-4)", label: "buy" },
+  { from: 0.5, to: 1, color: "var(--band-5)", label: "strong buy" }
+];
+const DISCLAIMER = "A statistical reading of past prices, not advice. It cannot see news, fees or what happens next.";
+
+function clampScore(value) {
+  const n = Number(value);
+  if (!isFinite(n)) return 0;
+  return Math.max(-1, Math.min(1, n));
+}
+
+function prettyLabel(value) {
+  return asText(value).replace(/[_-]+/g, " ");
+}
+
+function svgEl(tag, attrs) {
+  const node = document.createElementNS(SVG_NS, tag);
+  Object.keys(attrs || {}).forEach(function (key) { node.setAttribute(key, attrs[key]); });
+  return node;
+}
+
+function gaugeAngle(score) {
+  return 90 - clampScore(score) * 90;
+}
+
+function gaugePoint(radius, deg) {
+  const rad = deg * Math.PI / 180;
+  return [110 + radius * Math.cos(rad), GAUGE_CENTER_Y - radius * Math.sin(rad)];
+}
+
+function gaugeArc(radius, fromDeg, toDeg) {
+  const a = gaugePoint(radius, fromDeg);
+  const b = gaugePoint(radius, toDeg);
+  const large = Math.abs(fromDeg - toDeg) > 180 ? 1 : 0;
+  return "M " + a[0].toFixed(2) + " " + a[1].toFixed(2) +
+    " A " + radius + " " + radius + " 0 " + large + " 1 " +
+    b[0].toFixed(2) + " " + b[1].toFixed(2);
+}
+
+function drawGauge() {
+  const bands = clear($("gauge-bands"));
+  GAUGE_BANDS.forEach(function (band) {
+    bands.appendChild(svgEl("path", {
+      "class": "band",
+      d: gaugeArc(92, gaugeAngle(band.from) - 0.7, gaugeAngle(band.to) + 0.7),
+      stroke: band.color
+    }));
+  });
+  const ticks = clear($("gauge-ticks"));
+  [-1, -0.5, -0.1, 0.1, 0.5, 1].forEach(function (score) {
+    const deg = gaugeAngle(score);
+    const inner = gaugePoint(84, deg);
+    const outer = gaugePoint(100, deg);
+    ticks.appendChild(svgEl("line", {
+      "class": "tick",
+      x1: inner[0].toFixed(2), y1: inner[1].toFixed(2),
+      x2: outer[0].toFixed(2), y2: outer[1].toFixed(2)
+    }));
+  });
+  const legend = clear($("meter-legend"));
+  GAUGE_BANDS.forEach(function (band) {
+    const item = el("span");
+    const swatch = el("span", "swatch");
+    swatch.style.background = band.color;
+    item.appendChild(swatch);
+    item.appendChild(document.createTextNode(band.label));
+    legend.appendChild(item);
+  });
+}
+
+async function ensureWatchlist() {
+  if (state.watchlist) return state.watchlist;
+  try {
+    state.watchlist = await api("watchlist");
+    sectionError("strategies", null);
+  } catch (error) {
+    sectionError("strategies", error);
+    if (error && error.status === 401) markUnreachable(error);
+    return null;
+  }
+  return state.watchlist;
+}
+
+function fillMeterSymbols() {
+  const select = $("meter-symbol");
+  const previous = select.value;
+  clear(select);
+  const items = asArray(pick(state.watchlist, ["items"]));
+  if (!items.length) {
+    const option = el("option", null, "no symbols");
+    option.value = "";
+    select.appendChild(option);
+    select.disabled = true;
+    return;
+  }
+  select.disabled = false;
+  items.forEach(function (item) {
+    const option = el("option", null, asText(item.symbol) + " · " + venueLabel(pick(item, ["venue"])));
+    option.value = asText(item.symbol);
+    select.appendChild(option);
+  });
+  const wanted = previous && items.some(function (item) { return asText(item.symbol) === previous; })
+    ? previous
+    : asText(items[0].symbol);
+  select.value = wanted;
+}
+
+async function loadMeter() {
+  await ensureWatchlist();
+  fillMeterSymbols();
+  const symbol = $("meter-symbol").value;
+  if (!symbol) {
+    sectionError("meter", null);
+    resetGauge();
+    clear($("meter-components")).appendChild(el("div", "empty", "the watchlist is empty — add a symbol in Strategies"));
+    $("meter-context").textContent = "";
+    $("meter-disclaimer").textContent = DISCLAIMER;
+    return;
+  }
+  const item = asArray(pick(state.watchlist, ["items"])).filter(function (candidate) {
+    return asText(candidate.symbol) === symbol;
+  })[0];
+  let path = "meter?symbol=" + encodeURIComponent(symbol);
+  const strategies = asArray(item && item.strategies).map(asText).filter(Boolean);
+  if (strategies.length) path += "&strategies=" + encodeURIComponent(strategies.join(","));
+  try {
+    state.meter = await api(path);
+    sectionError("meter", null);
+  } catch (error) {
+    sectionError("meter", error);
+    if (error && error.status === 401) markUnreachable(error);
+    return;
+  }
+  renderMeter();
+}
+
+function resetGauge() {
+  $("gauge-needle").setAttribute("transform", "rotate(0 110 " + GAUGE_CENTER_Y + ")");
+  $("meter-label").textContent = "—";
+  $("meter-label").className = "label";
+  $("meter-score").textContent = "score —";
+  $("meter-confidence").textContent = "confidence —";
+  $("meter-conf-fill").style.width = "0%";
+}
+
+function renderMeter() {
+  const reading = state.meter || {};
+  const score = clampScore(pick(reading, ["score"]));
+  $("gauge-needle").setAttribute("transform", "rotate(" + (score * 90).toFixed(2) + " 110 " + GAUGE_CENTER_Y + ")");
+  const label = asText(pick(reading, ["label"])) || "—";
+  const labelNode = $("meter-label");
+  labelNode.textContent = prettyLabel(label) || "—";
+  labelNode.className = "label " + scoreTone(score);
+  $("meter-score").textContent = "score " + fmtSigned(score, 3);
+  const confidence = Number(pick(reading, ["confidence"]));
+  $("meter-confidence").textContent = isFinite(confidence)
+    ? "confidence " + fmtPct(Math.max(0, Math.min(1, confidence)), 0)
+    : "confidence —";
+  $("meter-conf-fill").style.width = (isFinite(confidence) ? Math.max(0, Math.min(1, confidence)) * 100 : 0) + "%";
+
+  const bits = [];
+  const at = pick(reading, ["as_of", "asOf"]);
+  if (at) bits.push("as of " + fmtStamp(at));
+  const close = pick(reading, ["close"]);
+  if (close !== null && close !== undefined) bits.push("close " + fmtPrice(close));
+  const bars = pick(reading, ["bars_available", "barsAvailable"]);
+  if (bars !== null && bars !== undefined) bits.push(fmtNum(bars, 0) + " bars read");
+  const costs = pick(reading, ["costs"]);
+  if (costs) {
+    bits.push("costs fee " + fmtNum(pick(costs, ["fee_bps", "feeBps"]), 1) +
+      " bps, slippage " + fmtNum(pick(costs, ["slippage_bps", "slippageBps"]), 1) + " bps");
+  }
+  const consulted = asArray(pick(reading, ["strategies_consulted", "strategiesConsulted"]));
+  if (consulted.length) bits.push("rules " + consulted.map(asText).join(", "));
+  $("meter-context").textContent = bits.join(" · ");
+
+  const holder = clear($("meter-components"));
+  const components = asArray(pick(reading, ["components"]));
+  if (!components.length) holder.appendChild(el("div", "empty", "the reading carried no components"));
+  components.forEach(function (component) { holder.appendChild(componentBlock(component)); });
+  $("meter-disclaimer").textContent = asText(pick(reading, ["disclaimer"])) || DISCLAIMER;
+}
+
+function componentBlock(component) {
+  const block = el("div", "card");
+  const score = Number(component.score);
+  const head = el("div", "comp-head");
+  head.appendChild(el("span", "name", asText(component.name)));
+  head.appendChild(el("span", "weight", "weight " + fmtNum(component.weight, 2)));
+  head.appendChild(el("span", "score " + scoreTone(score), fmtSigned(score, 3)));
+  block.appendChild(head);
+
+  const track = el("div", "bar-track");
+  const magnitude = Math.min(1, Math.abs(isFinite(score) ? score : 0)) * 50;
+  const fill = el("div", "bar-fill " + (score > 0 ? "pos" : score < 0 ? "neg" : ""));
+  fill.style.width = magnitude + "%";
+  fill.style.left = (score >= 0 ? 50 : 50 - magnitude) + "%";
+  track.appendChild(fill);
+  block.appendChild(track);
+
+  const scale = el("div", "bar-scale");
+  scale.appendChild(el("span", null, "−1"));
+  scale.appendChild(el("span", null, "0"));
+  scale.appendChild(el("span", null, "+1"));
+  block.appendChild(scale);
+
+  const groups = asArray(component.groups);
+  if (groups.length) {
+    block.appendChild(el("div", "comp-groups",
+      groups.map(function (group) { return asText(group.name) + " " + fmtSigned(group.score, 3); }).join(" · ")));
+  }
+
+  const votes = asArray(component.votes);
+  if (votes.length) {
+    const details = el("details", "votes");
+    details.appendChild(el("summary", null, votes.length + (votes.length === 1 ? " vote" : " votes")));
+    const inner = el("div", "inner");
+    inner.appendChild(dataTable(
+      [
+        { label: "Indicator", get: function (vote) { return asText(vote.indicator); } },
+        {
+          label: "Value",
+          get: function (vote) {
+            if (vote.value === null || vote.value === undefined) return el("span", "muted", "withheld");
+            return fmtNum(vote.value, 4);
+          }
+        },
+        {
+          label: "Vote",
+          get: function (vote) { return fmtSigned(vote.vote, 0); },
+          tone: function (vote) { return toneClass(vote.vote); }
+        },
+        { label: "Reason", get: function (vote) { return asText(vote.reason); }, cellClass: "wrap" }
+      ],
+      votes,
+      "no votes recorded"
+    ));
+    details.appendChild(inner);
+    block.appendChild(details);
+  }
+  return block;
+}
+
+/* -------------------------------------------------------------- signals */
+
+function venueMode(venue) {
+  const venues = asArray(pick(state.overview, ["venues"]));
+  const found = venues.filter(function (candidate) {
+    return asText(pick(candidate, ["venue"])).toLowerCase() === asText(venue).toLowerCase();
+  })[0];
+  return found ? asText(pick(found, ["mode"])) : null;
+}
+
+function meterChip(meter) {
+  const score = clampScore(pick(meter, ["score"]));
+  const label = asText(pick(meter, ["label"])) || "—";
+  const confidence = Number(pick(meter, ["confidence"]));
+  const chip = el("span", "meter-chip " + labelKey(label));
+  chip.appendChild(el("span", "dot"));
+  chip.appendChild(document.createTextNode(
+    prettyLabel(label) + " · " + fmtSigned(score, 2) +
+    (isFinite(confidence) ? " · " + fmtPct(confidence, 0) : "")
+  ));
+  return chip;
+}
+
+function edgePill(value) {
+  const text = asText(value);
+  if (!text) return null;
+  const key = text.toLowerCase().replace(/[\s]+/g, "_");
+  if (key === "looks_real" || key.indexOf("looks real") >= 0) return el("span", "pill real", "looks real");
+  if (key === "promising" || key.indexOf("promising") >= 0) return el("span", "pill promising", "promising");
+  if (key === "no_evidence" || key.indexOf("no evidence") >= 0) return el("span", "pill none", "no evidence");
+  return el("span", "pill none", prettyToken(text));
+}
+
+function strategyChip(strategy) {
+  const signal = asText(strategy.signal).toLowerCase();
+  const chip = el("span", "chip " + (signal === "enter" ? "enter" : signal === "exit" ? "exit" : "hold"));
+  chip.appendChild(document.createTextNode(asText(strategy.id) + " · " + prettyToken(signal)));
+  const pill = edgePill(pick(strategy, ["edgeVerdict", "edge_verdict"]));
+  if (pill) chip.appendChild(pill);
+  return chip;
+}
+
+function holdingLine(holding) {
+  const line = el("div", "sig-holding");
+  if (!holding) {
+    line.appendChild(el("span", "muted", "no holding"));
+    return line;
+  }
+  line.appendChild(el("span", null, "holding " + fmtQty(pick(holding, ["quantity"])) +
+    " at " + fmtPrice(pick(holding, ["entryPrice", "entry_price"]))));
+  const check = pick(holding, ["holdCheck", "hold_check"]);
+  if (!check) return line;
+  const action = asText(check.action);
+  line.appendChild(document.createTextNode(" · hold-check "));
+  line.appendChild(el("span", action === "exit" || action === "stop" ? "neg" : action === "enter" ? "pos" : "muted", prettyToken(action)));
+  const rationale = asText(check.rationale);
+  if (rationale) line.appendChild(el("div", "muted", rationale));
+  const stop = pick(check, ["stop"]);
+  if (stop !== null && stop !== undefined) line.appendChild(el("div", "muted", "stop " + fmtPrice(stop)));
+  return line;
+}
+
+function signalRow(row) {
+  const card = el("div", "card");
+  const top = el("div", "sig-top");
+  top.appendChild(el("span", "symbol", asText(row.symbol)));
+  const mode = venueMode(pick(row, ["venue"]));
+  if (mode) top.appendChild(badge(mode));
+  top.appendChild(el("span", "spacer"));
+  top.appendChild(meterChip(pick(row, ["meter"])));
+  card.appendChild(top);
+
+  const chips = el("div", "sig-chips");
+  const strategies = asArray(row.strategies);
+  if (!strategies.length) chips.appendChild(el("span", "muted", "no strategies selected"));
+  strategies.forEach(function (strategy) { chips.appendChild(strategyChip(strategy)); });
+  card.appendChild(chips);
+  card.appendChild(holdingLine(row.holding));
+  return card;
+}
+
+function renderSignals() {
+  const body = clear($("signals-body"));
+  const list = asArray(pick(state.signals, ["signals"]));
+  if (!list.length) {
+    body.appendChild(el("div", "empty", "the watchlist has no items to signal on"));
+    return;
+  }
+  list.forEach(function (row) { body.appendChild(signalRow(row)); });
+}
+
+/* ------------------------------------------------------------ proposals */
+
+function proposalView(proposal) {
+  return {
+    id: asText(pick(proposal, ["id"])),
+    createdAt: pick(proposal, ["createdAt", "created_at"]),
+    expiresAt: pick(proposal, ["expiresAt", "expires_at"]),
+    status: asText(pick(proposal, ["status"])),
+    symbol: asText(pick(proposal, ["symbol"])),
+    venue: asText(pick(proposal, ["venue"])),
+    side: asText(pick(proposal, ["side"])),
+    orderType: asText(pick(proposal, ["orderType", "order_type"])),
+    quantity: pick(proposal, ["quantity"]),
+    amountQuote: pick(proposal, ["amountQuote", "amount_quote"]),
+    limitPrice: pick(proposal, ["limitPrice", "limit_price"]),
+    stopPrice: pick(proposal, ["stopPrice", "stop_price"]),
+    estimatedValueEur: pick(proposal, ["estimatedValueEur", "estimated_value_eur"]),
+    rationale: asArray(pick(proposal, ["rationale"])),
+    meter: pick(proposal, ["meter"]) || {},
+    strategies: asArray(pick(proposal, ["strategies"])),
+    risk: pick(proposal, ["risk"]) || {},
+    order: pick(proposal, ["order"]),
+    error: pick(proposal, ["error"])
+  };
+}
+
+function sizeLine(proposal, currency) {
+  if (proposal.quantity !== null && proposal.quantity !== undefined) return fmtQty(proposal.quantity) + " units";
+  if (proposal.amountQuote !== null && proposal.amountQuote !== undefined) return fmtMoney(proposal.amountQuote, currency);
+  return "—";
+}
+
+function priceOrDash(value) {
+  return value === null || value === undefined ? "—" : fmtPrice(value);
+}
+
+function proposalVenueIsLive(proposal) {
+  const mode = venueMode(proposal.venue);
+  return mode ? mode === "live" : true;
+}
+
+function proposalCard(proposal) {
+  const currency = currencyOf(state.overview);
+  const card = el("div", "prop");
+
+  const head = el("div", "prop-head");
+  head.appendChild(el("span", "symbol", proposal.symbol));
+  head.appendChild(el("span", "chip " + (proposal.side === "buy" ? "enter" : "exit"), prettyToken(proposal.side)));
+  head.appendChild(el("span", "pill none", venueLabel(proposal.venue)));
+  head.appendChild(el("span", "spacer"));
+  head.appendChild(el("span", "status " + proposal.status, proposal.status));
+  card.appendChild(head);
+
+  const dl = el("dl");
+  [
+    ["Type", prettyToken(proposal.orderType)],
+    ["Size", sizeLine(proposal, currency)],
+    ["Limit", priceOrDash(proposal.limitPrice)],
+    ["Stop", priceOrDash(proposal.stopPrice)],
+    ["Estimated value", fmtMoney(proposal.estimatedValueEur, currency)],
+    ["Meter", prettyLabel(pick(proposal.meter, ["label"])) + " " + fmtSigned(pick(proposal.meter, ["score"]), 2)]
+  ].forEach(function (row) {
+    dl.appendChild(el("dt", null, row[0]));
+    dl.appendChild(el("dd", null, row[1]));
+  });
+  if (proposal.strategies.length) {
+    dl.appendChild(el("dt", null, "Rules"));
+    dl.appendChild(el("dd", null, proposal.strategies.map(asText).join(", ")));
+  }
+  card.appendChild(dl);
+
+  if (proposal.rationale.length) {
+    card.appendChild(el("div", "label", "Why"));
+    const list = el("ul");
+    proposal.rationale.forEach(function (line) { list.appendChild(el("li", null, asText(line))); });
+    card.appendChild(list);
+  }
+
+  card.appendChild(el("div", "label", "Risk"));
+  const decision = asText(pick(proposal.risk, ["decision"]));
+  const decisionLine = el("div");
+  decisionLine.appendChild(el("span", decision === "accept" ? "pos" : "neg", decision === "accept" ? "accepted" : "refused"));
+  card.appendChild(decisionLine);
+  const reasons = asArray(pick(proposal.risk, ["reasons"]));
+  if (reasons.length) {
+    const list = el("ul");
+    reasons.forEach(function (line) { list.appendChild(el("li", "muted", asText(line))); });
+    card.appendChild(list);
+  }
+
+  if (proposal.error) card.appendChild(el("div", "notice bad", asText(proposal.error)));
+
+  const expiry = toDate(proposal.expiresAt);
+  if (proposal.status === "open" && expiry) {
+    const line = el("div", "countdown");
+    line.setAttribute("data-unix", String(Math.floor(expiry.getTime() / 1000)));
+    line.setAttribute("data-unix-for", proposal.id);
+    card.appendChild(line);
+  }
+
+  if (proposal.status === "open") {
+    const row = el("div", "btn-row");
+    const reject = el("button", "btn danger", "Reject");
+    reject.type = "button";
+    reject.addEventListener("click", function () { rejectProposal(proposal); });
+    row.appendChild(reject);
+    row.appendChild(el("span", "spacer"));
+    const approve = el("button", "btn primary", "Approve");
+    approve.type = "button";
+    approve.setAttribute("data-approve-for", proposal.id);
+    const expired = expiry && expiry.getTime() <= Date.now();
+    const refused = decision !== "accept";
+    const notLive = !proposalVenueIsLive(proposal);
+    if (expired || refused || notLive) {
+      approve.disabled = true;
+      approve.title = expired ? "this proposal expired"
+        : refused ? "risk refuses this proposal"
+        : "the desk only approves on a live venue";
+      card.appendChild(el("div", "foot", approve.title));
+    }
+    approve.addEventListener("click", function () { approveProposal(proposal); });
+    row.appendChild(approve);
+    card.appendChild(row);
+  }
+  return card;
+}
+
+async function loadProposals() {
+  try {
+    state.proposals = await api("proposals?status=" + encodeURIComponent(state.proposalStatus));
+    sectionError("proposals", null);
+  } catch (error) {
+    sectionError("proposals", error);
+    if (error && error.status === 401) markUnreachable(error);
+    return;
+  }
+  if (state.activeTab === "proposals") renderProposals();
+}
+
+function renderProposals() {
+  const body = clear($("proposals-body"));
+  const list = asArray(pick(state.proposals, ["proposals"])).map(proposalView);
+  if (!list.length) {
+    body.appendChild(el("div", "empty", state.proposalStatus === "open"
+      ? "no open proposals — ask Lucina, or write your own order"
+      : "the journal holds no proposals"));
+    return;
+  }
+  list.forEach(function (proposal) { body.appendChild(proposalCard(proposal)); });
+  tickCountdowns();
+}
+
+function setProposalStatus(status) {
+  state.proposalStatus = status;
+  $("props-open").setAttribute("aria-pressed", status === "open" ? "true" : "false");
+  $("props-all").setAttribute("aria-pressed", status === "all" ? "true" : "false");
+  loadProposals();
+}
+
+async function rejectProposal(proposal) {
+  const answer = await confirmSheet({
+    title: "Reject this proposal?",
+    subtitle: proposal.symbol + " · " + venueLabel(proposal.venue),
+    message: "The desk will not place it and the proposal closes as rejected.",
+    confirmLabel: "Reject",
+    danger: true
+  });
+  if (!answer) return;
+  try {
+    await api("proposals/" + encodeURIComponent(proposal.id) + "/reject", { method: "POST" });
+    showBanner("Rejected proposal " + proposal.id + ".", "");
+  } catch (error) {
+    showBanner(describe(error), "error");
+  }
+  await loadProposals();
+}
+
+async function askLucina() {
+  try {
+    const answer = await api("proposals/refresh", { method: "POST" });
+    const count = asArray(pick(answer, ["proposals"])).length;
+    showBanner(count === 1 ? "Lucina answered with 1 new proposal." : "Lucina answered with " + count + " new proposals.", "");
+  } catch (error) {
+    showBanner(describe(error), "error");
+  }
+  await loadProposals();
+}
+
+async function approveProposal(proposal) {
+  let answer;
+  try {
+    answer = await api("proposals/" + encodeURIComponent(proposal.id) + "/approve", { method: "POST" });
+  } catch (error) {
+    showBanner(describe(error), "error");
+    return;
+  }
+  const confirm = pick(answer, ["confirm"]) || {};
+  const deadline = toDate(confirm.expiresAt) || new Date(Date.now() + 60000);
+  openApproveSheet(pick(answer, ["proposal"]) || proposal, asText(confirm.code), deadline);
+}
+
+function openApproveSheet(proposal, code, deadline) {
+  const currency = currencyOf(state.overview);
+  const body = [];
+  body.push(el("div", "label", "what will be sent"));
+  const dl = el("dl");
+  [
+    ["Symbol", proposal.symbol],
+    ["Venue", venueLabel(proposal.venue)],
+    ["Side", prettyToken(proposal.side)],
+    ["Type", prettyToken(proposal.orderType)],
+    ["Size", sizeLine(proposal, currency)],
+    ["Limit", priceOrDash(proposal.limitPrice)],
+    ["Stop", priceOrDash(proposal.stopPrice)],
+    ["Estimated value", fmtMoney(proposal.estimatedValueEur, currency)]
+  ].forEach(function (row) {
+    dl.appendChild(el("dt", null, row[0]));
+    dl.appendChild(el("dd", null, row[1]));
+  });
+  body.push(dl);
+
+  body.push(el("div", "label", "your code"));
+  const wrap = el("div", "code-wrap");
+  wrap.appendChild(el("div", "code-value", code || "—"));
+  const input = el("input", "code-input");
+  input.id = "approve-code";
+  input.type = "text";
+  input.inputMode = "numeric";
+  input.autocomplete = "off";
+  input.maxLength = 6;
+  input.setAttribute("aria-label", "the six digit confirmation code");
+  input.addEventListener("input", function () {
+    input.value = input.value.replace(/[^0-9]/g, "").slice(0, 6);
+    $("confirm-send").disabled = input.value.length !== 6 || sheet.expired;
+  });
+  wrap.appendChild(input);
+  const countdown = el("div", "cd");
+  countdown.id = "approve-countdown";
+  wrap.appendChild(countdown);
+  body.push(wrap);
+  const outcome = el("div");
+  outcome.id = "approve-outcome";
+  body.push(outcome);
+
+  openSheet({
+    title: "Approve this order?",
+    subtitle: proposal.symbol + " · " + venueLabel(proposal.venue) + " · " + prettyToken(proposal.side),
+    body: body,
+    actions: [
+      { label: "Cancel", id: "approve-cancel", run: function () { closeSheet(); } },
+      {
+        label: "Confirm", kind: "primary", id: "confirm-send",
+        run: async function (button) {
+          const entered = input.value.trim();
+          if (entered.length !== 6 || sheet.expired) return;
+          button.disabled = true;
+          button.textContent = "Sending…";
+          let result;
+          try {
+            result = await api("proposals/" + encodeURIComponent(proposal.id) + "/confirm", {
+              method: "POST",
+              body: { code: entered }
+            });
+          } catch (error) {
+            if (error && error.status === 409) {
+              button.disabled = false;
+              button.textContent = "Confirm";
+              const notice = el("div", "notice bad", describe(error));
+              outcome.insertBefore(notice, outcome.firstChild);
+              return;
+            }
+            if (sheet.countdown) { clearInterval(sheet.countdown); sheet.countdown = null; }
+            countdown.textContent = "countdown stopped";
+            countdown.className = "cd expired";
+            button.disabled = true;
+            button.textContent = "Confirm";
+            input.disabled = true;
+            result = { status: "unknown", error: describe(error) };
+          }
+          if (sheet.countdown) { clearInterval(sheet.countdown); sheet.countdown = null; }
+          showOutcome(outcome, proposal, result);
+        }
+      }
+    ]
+  });
+
+  $("confirm-send").disabled = true;
+  sheet.expired = false;
+  sheet.countdown = setInterval(function () {
+    const remaining = deadline.getTime() - Date.now();
+    if (remaining <= 0) {
+      sheet.expired = true;
+      countdown.textContent = "the code expired — nothing was sent";
+      countdown.className = "cd expired";
+      $("confirm-send").disabled = true;
+      clearInterval(sheet.countdown);
+      sheet.countdown = null;
+      return;
+    }
+    countdown.textContent = "code expires in " + Math.floor(remaining / 1000) + " s";
+  }, 1000);
+  countdown.textContent = "code expires in " + Math.max(0, Math.floor((deadline.getTime() - Date.now()) / 1000)) + " s";
+  input.focus();
+}
+
+function showOutcome(outcome, proposal, result) {
+  clear(outcome);
+  const status = asText(result.status) || "unknown";
+  const box = el("div", "outcome " + (status === "placed" ? "placed" : status === "failed" ? "failed" : "unknown"));
+  box.appendChild(el("h4", null, status === "placed" ? "Placed" : status === "failed" ? "Failed" : "Outcome unknown"));
+  if (status === "placed") {
+    box.appendChild(el("p", null, "The order is on the book at " + venueLabel(proposal.venue) + "."));
+    const view = orderView(result.order);
+    if (view.id) box.appendChild(el("p", "muted", "order " + view.id + " · " + prettyToken(view.state)));
+  } else if (status === "failed") {
+    box.appendChild(el("p", null, asText(result.error) || "the venue refused the order."));
+  } else {
+    box.appendChild(el("p", null, asText(result.error) || "The desk could not tell whether the order went through."));
+    box.appendChild(el("p", null, "Check the open orders on the Desk before trying again."));
+  }
+  outcome.appendChild(box);
+  const send = $("confirm-send");
+  if (send) {
+    send.hidden = status !== "unknown";
+    send.disabled = status === "unknown";
+    send.textContent = "Confirm";
+  }
+  const cancel = $("approve-cancel");
+  if (cancel) cancel.textContent = "Done";
+  loadProposals();
+}
+
+/* -------------------------------------------------------- new order form */
+
+const ORDER_TYPES = ["market", "limit", "stop", "stop_limit", "take_profit", "take_profit_limit"];
+
+function needsLimit(type) {
+  return type === "limit" || type === "stop_limit" || type === "take_profit_limit";
+}
+
+function needsStop(type) {
+  return type === "stop" || type === "stop_limit" || type === "take_profit" || type === "take_profit_limit";
+}
+
+function formField(labelText, control, hint) {
+  const field = el("div", "field");
+  const label = el("label", null, labelText);
+  label.setAttribute("for", control.id);
+  field.appendChild(label);
+  field.appendChild(control);
+  if (hint) field.appendChild(el("span", "hint", hint));
+  return field;
+}
+
+function numberInput(id, label) {
+  const input = el("input");
+  input.id = id;
+  input.type = "number";
+  input.step = "any";
+  input.min = "0";
+  input.inputMode = "decimal";
+  input.setAttribute("aria-label", label);
+  return input;
+}
+
+function venueOptions() {
+  const venues = asArray(pick(state.overview, ["venues"])).map(function (venue) {
+    return asText(pick(venue, ["venue"]));
+  });
+  return venues.length ? venues : ["bitvavo", "t212"];
+}
+
+function openNewOrderSheet() {
+  return ensureWatchlist().then(function () {
+    buildNewOrderSheet();
+  });
+}
+
+function buildNewOrderSheet() {
+  const symbols = asArray(pick(state.watchlist, ["items"])).map(function (item) {
+    return asText(item.symbol);
+  });
+
+  const venue = el("select");
+  venue.id = "new-venue";
+  venueOptions().forEach(function (value) {
+    const option = el("option", null, venueLabel(value));
+    option.value = value;
+    venue.appendChild(option);
+  });
+  const symbol = el("input");
+  symbol.id = "new-symbol";
+  symbol.type = "text";
+  symbol.autocomplete = "off";
+  const list = el("datalist");
+  list.id = "new-symbol-list";
+  symbols.forEach(function (value) {
+    const option = el("option");
+    option.value = value;
+    list.appendChild(option);
+  });
+  symbol.setAttribute("list", "new-symbol-list");
+  const side = el("select");
+  side.id = "new-side";
+  ["buy", "sell"].forEach(function (value) {
+    const option = el("option", null, prettyToken(value));
+    option.value = value;
+    side.appendChild(option);
+  });
+  const type = el("select");
+  type.id = "new-type";
+  ORDER_TYPES.forEach(function (value) {
+    const option = el("option", null, prettyToken(value));
+    option.value = value;
+    type.appendChild(option);
+  });
+  const quantity = numberInput("new-quantity", "quantity");
+  const amount = numberInput("new-amount", "amount in euro");
+  const limit = numberInput("new-limit", "limit price");
+  const stop = numberInput("new-stop", "stop price");
+  const errorBox = el("div", "err-box");
+  errorBox.id = "new-error";
+  errorBox.hidden = true;
+
+  const fields = {
+    quantity: formField("Quantity", quantity, "how much of the symbol"),
+    amount: formField("Amount (€)", amount, "or size the order in money; market only"),
+    limit: formField("Limit price", limit),
+    stop: formField("Stop price", stop)
+  };
+
+  function sync() {
+    fields.amount.hidden = type.value !== "market";
+    fields.limit.hidden = !needsLimit(type.value);
+    fields.stop.hidden = !needsStop(type.value);
+  }
+  type.addEventListener("change", sync);
+  sync();
+
+  openSheet({
+    title: "New order",
+    subtitle: "your own idea, through the same risk check and code",
+    body: [
+      formField("Venue", venue),
+      formField("Symbol", symbol, symbols.length ? "from the watchlist, or any symbol the desk knows" : "the watchlist is empty"),
+      formField("Side", side),
+      formField("Type", type),
+      fields.quantity,
+      fields.amount,
+      fields.limit,
+      fields.stop,
+      errorBox,
+      list
+    ],
+    actions: [
+      { label: "Cancel", run: function () { closeSheet(); } },
+      {
+        label: "Create proposal", kind: "primary",
+        run: function () { submitNewOrder({ venue: venue, symbol: symbol, side: side, type: type, quantity: quantity, amount: amount, limit: limit, stop: stop, error: errorBox }); }
+      }
+    ]
+  });
+}
+
+async function submitNewOrder(refs) {
+  const symbol = refs.symbol.value.trim();
+  const errors = [];
+  if (!symbol) errors.push("the symbol is empty");
+  const quantityText = refs.quantity.value.trim();
+  const amountText = refs.amount.value.trim();
+  let quantity = null;
+  let amountQuote = null;
+  if (refs.type.value === "market") {
+    if (!quantityText && !amountText) errors.push("a market order needs a quantity or an amount");
+    if (quantityText && amountText) errors.push("give a quantity or an amount, not both");
+    if (quantityText) quantity = Number(quantityText);
+    if (amountText) amountQuote = Number(amountText);
+  } else if (!quantityText) {
+    errors.push("the quantity is empty");
+  } else {
+    quantity = Number(quantityText);
+  }
+  let limitPrice = null;
+  let stopPrice = null;
+  if (needsLimit(refs.type.value)) {
+    if (!refs.limit.value.trim()) errors.push("a " + refs.type.value + " order needs a limit price");
+    else limitPrice = Number(refs.limit.value.trim());
+  }
+  if (needsStop(refs.type.value)) {
+    if (!refs.stop.value.trim()) errors.push("a " + refs.type.value + " order needs a stop price");
+    else stopPrice = Number(refs.stop.value.trim());
+  }
+  [[quantity, "the quantity"], [amountQuote, "the amount"], [limitPrice, "the limit price"], [stopPrice, "the stop price"]].forEach(function (pair) {
+    if (pair[0] !== null && !isFinite(pair[0])) errors.push(pair[1] + " is not a number");
+  });
+  if (errors.length) {
+    refs.error.textContent = errors.join("; ");
+    refs.error.hidden = false;
+    return;
+  }
+
+  const body = { symbol: symbol, venue: refs.venue.value, side: refs.side.value, orderType: refs.type.value };
+  if (quantity !== null) body.quantity = quantity;
+  if (amountQuote !== null) body.amountQuote = amountQuote;
+  if (limitPrice !== null) body.limitPrice = limitPrice;
+  if (stopPrice !== null) body.stopPrice = stopPrice;
+  try {
+    const created = await api("proposals", { method: "POST", body: body });
+    closeSheet();
+    await loadProposals();
+    approveProposal(proposalView(created));
+  } catch (error) {
+    refs.error.textContent = describe(error);
+    refs.error.hidden = false;
+  }
+}
+
+/* ----------------------------------------------------------- strategies */
+
+function watchItems() {
+  return asArray(pick(state.watchlist, ["items"]));
+}
+
+function watchItemFor(symbol) {
+  return watchItems().filter(function (item) {
+    return asText(item.symbol) === symbol;
+  })[0] || null;
+}
+
+function strategyName(id) {
+  const known = asArray(state.strategies).filter(function (row) {
+    return asText(pick(row, ["id"])) === id;
+  })[0];
+  return known ? asText(pick(known, ["name"])) || prettyToken(id) : prettyToken(id);
+}
+
+function fillStratSymbols() {
+  const select = $("strat-symbol");
+  const previous = select.value;
+  clear(select);
+  const items = watchItems();
+  if (!items.length) {
+    const option = el("option", null, "no symbols");
+    option.value = "";
+    select.appendChild(option);
+    select.disabled = true;
+    return;
+  }
+  select.disabled = false;
+  items.forEach(function (item) {
+    const option = el("option", null, asText(item.symbol));
+    option.value = asText(item.symbol);
+    select.appendChild(option);
+  });
+  if (previous && watchItemFor(previous)) select.value = previous;
+}
+
+function fillVenueOptions() {
+  const select = $("watch-new-venue");
+  if (select.options.length) return;
+  venueOptions().forEach(function (value) {
+    const option = el("option", null, venueLabel(value));
+    option.value = value;
+    select.appendChild(option);
+  });
+}
+
+async function loadStrategies() {
+  const watchlist = await ensureWatchlist();
+  if (!watchlist) return;
+  try {
+    const registry = await api("strategies");
+    state.strategies = asArray(pick(registry, ["strategies"]));
+    sectionError("strategies", null);
+  } catch (error) {
+    sectionError("strategies", error);
+    if (error && error.status === 401) markUnreachable(error);
+    return;
+  }
+  fillStratSymbols();
+  fillVenueOptions();
+  renderRegistry();
+  renderWatchlist();
+  await loadBacktests();
+}
+
+async function loadBacktests() {
+  const symbol = $("strat-symbol").value;
+  clear($("backtest-body"));
+  if (!symbol) {
+    $("backtest-body").appendChild(el("div", "empty", "the watchlist has no symbols yet"));
+    syncSaveButton();
+    return;
+  }
+  try {
+    const answer = await api("strategies?symbol=" + encodeURIComponent(symbol));
+    state.backtests = asArray(pick(answer, ["strategies"]));
+    sectionError("strategies", null);
+  } catch (error) {
+    sectionError("strategies", error);
+    if (error && error.status === 401) markUnreachable(error);
+    return;
+  }
+  const item = watchItemFor(symbol);
+  state.stratChoice = {
+    symbol: symbol,
+    selected: asArray(item && pick(item, ["strategies"])).map(asText)
+  };
+  renderBacktests();
+}
+
+function renderBacktests() {
+  const body = $("backtest-body");
+  clear(body);
+  const rows = asArray(state.backtests);
+  if (!rows.length) {
+    body.appendChild(el("div", "empty", "the archive has not scored any rule on this symbol"));
+    syncSaveButton();
+    return;
+  }
+  const views = rows.map(function (row) {
+    const id = asText(pick(row, ["id", "strategy"]));
+    const nested = pick(row, ["backtest"]);
+    const source = nested && typeof nested === "object" ? nested : row;
+    const box = el("input");
+    box.type = "checkbox";
+    box.checked = state.stratChoice && state.stratChoice.selected.indexOf(id) >= 0;
+    box.setAttribute("aria-label", "trade " + strategyName(id) + " on " + state.stratChoice.symbol);
+    box.addEventListener("change", function () {
+      const list = state.stratChoice.selected;
+      const at = list.indexOf(id);
+      if (box.checked && at < 0) list.push(id);
+      if (!box.checked && at >= 0) list.splice(at, 1);
+      syncSaveButton();
+    });
+    return {
+      id: id,
+      name: strategyName(id),
+      returnText: fmtPct(pick(source, ["totalReturn", "total_return"]), 1),
+      returnTone: toneClass(pick(source, ["totalReturn", "total_return"])),
+      drawdownText: fmtPct(pick(source, ["maxDrawdown", "max_drawdown"]), 1),
+      sharpeText: fmtNum(pick(source, ["sharpe"]), 2),
+      tradesText: asText(pick(source, ["trades"])) || "—",
+      edge: edgePill(pick(source, ["edgeVerdict", "edge_verdict"])),
+      box: box
+    };
+  });
+  body.appendChild(dataTable([
+    { label: "Rule", get: function (row) { return el("span", null, row.name); } },
+    { label: "Return", get: function (row) { return el("span", row.returnTone, row.returnText); } },
+    { label: "Drawdown", get: function (row) { return el("span", null, row.drawdownText); } },
+    { label: "Sharpe", get: function (row) { return el("span", null, row.sharpeText); } },
+    { label: "Trades", get: function (row) { return el("span", null, row.tradesText); } },
+    { label: "Edge", get: function (row) { return row.edge || el("span", "muted", "—"); } },
+    { label: "Trade", get: function (row) { return row.box; } }
+  ], views, "the archive has not scored any rule on this symbol"));
+  syncSaveButton();
+}
+
+function savedSelection() {
+  const item = state.stratChoice ? watchItemFor(state.stratChoice.symbol) : null;
+  return asArray(item && pick(item, ["strategies"])).map(asText);
+}
+
+function sameSet(left, right) {
+  if (left.length !== right.length) return false;
+  return left.every(function (value) { return right.indexOf(value) >= 0; });
+}
+
+function syncSaveButton() {
+  const button = $("strat-save");
+  if (!state.stratChoice) { button.disabled = true; return; }
+  button.disabled = sameSet(state.stratChoice.selected, savedSelection());
+}
+
+async function putWatchlist(items, message) {
+  try {
+    const answer = await api("watchlist", { method: "PUT", body: { items: items } });
+    state.watchlist = answer && asArray(pick(answer, ["items"])).length ? answer : { items: items };
+    sectionError("strategies", null);
+    showBanner(message, "");
+    fillStratSymbols();
+    renderWatchlist();
+    await loadBacktests();
+    $("panel-signals").dataset.loaded = "false";
+    $("panel-meter").dataset.loaded = "false";
+  } catch (error) {
+    showBanner(describe(error), "error");
+  }
+}
+
+async function saveSelection() {
+  const choice = state.stratChoice;
+  if (!choice) return;
+  const items = watchItems().map(function (item) {
+    if (asText(item.symbol) !== choice.symbol) return item;
+    const copy = Object.assign({}, item);
+    copy.strategies = choice.selected.slice();
+    return copy;
+  });
+  await putWatchlist(items, "The desk will now watch " + choice.selected.length +
+    (choice.selected.length === 1 ? " rule" : " rules") + " on " + choice.symbol + ".");
+}
+
+function paramText(value) {
+  if (value === null || value === undefined) return "—";
+  if (typeof value === "object") {
+    return Object.keys(value).map(function (key) {
+      return prettyToken(key) + " " + paramText(value[key]);
+    }).join(", ");
+  }
+  return asText(value);
+}
+
+function renderRegistry() {
+  const body = $("registry-body");
+  clear(body);
+  const rows = asArray(state.strategies);
+  if (!rows.length) {
+    body.appendChild(el("div", "empty", "the registry answered with nothing"));
+    return;
+  }
+  rows.forEach(function (row) {
+    const id = asText(pick(row, ["id"]));
+    const card = el("div", "card");
+    card.appendChild(el("h4", null, asText(pick(row, ["name"])) || prettyToken(id)));
+    card.appendChild(el("div", "id-line", id));
+    const description = asText(pick(row, ["description"]));
+    if (description) card.appendChild(el("p", null, description));
+    const params = pick(row, ["params"]);
+    if (params && typeof params === "object") {
+      const dl = el("dl");
+      Object.keys(params).forEach(function (key) {
+        dl.appendChild(el("dt", null, prettyToken(key)));
+        dl.appendChild(el("dd", null, paramText(params[key])));
+      });
+      card.appendChild(dl);
+    }
+    body.appendChild(card);
+  });
+}
+
+function renderWatchlist() {
+  const body = $("watchlist-body");
+  clear(body);
+  const items = watchItems();
+  if (!items.length) {
+    body.appendChild(el("div", "empty", "nothing on the watchlist yet"));
+    return;
+  }
+  items.forEach(function (item) {
+    const symbol = asText(item.symbol);
+    const row = el("div", "watch-row");
+    row.appendChild(el("span", "name", symbol));
+    row.appendChild(badge(venueMode(asText(item.venue))));
+    row.appendChild(el("span", "muted", venueLabel(asText(item.venue))));
+    const chips = el("div", "chips");
+    const chosen = asArray(pick(item, ["strategies"]));
+    if (!chosen.length) chips.appendChild(el("span", "chip", "no rules chosen"));
+    chosen.forEach(function (id) {
+      chips.appendChild(el("span", "chip", strategyName(asText(id))));
+    });
+    row.appendChild(chips);
+    const remove = el("button", "btn small danger", "Remove");
+    remove.type = "button";
+    remove.addEventListener("click", function () {
+      putWatchlist(watchItems().filter(function (other) {
+        return asText(other.symbol) !== symbol;
+      }), symbol + " left the watchlist.");
+    });
+    row.appendChild(remove);
+    body.appendChild(row);
+  });
+}
+
+async function addWatchSymbol() {
+  const symbolInput = $("watch-new-symbol");
+  const symbol = symbolInput.value.trim();
+  if (!symbol) {
+    showBanner("the symbol is empty", "error");
+    return;
+  }
+  if (watchItemFor(symbol)) {
+    showBanner(symbol + " is already on the watchlist", "error");
+    return;
+  }
+  const venue = $("watch-new-venue").value || "bitvavo";
+  symbolInput.value = "";
+  await putWatchlist(watchItems().concat([{ symbol: symbol, venue: venue, strategies: [] }]),
+    symbol + " joined the watchlist on " + venueLabel(venue) + ".");
+}
+
+/* ------------------------------------------------------------------ tabs */
+
+const TAB_LABELS = {
+  desk: "Desk",
+  meter: "Meter",
+  signals: "Signals",
+  proposals: "Proposals",
+  strategies: "Strategies"
+};
+
+function selectTab(id) {
+  state.activeTab = id;
+  Object.keys(TAB_LABELS).forEach(function (key) {
+    const button = $("tab-" + key);
+    const panel = $("panel-" + key);
+    if (!button || !panel) return;
+    const selected = key === id;
+    button.setAttribute("aria-selected", selected ? "true" : "false");
+    button.tabIndex = selected ? 0 : -1;
+    panel.hidden = !selected;
+  });
+  const panel = $("panel-" + id);
+  if (panel && panel.dataset.loaded !== "true" && !state.booting) loadSection(id);
+}
+
+$("tabs").addEventListener("click", function (event) {
+  const button = event.target.closest ? event.target.closest(".tab") : null;
+  if (!button || !button.id) return;
+  selectTab(button.id.slice(4));
+});
+
+$("tabs").addEventListener("keydown", function (event) {
+  const keys = Object.keys(TAB_LABELS);
+  const index = keys.indexOf(state.activeTab);
+  let next = -1;
+  if (event.key === "ArrowRight") next = (index + 1) % keys.length;
+  else if (event.key === "ArrowLeft") next = (index - 1 + keys.length) % keys.length;
+  else if (event.key === "Home") next = 0;
+  else if (event.key === "End") next = keys.length - 1;
+  if (next < 0) return;
+  event.preventDefault();
+  selectTab(keys[next]);
+  const button = $("tab-" + keys[next]);
+  if (button) button.focus();
+});
+
+function markLoaded(id) {
+  const panel = $("panel-" + id);
+  if (panel) panel.dataset.loaded = "true";
+}
+
+async function loadSection(id) {
+  if (id === "desk") await loadOverview();
+  else if (id === "meter") await loadMeter();
+  else if (id === "signals") await loadSignals();
+  else if (id === "proposals") await loadProposals();
+  else if (id === "strategies") await loadStrategies();
+  markLoaded(id);
+}
+
+/* --------------------------------------------------------------- refresh */
+
+const REFRESH_MS = 60000;
+let pollHandle = null;
+
+function startPolling() {
+  if (pollHandle) return;
+  pollHandle = setInterval(function () {
+    if (state.unauthorized) return;
+    if (document.visibilityState !== "visible") return;
+    if (sheet.open) return;
+    loadOverview();
+    loadSignals();
+  }, REFRESH_MS);
+}
+
+function stopPolling() {
+  if (pollHandle) { clearInterval(pollHandle); pollHandle = null; }
+}
+
+document.addEventListener("visibilitychange", function () {
+  if (document.visibilityState !== "visible") return;
+  if (state.unauthorized || sheet.open) return;
+  loadOverview();
+  loadSignals();
+});
+
+async function loadSignals() {
+  try {
+    state.signals = await api("signals");
+    sectionError("signals", null);
+  } catch (error) {
+    sectionError("signals", error);
+    if (error && error.status === 401) markUnreachable(error);
+    return;
+  }
+  if (state.activeTab === "signals") renderSignals();
+}
+
+/* ------------------------------------------------------------------ boot */
+
+$("desk-refresh").addEventListener("click", function () { loadOverview(); });
+$("meter-refresh").addEventListener("click", function () { loadMeter(); });
+$("meter-symbol").addEventListener("change", function () { loadMeter(); });
+$("signals-refresh").addEventListener("click", function () { loadSignals(); });
+$("props-open").addEventListener("click", function () { setProposalStatus("open"); });
+$("props-all").addEventListener("click", function () { setProposalStatus("all"); });
+$("proposals-refresh").addEventListener("click", function () { loadProposals(); });
+$("proposal-ask").addEventListener("click", function () { askLucina(); });
+$("proposal-new").addEventListener("click", function () { openNewOrderSheet(); });
+$("strategies-refresh").addEventListener("click", function () { loadStrategies(); });
+$("strat-symbol").addEventListener("change", function () { loadBacktests(); });
+$("strat-save").addEventListener("click", function () { saveSelection(); });
+$("watch-add").addEventListener("click", function () { addWatchSymbol(); });
+
+async function boot() {
+  drawGauge();
+  $("meter-disclaimer").textContent = DISCLAIMER;
+  startCountdowns();
+  state.booting = true;
+  selectTab("desk");
+  state.booting = false;
+  startPolling();
+  await loadOverview();
+}
+
+boot();
+</script>
+</body>
+</html>
