@@ -35,7 +35,7 @@ use tokio::net::TcpListener;
 
 use lucina_trading_broker::LiveAuthorization;
 use lucina_trading_core::{CapitalPolicy, RiskEngine};
-use lucina_trading_storage::{Journal, JournalError, WatchlistItem};
+use lucina_trading_storage::{DeskProposal, Journal, JournalError, WatchlistItem};
 
 use crate::commands::{Paths, Rendered};
 use crate::serve;
@@ -633,10 +633,30 @@ fn announce(config: &DeskConfig, desk: &Desk, bound: SocketAddr) {
         "watchlist     {} item(s) · at most {MAX_PLACED_PER_UTC_DAY} orders per UTC day",
         desk.watchlist().len()
     );
+    for proposal in sending_proposals(desk) {
+        println!(
+            "sending       {} · {} · {} — the desk stopped while sending: check open orders",
+            proposal.symbol, proposal.venue, proposal.side
+        );
+    }
     println!(
         "note          no route moves money between accounts; an approval places nothing until \
          the owner confirms with a code"
     );
+}
+
+/// The proposals the desk stopped on with an order in flight, read by the same query
+/// the owner's page uses. They are announced and left alone: no path moves a
+/// `sending` proposal on, so the owner reconciles each one from the open orders
+/// instead of the desk sending it a second time.
+fn sending_proposals(desk: &Desk) -> Vec<DeskProposal> {
+    match proposals::list(desk, Some("sending"), proposals::PROPOSAL_PAGE) {
+        Ok(found) => found,
+        Err(error) => {
+            eprintln!("warn: desk: the sending proposals could not be read: {error}");
+            Vec::new()
+        }
+    }
 }
 
 /// Start of the current UTC day, the boundary the daily cap counts across.

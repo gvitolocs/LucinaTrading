@@ -7,10 +7,12 @@
 //!
 //! An order leaves this process on exactly one path: `confirm`. That path re-checks
 //! expiry, status and the venue, spends a hashed six digit code, takes the
-//! placement mutex so nothing else is being sent, marks the proposal approved
+//! placement mutex so nothing else is being sent, marks the proposal `sending`
 //! before the request goes out, calls the venue once, and journals what came back.
 //! An answer the venue cannot account for is `unknown`, and `unknown` is never
-//! retried: the operator reconciles it from the working orders instead.
+//! retried: the operator reconciles it from the working orders instead. A desk
+//! killed between the write and the answer leaves the proposal `sending`, and no
+//! path moves a `sending` proposal on either.
 
 use std::collections::BTreeMap;
 
@@ -1269,17 +1271,23 @@ pub async fn confirm(
         )));
     }
 
-    // Approved before the request goes out, so a crash between the two leaves a
-    // proposal that says it was approved rather than one that looks unplaced.
-    proposal.status = "approved".to_string();
+    // Built before anything is written down: a request the desk cannot make leaves
+    // the proposal approved with its code intact, not stranded sending.
+    let request = request_from_proposal(&proposal, &order_currency(desk, venue), now)?;
+
+    // Sending is written down before the order goes out, in the same step that spends
+    // the code: a desk killed in between then leaves a proposal that says it was
+    // sending rather than one still marked approved, which the next confirm would hand
+    // back and send a second time.
+    proposal.status = "sending".to_string();
     proposal.updated_at = now;
     proposal.error = None;
-    desk.with_journal(|journal| journal.save_proposal(&proposal))
-        .map_err(DeskError::internal)?;
-    desk.with_journal(|journal| journal.clear_approval(id))
-        .map_err(DeskError::internal)?;
+    desk.with_journal(|journal| {
+        journal.save_proposal(&proposal)?;
+        journal.clear_approval(id)
+    })
+    .map_err(DeskError::internal)?;
 
-    let request = request_from_proposal(&proposal, &order_currency(desk, venue), now)?;
     let outcome = match venue.place(&request).await {
         Ok(status) => ("placed", Some(status), None),
         // A request whose fate cannot be ruled out is never resent: the operator
@@ -1325,7 +1333,9 @@ pub async fn confirm(
 /// Refuse a proposal without sending anything, and spend its code if it had one.
 pub fn reject(desk: &Desk, id: &str, now: DateTime<Utc>) -> Result<DeskProposal, DeskError> {
     let mut proposal = load(desk, id)?;
-    if proposal.status == "placed" || proposal.status == "unknown" {
+    // A proposal that was sending has an order somewhere past this process, so
+    // refusing it is not a refusal: the owner reconciles it from the open orders.
+    if matches!(proposal.status.as_str(), "placed" | "sending" | "unknown") {
         return Err(DeskError::conflict(format!(
             "proposal {id} is {}: the order already left this process",
             proposal.status
@@ -2188,6 +2198,133 @@ operator_id = 4711
         assert_eq!(error.status, 409);
         assert!(error.message.contains("not approved"), "{error}");
         assert_eq!(order_posts(&bitvavo).await, 1, "one proposal, one order");
+    }
+
+    /// The whole path, end to end: the row the desk writes before the send is
+    /// replaced by the venue's answer, so a confirmed order ends `placed` and is
+    /// never left stranded `sending`.
+    #[tokio::test]
+    async fn a_confirmed_order_ends_placed_and_not_sending() {
+        let bitvavo = MockServer::start().await;
+        let t212 = MockServer::start().await;
+        mount_bitvavo(&bitvavo).await;
+        mount_t212(&t212).await;
+
+        let sandbox = Sandbox::new(LIVE_POLICY, true);
+        let desk = sandbox.desk((&bitvavo.uri(), &t212.uri()));
+        seed(&desk, "BTCEUR", &ramp(40));
+
+        let now = Utc::now();
+        let proposal = own_order(&desk, &buy_body(), now).await.expect("proposed");
+        let (_, answer) = approve(&desk, &proposal.id, now).await.expect("approved");
+        let code = answer["code"].as_str().expect("a code").to_string();
+
+        let (placed, order) = confirm(&desk, &proposal.id, &code, now)
+            .await
+            .expect("the right code places the order");
+        assert_eq!(
+            placed.status,
+            "placed",
+            "{}",
+            placed.error.unwrap_or_default()
+        );
+        assert!(order.is_some(), "the venue answered with an order");
+
+        let stored = load(&desk, &proposal.id).expect("the proposal reads");
+        assert_eq!(stored.status, "placed", "the row is not left sending");
+        assert_eq!(stored.order, order, "the venue's order is on the row");
+        assert_eq!(
+            desk.with_journal(|journal| journal.load_approval(&proposal.id))
+                .expect("the journal reads"),
+            None,
+            "the code is spent"
+        );
+        assert_eq!(order_posts(&bitvavo).await, 1, "exactly one order post");
+        assert!(
+            list(&desk, None, 10)
+                .expect("the list reads")
+                .iter()
+                .all(|row| row.status != "sending"),
+            "no proposal is left sending"
+        );
+    }
+
+    /// A desk killed after the send was written down and before the venue answered
+    /// leaves the proposal `sending`. Nothing moves it on: a confirm, an approval and
+    /// a rejection all refuse it, and neither expiry path touches it, so the owner
+    /// reconciles it from the open orders instead of the desk sending a second one.
+    #[tokio::test]
+    async fn a_proposal_left_sending_is_refused_and_never_moved_on() {
+        let bitvavo = MockServer::start().await;
+        let t212 = MockServer::start().await;
+        mount_bitvavo(&bitvavo).await;
+        mount_t212(&t212).await;
+
+        let sandbox = Sandbox::new(LIVE_POLICY, true);
+        let desk = sandbox.desk((&bitvavo.uri(), &t212.uri()));
+        seed(&desk, "BTCEUR", &ramp(40));
+
+        let now = Utc::now();
+        let proposal = own_order(&desk, &buy_body(), now).await.expect("proposed");
+        let (_, answer) = approve(&desk, &proposal.id, now).await.expect("approved");
+        let code = answer["code"].as_str().expect("a code").to_string();
+        let too_late = proposal.expires_at + chrono::Duration::seconds(1);
+
+        // The row a restart finds: sending written down, the code spent, and the
+        // venue's answer never arrived.
+        let mut stranded = proposal.clone();
+        stranded.status = "sending".to_string();
+        stranded.updated_at = now;
+        desk.with_journal(|journal| {
+            journal.save_proposal(&stranded)?;
+            journal.clear_approval(&stranded.id)
+        })
+        .expect("the stranded row writes");
+
+        let confirm_error = confirm(&desk, &stranded.id, &code, too_late)
+            .await
+            .expect_err("a sending proposal is not confirmed again");
+        assert_eq!(confirm_error.status, 409);
+        assert!(confirm_error.message.contains("sending"), "{confirm_error}");
+
+        let approve_error = approve(&desk, &stranded.id, too_late)
+            .await
+            .expect_err("a sending proposal is not approved again");
+        assert_eq!(approve_error.status, 409);
+        assert!(approve_error.message.contains("sending"), "{approve_error}");
+
+        let reject_error =
+            reject(&desk, &stranded.id, too_late).expect_err("a sending proposal is not rejected");
+        assert_eq!(reject_error.status, 409);
+        assert!(
+            reject_error
+                .message
+                .contains("the order already left this process"),
+            "{reject_error}"
+        );
+
+        desk.with_journal(|journal| journal.mark_expired(too_late))
+            .expect("the sweep runs");
+        expire(&desk, &stranded.id).expect("the expiry path runs");
+
+        let unchanged = load(&desk, &stranded.id).expect("the proposal reads");
+        assert_eq!(unchanged.status, "sending", "nothing moved it on");
+        assert_eq!(order_posts(&bitvavo).await, 0, "nothing was sent");
+        assert!(
+            list(&desk, Some("open"), 10)
+                .expect("the list reads")
+                .is_empty(),
+            "a sending proposal is not open"
+        );
+        assert_eq!(
+            list(&desk, Some("sending"), 10)
+                .expect("the list reads")
+                .iter()
+                .filter(|row| row.id == proposal.id)
+                .count(),
+            1,
+            "the startup announce finds the stranded row"
+        );
     }
 
     /// Credentials without the live proof make a paper venue: the proposal stands

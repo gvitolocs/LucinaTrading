@@ -74,22 +74,26 @@ This is the only path that sends an order.
    proposal the risk engine now refuses answers `409` with its reasons. An approval that
    passes mints a six digit code, valid 60 seconds (`CONFIRM_TTL`, `mod.rs:50`), and moves the
    proposal to `approved`. **Nothing is sent here.**
-2. `POST /api/proposals/{id}/confirm` with `{"code": "…"}` spends that code and places the
-   order, exactly once.
+2. `POST /api/proposals/{id}/confirm` with `{"code": "…"}` spends that code, writes the
+   proposal down as `sending`, and only then places the order — exactly once. The venue's
+   answer replaces `sending` with `placed`, `failed` or `unknown`. A desk killed between the
+   two leaves `sending`, which nothing moves on: the owner reconciles it from the open
+   orders, and the desk lists every one of them in its announce lines at startup.
 
 The rules the path holds to:
 
 | Rule | Where |
 | --- | --- |
-| the code is stored only as a salted SHA-256 digest, never plain | `proposals.rs:1181`, `code_hash` at `proposals.rs:1390` |
+| the code is stored only as a salted SHA-256 digest, never plain | `proposals.rs:1181`, `code_hash` at `proposals.rs:1398` |
 | codes and the plugin token are compared in constant time, lengths included | `constant_time_eq`, `mod.rs:165` |
-| the proposal is marked approved *before* the order is sent | `proposals.rs:1274` |
+| the proposal is marked `sending` and its code spent in one journal step *before* the order is sent, so a crash in between cannot leave it `approved` and confirmable a second time | `confirm`, `proposals.rs:1280` |
+| a `sending` proposal is refused by confirm, by approve and by reject, and no expiry path touches it | `reject` at `proposals.rs:1332`, `expire` at `proposals.rs:1355`, `mark_expired` at `journal.rs:1138` |
 | a second confirm sends nothing | `proposals.rs:1211` |
 | a wrong or expired code sends nothing | `proposals.rs:1238`, `proposals.rs:1246` |
-| `place_order` is called once; `OrderStateUnknown` becomes `unknown` and is never retried | `proposals.rs:1287` |
+| `place_order` is called once; `OrderStateUnknown` becomes `unknown` and is never retried | `proposals.rs:1293` |
 | at most 10 placed orders per UTC day, then `409` (`MAX_PLACED_PER_UTC_DAY`) | `proposals.rs:1265` |
 | three wrong codes spend the approval: it is cleared and the proposal goes back to `open` with the error "three wrong codes: approve again" (`MAX_WRONG_CODES`, `WRONG_CODES_SPENT`) | `proposals.rs:1258`, `note_wrong_code` |
-| a confirm that finds the code spent, or never written down, hands the proposal back to `open` with "the confirm code expired: approve again" instead of stranding it approved (`CODE_GONE`) | `proposals.rs:1238`, `reopen` at `proposals.rs:1370` |
+| a confirm that finds the code spent, or never written down, hands the proposal back to `open` with "the confirm code expired: approve again" instead of stranding it approved (`CODE_GONE`) | `proposals.rs:1238`, `reopen` at `proposals.rs:1378` |
 | `approve` also accepts a proposal already `approved` whose code is spent or missing, and replaces that row rather than issuing a second live code — one `approvals` row per proposal id | `approve` at `proposals.rs:1088` |
 
 ## How live is switched on

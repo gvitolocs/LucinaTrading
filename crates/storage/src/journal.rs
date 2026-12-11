@@ -290,7 +290,10 @@ pub struct DeskProposal {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
-    /// `open`, `approved`, `placed`, `rejected`, `expired`, `failed` or `unknown`.
+    /// `open`, `approved`, `sending`, `placed`, `rejected`, `expired`, `failed` or
+    /// `unknown`. `sending` is the order in flight: it is written before the send and
+    /// the answer replaces it, so a desk killed in between leaves it here. Nothing
+    /// moves a `sending` proposal on — the owner reconciles it from the open orders.
     pub status: String,
     pub symbol: String,
     pub venue: String,
