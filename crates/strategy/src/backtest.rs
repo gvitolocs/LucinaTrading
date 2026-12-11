@@ -22,6 +22,8 @@ use lucina_trading_core::{
 };
 use serde::{Deserialize, Serialize};
 
+pub mod edge;
+
 use crate::bnf::{Action, BnfStrategy, Holding, Signal};
 
 /// Trading days per year used to annualise the Sharpe ratio of a daily series.
