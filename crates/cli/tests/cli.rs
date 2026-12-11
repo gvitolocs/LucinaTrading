@@ -123,7 +123,7 @@ fn help_lists_the_phase_one_surface_and_no_live_command() {
 #[test]
 fn every_subcommand_documents_its_flags() {
     let dir = tempfile::TempDir::new().unwrap();
-    let cases: [(&str, &[&str]); 9] = [
+    let cases: [(&str, &[&str]); 10] = [
         ("status", &["--policy", "--mybook", "--journal"]),
         ("ingest-csv", &["--symbol", "--input", "--mybook"]),
         ("report", &["--policy", "--mybook", "--journal"]),
@@ -135,6 +135,7 @@ fn every_subcommand_documents_its_flags() {
             "ingest-bitvavo",
             &["--market", "--symbol", "--days", "--base-url", "--mybook"],
         ),
+        ("mybook-repair", &["--symbol", "--mybook", "--apply"]),
         (
             "backtest",
             &[
@@ -2499,4 +2500,208 @@ fn serve_refuses_a_public_bind_a_live_policy_and_an_unusable_interval() {
     let (_, err, ok) = stdout(dir.path(), &["serve"]);
     assert!(!ok, "serve needs a policy");
     assert!(err.contains("--policy"), "{err}");
+}
+
+// ---------------------------------------------------------------------------
+// MyBook daily dedupe and repair
+// ---------------------------------------------------------------------------
+
+/// A valid daily bar for `symbol` on `date` at `hour`:00 UTC.
+fn daily_bar(
+    symbol: &str,
+    date: chrono::NaiveDate,
+    hour: u32,
+    close: f64,
+) -> lucina_trading_core::Bar {
+    let timestamp = date.and_hms_opt(hour, 0, 0).unwrap().and_utc();
+    lucina_trading_core::Bar::new(
+        symbol,
+        timestamp,
+        close - 0.1,
+        close + 0.5,
+        close - 0.5,
+        close,
+        10_000.0,
+        Some("EUR"),
+    )
+}
+
+#[test]
+fn ingest_csv_reports_the_duplicates_it_collapsed() {
+    // Seed the archive the way two feeds collide: one calendar day carrying both
+    // an 08:00 bar and a 00:00 bar, which `upsert_bars` happily keeps apart.
+    let day = chrono::NaiveDate::from_ymd_opt(2025, 3, 5).unwrap();
+    let seeded = vec![
+        daily_bar("VWCEd_EQ", day, 8, 200.0),
+        daily_bar("VWCEd_EQ", day, 0, 200.0),
+    ];
+
+    // Human run on a freshly seeded duplicate.
+    let dir = tempfile::TempDir::new().unwrap();
+    let mybook = dir.path().join("mybook");
+    std::fs::create_dir_all(&mybook).unwrap();
+    let mybook_arg = mybook.to_string_lossy().into_owned();
+    lucina_trading_storage::MyBook::new(&mybook)
+        .upsert_bars("VWCEd_EQ", &seeded)
+        .unwrap();
+    let csv = write(
+        dir.path(),
+        "vwce.csv",
+        "date,open,high,low,close,volume\n2025-03-05,199.9,200.5,199.5,200.0,10000\n",
+    );
+    let (out, err, ok) = stdout(
+        dir.path(),
+        &[
+            "ingest-csv",
+            "--symbol",
+            "VWCEd_EQ",
+            "--input",
+            &csv,
+            "--currency",
+            "EUR",
+            "--mybook",
+            &mybook_arg,
+        ],
+    );
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("0 new bars, 1 updated, 1 collapsed, 1 now stored"),
+        "{out}"
+    );
+
+    // JSON run on its own freshly seeded duplicate, so the collapse is counted
+    // again rather than reporting the archive the human run already repaired.
+    let dir2 = tempfile::TempDir::new().unwrap();
+    let mybook2 = dir2.path().join("mybook");
+    std::fs::create_dir_all(&mybook2).unwrap();
+    let mybook2_arg = mybook2.to_string_lossy().into_owned();
+    lucina_trading_storage::MyBook::new(&mybook2)
+        .upsert_bars("VWCEd_EQ", &seeded)
+        .unwrap();
+    let (json_out, err, ok) = stdout(
+        dir2.path(),
+        &[
+            "--json",
+            "ingest-csv",
+            "--symbol",
+            "VWCEd_EQ",
+            "--input",
+            &csv,
+            "--currency",
+            "EUR",
+            "--mybook",
+            &mybook2_arg,
+        ],
+    );
+    assert!(ok, "{err}");
+    let report: serde_json::Value = serde_json::from_str(&json_out)
+        .unwrap_or_else(|error| panic!("--json must parse ({error}): {json_out}"));
+    assert_eq!(report["command"], "ingest-csv");
+    assert_eq!(report["bars_added"], 0);
+    assert_eq!(report["bars_updated"], 1);
+    assert_eq!(report["bars_collapsed"], 1);
+    assert_eq!(report["bars_now_stored"], 1);
+
+    // One bar per day remains: the incoming 08:00 bar replaced the stored day.
+    let bars = lucina_trading_storage::MyBook::new(&mybook2)
+        .load_bars("VWCEd_EQ")
+        .unwrap();
+    assert_eq!(bars.len(), 1);
+    assert_eq!(bars[0].timestamp.format("%H:%M:%S").to_string(), "08:00:00");
+}
+
+#[test]
+fn mybook_repair_reports_then_fixes_same_date_duplicates() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mybook = dir.path().join("mybook");
+    std::fs::create_dir_all(&mybook).unwrap();
+    let mybook_arg = mybook.to_string_lossy().into_owned();
+
+    // Twenty calendar days, each carrying an 08:00 bar and a 00:00 bar: forty
+    // stored bars over twenty dates, exactly the defect the repair must undo.
+    let base = chrono::NaiveDate::from_ymd_opt(2025, 3, 1).unwrap();
+    let mut seeded = Vec::new();
+    for index in 0..20 {
+        let day = base + chrono::Duration::days(index);
+        seeded.push(daily_bar("VWCEd_EQ", day, 8, 200.0));
+        seeded.push(daily_bar("VWCEd_EQ", day, 0, 200.0));
+    }
+    let book = lucina_trading_storage::MyBook::new(&mybook);
+    book.upsert_bars("VWCEd_EQ", &seeded).unwrap();
+    assert_eq!(book.bar_count("VWCEd_EQ").unwrap(), 40);
+
+    // A dry run counts what it would collapse and writes nothing.
+    let (out, err, ok) = stdout(
+        dir.path(),
+        &[
+            "mybook-repair",
+            "--symbol",
+            "VWCEd_EQ",
+            "--mybook",
+            &mybook_arg,
+        ],
+    );
+    assert!(ok, "{err}");
+    assert!(out.contains("dry run, nothing written"), "{out}");
+    assert!(out.contains("40 before, 20 after"), "{out}");
+    assert!(out.contains("20 dates carried more than one bar"), "{out}");
+    assert_eq!(
+        lucina_trading_storage::MyBook::new(&mybook)
+            .bar_count("VWCEd_EQ")
+            .unwrap(),
+        40,
+        "a dry run must not rewrite the archive"
+    );
+
+    let (json_out, err, ok) = stdout(
+        dir.path(),
+        &[
+            "--json",
+            "mybook-repair",
+            "--symbol",
+            "VWCEd_EQ",
+            "--mybook",
+            &mybook_arg,
+        ],
+    );
+    assert!(ok, "{err}");
+    let report: serde_json::Value = serde_json::from_str(&json_out)
+        .unwrap_or_else(|error| panic!("--json must parse ({error}): {json_out}"));
+    assert_eq!(report["command"], "mybook-repair");
+    assert_eq!(report["mode"], "dry run");
+    assert_eq!(report["bars_before"], 40);
+    assert_eq!(report["bars_after"], 20);
+    assert_eq!(report["dates_collapsed"], 20);
+    assert_eq!(
+        report["sample"].as_array().map(Vec::len).unwrap_or(0),
+        10,
+        "the sample caps at ten examples"
+    );
+    assert_eq!(report["first_date"], "2025-03-01");
+    assert_eq!(report["last_date"], "2025-03-20");
+
+    // Applying collapses each day to its midnight bar and rewrites the archive.
+    let (out, err, ok) = stdout(
+        dir.path(),
+        &[
+            "mybook-repair",
+            "--symbol",
+            "VWCEd_EQ",
+            "--mybook",
+            &mybook_arg,
+            "--apply",
+        ],
+    );
+    assert!(ok, "{err}");
+    assert!(out.contains("apply, archive rewritten"), "{out}");
+
+    let bars = lucina_trading_storage::MyBook::new(&mybook)
+        .load_bars("VWCEd_EQ")
+        .unwrap();
+    assert_eq!(bars.len(), 20);
+    assert!(
+        bars.iter()
+            .all(|bar| bar.timestamp.format("%H:%M:%S").to_string() == "00:00:00"),
+        "each day keeps its midnight bar"
+    );
 }
