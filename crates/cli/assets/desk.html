@@ -54,7 +54,7 @@
       --band-2: #ff9f0a;
       --band-3: #636366;
       --band-4: #30d158;
-      --band-5: #28a745;
+      --band-5: #248a3d;
       --shadow: none;
     }
   }
@@ -1593,7 +1593,7 @@ function holdingLine(holding) {
   if (!check) return line;
   const action = asText(check.action);
   line.appendChild(document.createTextNode(" · hold-check "));
-  line.appendChild(el("span", action === "exit" || action === "stop" ? "neg" : action === "enter" ? "pos" : "muted", prettyToken(action)));
+  line.appendChild(el("span", ["exit", "stop", "stop-loss", "reversion", "max-holding"].includes(action) ? "neg" : action === "enter" ? "pos" : "muted", prettyToken(action)));
   const rationale = asText(check.rationale);
   if (rationale) line.appendChild(el("div", "muted", rationale));
   const stop = pick(check, ["stop"]);
@@ -1940,7 +1940,7 @@ function openApproveSheet(proposal, code, deadline) {
 
 function showOutcome(outcome, proposal, result) {
   clear(outcome);
-  const status = asText(result.status) || "unknown";
+  const status = asText(pick(result, ["status"]) || pick(result && result.proposal, ["status"])) || "unknown";
   const stopped = status === "sending";
   const kind = status === "placed" || status === "failed" || stopped ? status : "unknown";
   const box = el("div", "outcome " + kind);
