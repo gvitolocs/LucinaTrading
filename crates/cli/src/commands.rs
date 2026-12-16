@@ -1599,6 +1599,10 @@ pub fn strategies(run: &StrategiesRun) -> Result<Rendered> {
     };
     let from = run.from.as_deref();
     let to = run.to.as_deref();
+    // Both ends are checked whether or not a symbol was given, so a typo is rejected rather
+    // than quietly ignored by the listing-only path.
+    window_day(from, "from")?;
+    window_day(to, "to")?;
     let bars = match &run.symbol {
         Some(symbol) => Some(windowed_bars(symbol, &run.paths, from, to)?),
         None => None,
@@ -1673,8 +1677,9 @@ pub fn strategies(run: &StrategiesRun) -> Result<Rendered> {
                 }));
             }
             out.line(format!(
-                "benchmark      buy-and-hold over the same bars returns {:+.1}%",
-                buy_and_hold(bars) * 100.0
+                "{:<20} buy-and-hold over the same bars returns {:+.1}%",
+                "benchmark",
+                benchmark.expect("the bars were read, so there is a benchmark") * 100.0
             ));
         }
         _ => {

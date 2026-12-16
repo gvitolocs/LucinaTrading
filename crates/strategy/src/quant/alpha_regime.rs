@@ -8,7 +8,8 @@
 //!
 //! Every stance is replayed the way [`crate::registry::BnfRules`] replays one: the bar a
 //! close forms is filled at the next bar's open, and the position is carried forward bar by
-//! bar. Only Ilmanen's rule sizes its entry, so the other two trade the whole capital.
+//! bar. Grinold's composite and Ilmanen's regime both size their entry, so only Lopez de
+//! Prado's barrier rule trades the whole capital.
 
 use lucina_trading_core::Bar;
 
@@ -164,10 +165,11 @@ fn standardised_factors(raw: &[Vec<Option<f64>>]) -> Vec<Vec<Option<f64>>> {
 }
 
 /// Grinold's information coefficient: the correlation between a factor's standardised score
-/// and the return the market went on to make over the next five bars, measured over the
-/// window of pairs that ends five bars before the bar being scored. Every pair it reads is
-/// therefore in the past, and a factor with no measured skill reports `None` rather than a
-/// correlation it cannot support.
+/// and the return the market went on to make over the next five bars. The window of pairs ends
+/// five bars before the bar being scored, so the score leg runs up to `end - 5` while the
+/// forward-return leg runs up to `end` itself — five bars back from it, which is still the
+/// past. Every pair is therefore measured, and a factor with no measured skill reports `None`
+/// rather than a correlation it cannot support.
 fn information_coefficient(signal: &[Option<f64>], prices: &[f64], end: usize) -> Option<f64> {
     let last = end.checked_sub(GRINOLD_IC_HORIZON)?;
     let first = last.checked_sub(GRINOLD_IC_WINDOW - 1)?;
@@ -734,11 +736,11 @@ impl Strategy for IlmanenRegime {
                     held.mark(bar.close, bar.high);
                     let trailing = stops[index].unwrap_or(f64::INFINITY) * ILMANEN_TREND_STOP_ATR;
                     let stopped = bar.close <= held.peak_close - trailing;
-                    let ended = if riding {
-                        stopped
-                    } else {
-                        stopped || reverted || bar.close <= held.price * ILMANEN_RANGE_STOP
-                    };
+                    // A stressed market is stood aside from entirely: a trend position does
+                    // not ride through a deleveraging regime, and neither does a range one.
+                    let stressed = book == Regime::Stressed;
+                    let gave_back = reverted || bar.close <= held.price * ILMANEN_RANGE_STOP;
+                    let ended = stopped || stressed || (!riding && gave_back);
                     if ended {
                         Signal::Exit
                     } else {

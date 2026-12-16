@@ -44,7 +44,8 @@ impl Position {
         self.peak_high = self.peak_high.max(high);
     }
 
-    /// Bars held, counting the entry bar as the first.
+    /// Bars elapsed since the entry, `index - opened_at`: the entry bar itself reads zero and
+    /// every bar after it adds one.
     pub fn held(&self, index: usize) -> usize {
         index.saturating_sub(self.opened_at)
     }
@@ -363,13 +364,15 @@ fn skewness(values: &[f64]) -> f64 {
     }
 }
 
-/// Where `values[end]` sits inside the `window` values ending at `end`, as the share of
-/// them that are not above it. Ties count as below, so a market that never moved reads 1.
+/// Where `values[end]` sits inside the `window` values ending at `end`: the share of them it
+/// is strictly below, with ties counted half. A market that never moved therefore reads 0.5
+/// rather than 1, so a calm flat series is never mistaken for an extreme one.
 pub fn percentile_rank(values: &[f64], end: usize, window: usize) -> Option<f64> {
     let slice = win(values, end, window)?;
     let current = values[end];
-    let below = slice.iter().filter(|other| **other <= current).count();
-    Some(below as f64 / slice.len() as f64)
+    let below = slice.iter().filter(|other| **other < current).count();
+    let equal = slice.iter().filter(|other| **other == current).count();
+    Some((below as f64 + 0.5 * equal as f64) / slice.len() as f64)
 }
 
 /// [`percentile_rank`] over a series with bars it could not measure.
@@ -385,18 +388,21 @@ pub fn percentile_rank_opt(values: &[Option<f64>], end: usize, window: usize) ->
     let slice = win(values, end, window)?;
     let mut measured = 0usize;
     let mut below = 0usize;
+    let mut equal = 0usize;
     for value in slice.iter().flatten().copied() {
         if value.is_finite() {
             measured += 1;
-            if value <= current {
+            if value < current {
                 below += 1;
+            } else if value == current {
+                equal += 1;
             }
         }
     }
     if measured < (window / 2).max(2) {
         return None;
     }
-    Some(below as f64 / measured as f64)
+    Some((below as f64 + 0.5 * equal as f64) / measured as f64)
 }
 
 /// Kaufman's efficiency ratio: how much of the path travelled is net displacement.
@@ -474,5 +480,153 @@ pub fn unit_fraction(value: f64) -> f64 {
         value.clamp(0.0, 1.0)
     } else {
         0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{TimeZone, Utc};
+
+    const EPS: f64 = 1e-9;
+
+    fn bar(open: f64, high: f64, low: f64, close: f64) -> Bar {
+        Bar::new(
+            "TEST",
+            Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap(),
+            open,
+            high,
+            low,
+            close,
+            10.0,
+            None::<String>,
+        )
+    }
+
+    fn assert_close(actual: f64, expected: f64, label: &str) {
+        assert!(
+            (actual - expected).abs() < EPS * expected.abs().max(1.0),
+            "{label}: expected {expected}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn parkinson_vol_reads_the_range_and_nothing_else() {
+        // Every bar trades 100 to 110, so the window is twenty copies of one range.
+        let wide: Vec<Bar> = (0..20).map(|_| bar(100.0, 110.0, 100.0, 105.0)).collect();
+        let vol = parkinson_vol(&wide, 20);
+        assert_eq!(vol[0], 0.0, "the window is not filled at bar 0");
+        assert_close(
+            vol[19],
+            (110.0_f64 / 100.0).ln() / (2.0 * 2.0_f64.ln().sqrt()),
+            "ln(high/low) over 4 ln 2 per bar",
+        );
+
+        // A bar that never traded a range says nothing, and a window of them says nothing.
+        let flat: Vec<Bar> = (0..20).map(|_| bar(100.0, 100.0, 100.0, 100.0)).collect();
+        assert_eq!(
+            parkinson_vol(&flat, 20)[19],
+            0.0,
+            "a market with no range has no range volatility"
+        );
+
+        // A price that is not positive is not a measurement at all.
+        let zeroed: Vec<Bar> = (0..20).map(|_| bar(0.0, 0.0, 0.0, 0.0)).collect();
+        assert_eq!(parkinson_vol(&zeroed, 20)[19], 0.0);
+    }
+
+    #[test]
+    fn garch_variance_settles_on_the_variance_it_is_anchored_to() {
+        // Returns that alternate by a fixed amount have a known unconditional variance, and
+        // the anchored recursion is built to settle on exactly that.
+        let returns: Vec<f64> = (0..400)
+            .map(|index| if index % 2 == 0 { 0.02 } else { -0.02 })
+            .collect();
+        let garch = garch_variance(&returns, 20, 100, 0.05, 0.90, 0.05);
+        let settled = mean(&garch[300..]);
+        let unconditional = variance(&returns);
+        assert!(settled.is_finite() && settled > 0.0, "{settled}");
+        assert!(
+            (settled - unconditional).abs() < unconditional * 0.01,
+            "the recursion settled on {settled}, anchored to {unconditional}"
+        );
+        assert!(
+            variance(&garch[300..]).sqrt() < unconditional * 1e-6,
+            "a settled recursion should stop moving: {}",
+            variance(&garch[300..])
+        );
+    }
+
+    #[test]
+    fn ols_slope_recovers_a_line_and_reads_a_reverting_path() {
+        // y = 3 - 0.5x exactly: the fit must give back both numbers.
+        let x: Vec<f64> = (0..20).map(|index| index as f64).collect();
+        let y: Vec<f64> = x.iter().map(|value| 3.0 - 0.5 * value).collect();
+        let (slope, intercept) = ols_slope(&y, &x).expect("a line fits a line");
+        assert_close(slope, -0.5, "the drift");
+        assert_close(intercept, 3.0, "the level");
+
+        // A path that decays toward its level falls, and the fit flattens as it settles.
+        let path: Vec<f64> = (0..40)
+            .map(|index| 100.0 + 20.0 * 0.85_f64.powi(index as i32))
+            .collect();
+        let time: Vec<f64> = (0..40).map(|index| index as f64).collect();
+        let (whole, _) = ols_slope(&path, &time).expect("a path fits a line");
+        assert!(whole < 0.0, "a path decaying to its level falls: {whole}");
+        assert!(
+            whole.abs() < 2.0,
+            "the decay is over quickly, so the fit is shallow: {whole}"
+        );
+        let windows = rolling_ols_slopes(&path, &time, 20);
+        let measured: Vec<f64> = windows.iter().filter_map(|value| *value).collect();
+        let first = measured.first().copied().expect("a filled window");
+        let last = measured.last().copied().expect("a filled window");
+        assert!(
+            last.abs() < first.abs(),
+            "the fit flattens as the path settles: {first} then {last}"
+        );
+
+        // Degenerate input is answered rather than fitted.
+        let flat_x = vec![2.0; 20];
+        assert!(
+            ols_slope(&y, &flat_x).is_none(),
+            "no spread in x means no fit"
+        );
+        assert!(
+            ols_slope(&[1.0], &[1.0]).is_none(),
+            "one point is not a fit"
+        );
+        assert!(ols_slope(&[], &[]).is_none(), "nothing to fit");
+        assert!(
+            ols_slope(&y, &[0.0; 19]).is_none(),
+            "the lengths must agree"
+        );
+    }
+
+    #[test]
+    fn a_flat_series_reads_half_rather_than_top_of_its_own_history() {
+        let flat = vec![0.01_f64; 120];
+        let ranked = percentile_rank(&flat, 119, 120);
+        assert_close(ranked.expect("a filled window"), 0.5, "a constant series");
+
+        let optional: Vec<Option<f64>> = vec![Some(0.01); 120];
+        let ranked = percentile_rank_opt(&optional, 119, 120);
+        assert_close(ranked.expect("a filled window"), 0.5, "a constant series");
+
+        // The window has to be mostly measured before a rank is reported at all.
+        let thin: Vec<Option<f64>> = (0..120)
+            .map(|index| if index < 100 { None } else { Some(0.01) })
+            .collect();
+        assert!(percentile_rank_opt(&thin, 119, 120).is_none());
+        assert!(percentile_rank_opt(&optional, 1, 120).is_none());
+
+        // A series that rises through its window ranks just under the top: the mid-rank never
+        // claims a bar is above every other when one of them is itself.
+        let rising: Vec<Option<f64>> = (0..120).map(|index| Some(index as f64)).collect();
+        assert_close(
+            percentile_rank_opt(&rising, 119, 120).expect("a filled window"),
+            119.5 / 120.0,
+            "the highest bar sits above 119 of 120 and ties with itself",
+        );
     }
 }
