@@ -26,6 +26,7 @@ use lucina_trading_core::{
     RejectionReason, RiskDecision, RiskEngine, Side, TimeValidity, TradeCandidate,
 };
 use lucina_trading_storage::{Journal, JournalHealth, MyBook, MyBookHealth, MARKET_DATA_SUBDIR};
+use lucina_trading_strategy::backtest::buy_and_hold;
 use lucina_trading_strategy::backtest::edge::EdgeConfig;
 // `meter::read` and `registry::backtest` are aliased because this module already owns
 // functions named after the subcommands that call them.
@@ -1407,6 +1408,46 @@ fn archived_bars(symbol: &str, paths: &Paths) -> Result<Vec<Bar>> {
     Ok(bars)
 }
 
+/// One end of the window the operator asked for. `None` leaves the archive's own bound in
+/// place; anything else has to be a `YYYY-MM-DD` day, because a silent misreading of a date
+/// would quietly backtest the wrong history.
+fn window_day(value: Option<&str>, label: &str) -> Result<Option<NaiveDate>> {
+    match value {
+        None => Ok(None),
+        Some(text) => NaiveDate::parse_from_str(text, "%Y-%m-%d")
+            .map(Some)
+            .map_err(|_| anyhow!("--{label} wants a day as YYYY-MM-DD, got `{text}`")),
+    }
+}
+
+/// The archived bars that fall inside the inclusive UTC day window the operator asked for.
+fn windowed_bars(
+    symbol: &str,
+    paths: &Paths,
+    from: Option<&str>,
+    to: Option<&str>,
+) -> Result<Vec<Bar>> {
+    let from = window_day(from, "from")?;
+    let to = window_day(to, "to")?;
+    let archive = archived_bars(symbol, paths)?;
+    let bars: Vec<Bar> = archive
+        .iter()
+        .filter(|bar| {
+            let day = bar.timestamp.date_naive();
+            from.is_none_or(|start| day >= start) && to.is_none_or(|end| day <= end)
+        })
+        .cloned()
+        .collect();
+    if bars.is_empty() {
+        let start = from.map_or_else(|| "the archive's start".to_string(), |day| day.to_string());
+        let end = to.map_or_else(|| "the archive's end".to_string(), |day| day.to_string());
+        return Err(anyhow!(
+            "no archived bars for {symbol} between {start} and {end}"
+        ));
+    }
+    Ok(bars)
+}
+
 /// The score drawn on a scale, so the number has a shape next to the words.
 fn gauge_bar(score: f64) -> String {
     const CELLS: usize = 21;
@@ -1444,6 +1485,10 @@ pub struct MeterRun {
 #[derive(Debug, Clone)]
 pub struct StrategiesRun {
     pub symbol: Option<String>,
+    /// Inclusive UTC day window the bars are read from, `YYYY-MM-DD`. `None` on either end
+    /// leaves the archive's own bound in place.
+    pub from: Option<String>,
+    pub to: Option<String>,
     pub fee_bps: f64,
     pub slippage_bps: f64,
     pub paths: Paths,
@@ -1552,10 +1597,13 @@ pub fn strategies(run: &StrategiesRun) -> Result<Rendered> {
         fee_bps: run.fee_bps,
         slippage_bps: run.slippage_bps,
     };
+    let from = run.from.as_deref();
+    let to = run.to.as_deref();
     let bars = match &run.symbol {
-        Some(symbol) => Some(archived_bars(symbol, &run.paths)?),
+        Some(symbol) => Some(windowed_bars(symbol, &run.paths, from, to)?),
         None => None,
     };
+    let benchmark = bars.as_deref().map(buy_and_hold);
     let mut rows = Vec::new();
     let mut out = Rendered::new(
         "strategies",
@@ -1563,21 +1611,30 @@ pub fn strategies(run: &StrategiesRun) -> Result<Rendered> {
             "symbol": run.symbol,
             "count": library.len(),
             "ids": library.ids(),
+            "from": from,
+            "to": to,
             "bars_available": bars.as_ref().map(Vec::len),
+            "benchmark_return": benchmark,
             "costs": costs_json(run.fee_bps, run.slippage_bps),
         }),
     );
     match (&bars, &run.symbol) {
         (Some(bars), Some(symbol)) => {
+            let span = match (from, to) {
+                (Some(start), Some(end)) => format!(" between {start} and {end}"),
+                (Some(start), None) => format!(" from {start}"),
+                (None, Some(end)) => format!(" up to {end}"),
+                (None, None) => String::new(),
+            };
             out.line(format!(
-                "{symbol}: {} rules over {} bars, fee {:.1} bps, slippage {:.1} bps",
+                "{symbol}: {} rules over {} bars{span}, fee {:.1} bps, slippage {:.1} bps",
                 library.len(),
                 bars.len(),
                 run.fee_bps,
                 run.slippage_bps,
             ));
             out.line(format!(
-                "{:<14} {:>9} {:>9} {:>7} {:>7} {:>8}  {}",
+                "{:<20} {:>9} {:>9} {:>7} {:>7} {:>8}  {}",
                 "rule", "return", "maxDD", "Sharpe", "trades", "now", "edge"
             ));
             for strategy in library.strategies() {
@@ -1590,7 +1647,7 @@ pub fn strategies(run: &StrategiesRun) -> Result<Rendered> {
                         .unwrap_or_else(|| "not judged".to_string()),
                 };
                 out.line(format!(
-                    "{:<14} {:>8.1}% {:>8.1}% {:>7.2} {:>7} {:>8}  {}",
+                    "{:<20} {:>8.1}% {:>8.1}% {:>7.2} {:>7} {:>8}  {}",
                     strategy.id(),
                     result.total_return * 100.0,
                     result.max_drawdown * 100.0,
@@ -1615,6 +1672,10 @@ pub fn strategies(run: &StrategiesRun) -> Result<Rendered> {
                     "edge_unavailable": result.edge_unavailable,
                 }));
             }
+            out.line(format!(
+                "benchmark      buy-and-hold over the same bars returns {:+.1}%",
+                buy_and_hold(bars) * 100.0
+            ));
         }
         _ => {
             out.line(format!(
@@ -1623,7 +1684,7 @@ pub fn strategies(run: &StrategiesRun) -> Result<Rendered> {
             ));
             for strategy in library.strategies() {
                 out.line(format!(
-                    "{:<14} {} — {}",
+                    "{:<20} {} — {}",
                     strategy.id(),
                     strategy.name(),
                     strategy.description()

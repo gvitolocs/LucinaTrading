@@ -2,20 +2,21 @@
 //!
 //! A rule here is a pure function from a bar prefix to a *stance* on every bar: enter,
 //! hold, or stay out. Nothing in this module places an order, sizes a live position or
-//! talks to a venue. It exists so the meter can ask six independent rules what they
+//! talks to a venue. It exists so the meter can ask sixteen independent rules what they
 //! think of a market, and so `lucina-trading strategies` can show what each one would
 //! have done with the archived bars, priced with the operator's own friction.
 //!
 //! Stances are per-bar and look only backwards, so the same prefix always yields the
 //! same answer; the tests assert that directly rather than trusting the code shape.
-//! The stateful rules (BNF, Connors, Donchian) carry their position forward bar by bar,
-//! which is how they are actually traded: a rule that is long says hold, not re-enter.
+//! The stateful rules carry their position forward bar by bar, which is how they are
+//! actually traded: a rule that is long says hold, not re-enter.
 //!
 //! The tester is deliberately simpler than [`crate::backtest`], which is the audited
-//! engine the pipeline journals and is left untouched. This one models a single
-//! all-in/all-out long position: a stance formed at bar `t`'s close is filled at bar
-//! `t + 1`'s open, with slippage moving the fill against the trade and a venue fee
-//! charged on both sides. Short and levered books are out of scope by design.
+//! engine the pipeline journals and is left untouched. This one models a single long
+//! position: a stance formed at bar `t`'s close is filled at bar `t + 1`'s open, with
+//! slippage moving the fill against the trade and a venue fee charged on both sides. A
+//! rule that sizes its entry commits the fraction it asked for and no more; short and
+//! levered books are out of scope by design.
 
 use lucina_trading_core::Bar;
 use serde::Serialize;
@@ -24,6 +25,10 @@ use crate::backtest::edge::{check_returns, EdgeConfig, EdgeReport};
 use crate::backtest::{max_drawdown, periods_per_year_of, sharpe_ratio_annualised};
 use crate::bnf::{Action, BnfProfile, BnfStrategy, Holding};
 use crate::indicators::{closes, donchian, ema, macd, rsi, sma};
+use crate::quant::{
+    BouchaudOrderFlow, CarverVolTrend, ChanOuReversion, ElderTripleScreen, GrinoldIcAlpha,
+    IlmanenRegime, LopezCusumBarrier, TalebConvexTail, ThorpKellyMomentum, TsayGarchVol,
+};
 
 /// Fast average of the trend-following cross.
 pub const SMA_CROSS_FAST: usize = 50;
@@ -96,6 +101,14 @@ pub trait Strategy {
     /// The stance on the most recent bar, which is what the meter quotes.
     fn signal(&self, bars: &[Bar]) -> Signal {
         self.signals(bars).last().copied().unwrap_or(Signal::Hold)
+    }
+    /// Optional per-bar target capital fraction in `[0.0, 1.0]` used when entering a
+    /// position (e.g. volatility targeting, fractional Kelly, or 2% risk budgeting).
+    /// `None` means full-capital entry (`1.0`), preserving existing rule behavior.
+    /// Must be strictly causal (`bars[..=index]` only).
+    fn target_fractions(&self, bars: &[Bar]) -> Option<Vec<f64>> {
+        let _ = bars;
+        None
     }
 }
 
@@ -471,6 +484,16 @@ impl Registry {
                 Box::new(Rsi2Reversion::default()),
                 Box::new(DonchianBreakout::default()),
                 Box::new(MacdTrend::default()),
+                Box::new(CarverVolTrend),
+                Box::new(ChanOuReversion),
+                Box::new(TsayGarchVol),
+                Box::new(ThorpKellyMomentum),
+                Box::new(BouchaudOrderFlow),
+                Box::new(GrinoldIcAlpha),
+                Box::new(LopezCusumBarrier),
+                Box::new(IlmanenRegime),
+                Box::new(ElderTripleScreen),
+                Box::new(TalebConvexTail),
             ],
         }
     }
@@ -582,11 +605,26 @@ pub struct RuleBacktest {
     pub edge_unavailable: Option<String>,
 }
 
+/// The capital fraction the tester deploys on a bar: the rule's own number when it reported
+/// one for that bar, and the whole book when it did not.
+fn fraction_of(fractions: Option<&Vec<f64>>, index: usize) -> f64 {
+    fractions
+        .and_then(|values| values.get(index))
+        .filter(|value| value.is_finite())
+        .map(|value| value.clamp(0.0, 1.0))
+        .unwrap_or(1.0)
+}
+
 /// Play a rule over `bars` with one all-in/all-out long position.
 ///
 /// A stance formed at bar `t`'s close is filled at bar `t + 1`'s open, so the curve never
 /// contains a profit the rule could not have had. Annualisation, drawdown and the edge
 /// check use the cadence the bars themselves show.
+///
+/// A rule that sizes its entry deploys the fraction it asked for on the bar that formed the
+/// stance, not the bar that fills it, so the capital committed is the capital the rule had
+/// read at the time. Every rule that does not size anything deploys the whole book, which
+/// is what this tester has always done.
 pub fn backtest(
     strategy: &dyn Strategy,
     bars: &[Bar],
@@ -594,6 +632,7 @@ pub fn backtest(
     costs: &RuleCosts,
 ) -> RuleBacktest {
     let signals = strategy.signals(bars);
+    let fractions = strategy.target_fractions(bars);
     let fee = costs.fee_bps / 10_000.0;
     let slip = costs.slippage_bps / 10_000.0;
     let mut cash = starting_capital;
@@ -601,11 +640,13 @@ pub fn backtest(
     let mut trades = 0usize;
     let mut equity = Vec::with_capacity(bars.len());
     let mut pending: Option<Signal> = None;
+    let mut pending_fraction = 1.0;
     for (index, bar) in bars.iter().enumerate() {
         match pending.take() {
             Some(Signal::Enter) if units == 0.0 && bar.open > 0.0 => {
                 let price = bar.open * (1.0 + slip);
-                let next = cash / (price * (1.0 + fee));
+                let deploy = cash * pending_fraction;
+                let next = deploy / (price * (1.0 + fee));
                 if next.is_finite() && next > 0.0 {
                     let cost = next * price;
                     cash -= cost + cost * fee;
@@ -626,6 +667,10 @@ pub fn backtest(
         pending = match signals.get(index).copied() {
             Some(signal) if signal != Signal::Hold => Some(signal),
             _ => None,
+        };
+        pending_fraction = match pending {
+            Some(Signal::Enter) | Some(Signal::Exit) => fraction_of(fractions.as_ref(), index),
+            _ => 1.0,
         };
     }
     let periods_per_year = periods_per_year_of(bars);
@@ -795,7 +840,7 @@ mod tests {
     // -- the registry itself ---------------------------------------------------
 
     #[test]
-    fn the_registry_offers_the_six_documented_rules() {
+    fn the_registry_offers_the_sixteen_documented_rules() {
         let registry = Registry::builtin();
         assert_eq!(
             registry.ids(),
@@ -806,9 +851,19 @@ mod tests {
                 "rsi2-reversion",
                 "donchian",
                 "macd-trend",
+                "carver-vol-trend",
+                "chan-ou-reversion",
+                "tsay-garch-vol",
+                "thorp-kelly-mom",
+                "bouchaud-ofi",
+                "grinold-ic-alpha",
+                "lopez-cusum-tb",
+                "ilmanen-regime",
+                "elder-triple",
+                "taleb-convex-tail",
             ]
         );
-        assert_eq!(registry.len(), 6);
+        assert_eq!(registry.len(), 16);
         assert!(!registry.is_empty());
         assert!(registry.get("nope").is_none());
     }
@@ -906,6 +961,37 @@ mod tests {
                     before[entry][index],
                     after[index],
                     "{} rewrote bar {index} when a later bar arrived",
+                    strategy.id()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_rule_leaks_future_bars_in_target_fractions() {
+        let registry = Registry::builtin();
+        let bars = wiggly(240);
+        for strategy in registry.strategies() {
+            let Some(whole) = strategy.target_fractions(&bars) else {
+                continue;
+            };
+            assert_eq!(whole.len(), bars.len(), "{}", strategy.id());
+            for (index, fraction) in whole.iter().enumerate() {
+                assert!(fraction.is_finite(), "{} at bar {index}", strategy.id());
+                assert!(
+                    (0.0..=1.0).contains(fraction),
+                    "{} committed {fraction} of the book at bar {index}",
+                    strategy.id()
+                );
+                let prefix = strategy.target_fractions(&bars[..=index]);
+                let sized = prefix
+                    .as_ref()
+                    .and_then(|values| values.get(index))
+                    .copied();
+                assert_eq!(
+                    sized,
+                    Some(*fraction),
+                    "{} changed its size at bar {index} when the history was cut short",
                     strategy.id()
                 );
             }

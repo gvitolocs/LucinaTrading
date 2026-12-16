@@ -232,6 +232,12 @@ enum Command {
         /// Instrument key to backtest each rule on. Omit to only list the registry.
         #[arg(long)]
         symbol: Option<String>,
+        /// First UTC day to read, YYYY-MM-DD, inclusive. Defaults to the archive's first bar.
+        #[arg(long, value_name = "DATE")]
+        from: Option<String>,
+        /// Last UTC day to read, YYYY-MM-DD, inclusive. Defaults to the archive's last bar.
+        #[arg(long, value_name = "DATE")]
+        to: Option<String>,
         /// Venue fee on every fill, buy and sell, in basis points.
         #[arg(long, value_name = "BPS", default_value_t = DEFAULT_FEE_BPS)]
         fee_bps: f64,
@@ -578,6 +584,8 @@ async fn dispatch(cli: &Cli) -> Result<commands::Rendered> {
         }
         Command::Strategies {
             symbol,
+            from,
+            to,
             fee_bps,
             slippage_bps,
             mybook,
@@ -586,6 +594,8 @@ async fn dispatch(cli: &Cli) -> Result<commands::Rendered> {
             checked_bps("slippage-bps", *slippage_bps)?;
             let run = commands::StrategiesRun {
                 symbol: symbol.clone(),
+                from: from.clone(),
+                to: to.clone(),
                 fee_bps: *fee_bps,
                 slippage_bps: *slippage_bps,
                 paths: Paths {
