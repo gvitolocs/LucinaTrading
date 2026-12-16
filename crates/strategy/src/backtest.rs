@@ -815,7 +815,37 @@ pub fn periods_per_year_of(bars: &[Bar]) -> f64 {
             )
         })
         .count();
-    if weekends as f64 >= WEEKEND_SHARE * bars.len() as f64 {
+    let is_24_7 = weekends as f64 >= WEEKEND_SHARE * bars.len() as f64;
+
+    let mut deltas: Vec<i64> = bars
+        .windows(2)
+        .map(|pair| (pair[1].timestamp - pair[0].timestamp).num_seconds())
+        .filter(|&secs| secs > 0)
+        .collect();
+    if !deltas.is_empty() {
+        deltas.sort_unstable();
+        let median_secs = deltas[deltas.len() / 2] as f64;
+        // Sub-daily series (median spacing under 20 hours): scale annualisation by exact
+        // bar cadence rather than pretending each intraday bar is a full day.
+        if median_secs < 20.0 * 3600.0 {
+            // Short crypto intraday slices may span weekdays only; overnight UTC bars
+            // (00:00..05:59 or >= 22:00 UTC) confirm a 24/7 venue rather than a 6.5h session.
+            let has_overnight = bars.iter().any(|bar| {
+                let h = chrono::Timelike::hour(&bar.timestamp);
+                !(6..22).contains(&h)
+            });
+            let secs_per_year = if is_24_7 || has_overnight {
+                CALENDAR_DAYS_PER_YEAR * 86_400.0
+            } else {
+                ANNUAL_TRADING_DAYS * 6.5 * 3600.0
+            };
+            return (secs_per_year / median_secs)
+                .round()
+                .max(ANNUAL_TRADING_DAYS);
+        }
+    }
+
+    if is_24_7 {
         CALENDAR_DAYS_PER_YEAR
     } else {
         ANNUAL_TRADING_DAYS
@@ -2150,6 +2180,44 @@ mod tests {
                 < 1e-9,
             "the override moves nothing but the annualisation"
         );
+    }
+
+    #[test]
+    fn intraday_crypto_bars_scale_periods_per_year_by_exact_bar_cadence() {
+        let start = Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap();
+        let make = |step_mins: i64, count: usize| -> Vec<Bar> {
+            (0..count)
+                .map(|i| Bar {
+                    symbol: "BTCEUR_INTRA".to_string(),
+                    timestamp: start + chrono::Duration::minutes(step_mins * i as i64),
+                    open: 50_000.0,
+                    high: 50_100.0,
+                    low: 49_900.0,
+                    close: 50_050.0,
+                    volume: 10.0,
+                    currency: Some("EUR".to_string()),
+                })
+                .collect()
+        };
+        assert_eq!(periods_per_year_of(&make(240, 200)), 2190.0);
+        assert_eq!(periods_per_year_of(&make(60, 400)), 8760.0);
+        assert_eq!(periods_per_year_of(&make(15, 800)), 35040.0);
+        assert_eq!(periods_per_year_of(&make(5, 1000)), 105120.0);
+        // Short 24-hour weekday-only slice still detects 24/7 crypto via overnight bars.
+        let mon = Utc.with_ymd_and_hms(2026, 11, 2, 0, 0, 0).unwrap();
+        let weekday_24h: Vec<Bar> = (0..24)
+            .map(|i| Bar {
+                symbol: "BTCEUR_1H".to_string(),
+                timestamp: mon + chrono::Duration::hours(i),
+                open: 50_000.0,
+                high: 50_100.0,
+                low: 49_900.0,
+                close: 50_050.0,
+                volume: 10.0,
+                currency: Some("EUR".to_string()),
+            })
+            .collect();
+        assert_eq!(periods_per_year_of(&weekday_24h), 8760.0);
     }
 
     #[test]

@@ -26,8 +26,10 @@ use crate::backtest::{max_drawdown, periods_per_year_of, sharpe_ratio_annualised
 use crate::bnf::{Action, BnfProfile, BnfStrategy, Holding};
 use crate::indicators::{closes, donchian, ema, macd, rsi, sma};
 use crate::quant::{
-    BouchaudOrderFlow, CarverVolTrend, ChanOuReversion, ElderTripleScreen, GrinoldIcAlpha,
-    IlmanenRegime, LopezCusumBarrier, TalebConvexTail, ThorpKellyMomentum, TsayGarchVol,
+    AzizVwapBreakout, BouchaudOrderFlow, CarteaOfiImpulse, CarverNoTradeBand, CarverVolTrend,
+    ChanOuReversion, ChanShortHalflife, ElderTripleScreen, GrinoldIcAlpha, HasbrouckVrRegime,
+    IlmanenRegime, LopezCusumBarrier, OharaInventorySweep, TalebConvexTail, ThorpKellyMomentum,
+    TsayGarchVol,
 };
 
 /// Fast average of the trend-following cross.
@@ -494,6 +496,12 @@ impl Registry {
                 Box::new(IlmanenRegime),
                 Box::new(ElderTripleScreen),
                 Box::new(TalebConvexTail),
+                Box::new(HasbrouckVrRegime),
+                Box::new(CarteaOfiImpulse),
+                Box::new(ChanShortHalflife),
+                Box::new(CarverNoTradeBand),
+                Box::new(OharaInventorySweep),
+                Box::new(AzizVwapBreakout),
             ],
         }
     }
@@ -912,7 +920,7 @@ mod tests {
     // -- the registry itself ---------------------------------------------------
 
     #[test]
-    fn the_registry_offers_the_sixteen_documented_rules() {
+    fn the_registry_offers_the_twenty_two_documented_rules() {
         let registry = Registry::builtin();
         assert_eq!(
             registry.ids(),
@@ -933,9 +941,15 @@ mod tests {
                 "ilmanen-regime",
                 "elder-triple",
                 "taleb-convex-tail",
+                "hasbrouck-vr-regime",
+                "cartea-ofi-impulse",
+                "chan-short-halflife",
+                "carver-notrade-band",
+                "ohara-inventory-sweep",
+                "aziz-vwap-breakout",
             ]
         );
-        assert_eq!(registry.len(), 16);
+        assert_eq!(registry.len(), 22);
         assert!(!registry.is_empty());
         assert!(registry.get("nope").is_none());
     }
@@ -1092,7 +1106,7 @@ mod tests {
         );
 
         let registry = Registry::builtin();
-        assert_eq!(registry.len(), 16);
+        assert_eq!(registry.len(), 22);
         for strategy in registry.strategies() {
             let whole = strategy.signals(&bars);
             assert_eq!(whole.len(), bars.len(), "{}", strategy.id());

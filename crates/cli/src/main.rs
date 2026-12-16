@@ -98,16 +98,19 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         mybook: Option<PathBuf>,
     },
-    /// Fetch completed daily candles from Bitvavo's public API and merge them into MyBook.
+    /// Fetch completed candles from Bitvavo's public API and merge them into MyBook.
     IngestBitvavo {
         /// Bitvavo market to read, e.g. BTC-EUR.
         #[arg(long, value_name = "MARKET")]
         market: String,
-        /// MyBook instrument key. Defaults to the market without its dash, so
-        /// BTC-EUR archives as BTCEUR.
+        /// MyBook instrument key. Defaults to the market without its dash for 1d
+        /// (BTCEUR), or `<MARKET>_<INTERVAL>` for intraday (e.g. BTCEUR_1H, BTCEUR_15M).
         #[arg(long, value_name = "SYMBOL")]
         symbol: Option<String>,
-        /// Days to request, 1 up to the most one exchange call may ask for.
+        /// Bitvavo candle interval (e.g. 5m, 15m, 30m, 1h, 4h, 1d).
+        #[arg(long, default_value = commands::BITVAVO_INTERVAL, value_name = "INTERVAL")]
+        interval: String,
+        /// Candles to request, 1 up to the most one exchange call may ask for (1000).
         #[arg(long, default_value_t = commands::DEFAULT_BITVAVO_DAYS, value_name = "N")]
         days: usize,
         /// REST host override, for a mirror. Never a trading endpoint.
@@ -430,6 +433,7 @@ async fn dispatch(cli: &Cli) -> Result<commands::Rendered> {
         Command::IngestBitvavo {
             market,
             symbol,
+            interval,
             days,
             base_url,
             mybook,
@@ -441,6 +445,7 @@ async fn dispatch(cli: &Cli) -> Result<commands::Rendered> {
             let run = IngestBitvavoRun {
                 market: market.clone(),
                 symbol: symbol.clone(),
+                interval: interval.clone(),
                 days: *days,
                 client,
                 paths: Paths {

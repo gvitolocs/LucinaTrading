@@ -133,7 +133,14 @@ fn every_subcommand_documents_its_flags() {
         ),
         (
             "ingest-bitvavo",
-            &["--market", "--symbol", "--days", "--base-url", "--mybook"],
+            &[
+                "--market",
+                "--symbol",
+                "--interval",
+                "--days",
+                "--base-url",
+                "--mybook",
+            ],
         ),
         ("mybook-repair", &["--symbol", "--mybook", "--apply"]),
         (
@@ -2819,7 +2826,7 @@ fn the_meter_reads_a_gauge_from_archived_bars_and_writes_nothing() {
     assert_eq!(report["bars_available"], 300);
     assert_eq!(
         report["strategies_consulted"].as_array().map(Vec::len),
-        Some(16)
+        Some(22)
     );
     assert_eq!(
         report["disclaimer"],
@@ -3033,14 +3040,14 @@ fn strategies_lists_the_registry_without_promising_a_backtest() {
     assert!(ok, "{err}");
     let report: serde_json::Value = serde_json::from_str(&out).expect("valid json");
     assert_eq!(report["command"], "strategies");
-    assert_eq!(report["count"], 16);
-    assert_eq!(report["ids"].as_array().map(Vec::len), Some(16));
+    assert_eq!(report["count"], 22);
+    assert_eq!(report["ids"].as_array().map(Vec::len), Some(22));
     assert!(
         report["benchmark_return"].is_null(),
         "no symbol was given, so no benchmark is invented: {report}"
     );
     let rules = report["rules"].as_array().expect("rules");
-    assert_eq!(rules.len(), 16);
+    assert_eq!(rules.len(), 22);
     for rule in rules {
         assert!(rule["id"].is_string(), "{rule}");
         assert!(rule["name"].is_string(), "{rule}");
@@ -3102,7 +3109,7 @@ fn strategies_backtests_every_rule_on_archived_bars() {
     assert!(ok, "{err}");
     let report: serde_json::Value = serde_json::from_str(&out).expect("valid json");
     assert_eq!(report["symbol"], "UPX");
-    assert_eq!(report["count"], 16);
+    assert_eq!(report["count"], 22);
     assert_eq!(report["bars_available"], 300);
     assert_eq!(report["costs"]["fee_bps"], 10.0);
     assert!(
@@ -3114,7 +3121,7 @@ fn strategies_backtests_every_rule_on_archived_bars() {
         .unwrap_or_else(|| panic!("benchmark_return missing from {report}"));
     assert!(benchmark.is_finite(), "{benchmark} is not a number");
     let rules = report["rules"].as_array().expect("rules");
-    assert_eq!(rules.len(), 16);
+    assert_eq!(rules.len(), 22);
     for rule in rules {
         for key in ["total_return", "max_drawdown", "sharpe", "periods_per_year"] {
             let value = rule[key]
@@ -3176,7 +3183,7 @@ fn strategies_reads_only_the_day_window_the_operator_asked_for() {
     assert_eq!(report["to"], "2024-06-30");
     assert_eq!(report["bars_available"], 122);
     let rules = report["rules"].as_array().expect("rules");
-    assert_eq!(rules.len(), 16);
+    assert_eq!(rules.len(), 22);
     for rule in rules {
         assert_eq!(rule["bars"], 122, "{}", rule["id"]);
         for key in ["total_return", "max_drawdown", "sharpe", "periods_per_year"] {
@@ -3371,4 +3378,96 @@ fn a_frictionless_market_is_still_available_to_anyone_who_asks_for_one() {
         free["components"][1]["votes"].to_string(),
         "the returns a rule votes on must be the returns after the costs it was charged"
     );
+}
+
+#[tokio::test]
+async fn ingest_bitvavo_intraday_preserves_hourly_bars_and_drops_open_hour() {
+    use chrono::Duration;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let now = chrono::Utc::now();
+    let open_hour = now
+        .date_naive()
+        .and_hms_opt(chrono::Timelike::hour(&now), 0, 0)
+        .unwrap()
+        .and_utc();
+    let h1 = open_hour - Duration::hours(1);
+    let h2 = open_hour - Duration::hours(2);
+    let h3 = open_hour - Duration::hours(3);
+
+    let payload = serde_json::json!([
+        [
+            open_hour.timestamp_millis(),
+            "41100",
+            "41300",
+            "41000",
+            "41200",
+            "12.5"
+        ],
+        [
+            h1.timestamp_millis(),
+            "41000",
+            "41200",
+            "40900",
+            "41100",
+            "20.0"
+        ],
+        [
+            h2.timestamp_millis(),
+            "40800",
+            "41100",
+            "40750",
+            "41000",
+            "18.0"
+        ],
+        [
+            h3.timestamp_millis(),
+            "40700",
+            "40900",
+            "40650",
+            "40800",
+            "15.0"
+        ],
+    ]);
+
+    Mock::given(method("GET"))
+        .and(path("/BTC-EUR/candles"))
+        .and(query_param("interval", "1h"))
+        .and(query_param("limit", "4"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(payload))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mybook = dir.path().join("mybook");
+    std::fs::create_dir_all(&mybook).unwrap();
+    let mybook_str = mybook.to_string_lossy().to_string();
+    let base = server.uri();
+    let (out, err, ok) = stdout(
+        dir.path(),
+        &[
+            "--json",
+            "ingest-bitvavo",
+            "--market",
+            "BTC-EUR",
+            "--interval",
+            "1h",
+            "--days",
+            "4",
+            "--base-url",
+            &base,
+            "--mybook",
+            &mybook_str,
+        ],
+    );
+    assert!(ok, "stderr={err}");
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["symbol"], "BTCEUR_1H");
+    assert_eq!(report["interval"], "1h");
+    assert_eq!(report["bars_received"], 4);
+    assert_eq!(report["bars_dropped_open"], 1);
+    assert_eq!(report["bars_archived"], 3);
+    assert_eq!(report["bars_stored"], 3);
 }

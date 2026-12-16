@@ -436,6 +436,7 @@ async fn refresh_bars(desk: &Desk, item: &WatchlistItem, now: DateTime<Utc>) -> 
             let run = IngestBitvavoRun {
                 market: item.symbol.clone(),
                 symbol: None,
+                interval: commands::BITVAVO_INTERVAL.to_string(),
                 days: DEFAULT_BITVAVO_DAYS,
                 client: lucina_trading_broker::BitvavoClient::public(),
                 paths: desk.paths().clone(),
