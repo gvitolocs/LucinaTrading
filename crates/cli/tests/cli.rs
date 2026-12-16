@@ -2819,7 +2819,7 @@ fn the_meter_reads_a_gauge_from_archived_bars_and_writes_nothing() {
     assert_eq!(report["bars_available"], 300);
     assert_eq!(
         report["strategies_consulted"].as_array().map(Vec::len),
-        Some(6)
+        Some(16)
     );
     assert_eq!(
         report["disclaimer"],
@@ -3012,6 +3012,16 @@ fn strategies_lists_the_registry_without_promising_a_backtest() {
         "rsi2-reversion",
         "donchian",
         "macd-trend",
+        "carver-vol-trend",
+        "chan-ou-reversion",
+        "tsay-garch-vol",
+        "thorp-kelly-mom",
+        "bouchaud-ofi",
+        "grinold-ic-alpha",
+        "lopez-cusum-tb",
+        "ilmanen-regime",
+        "elder-triple",
+        "taleb-convex-tail",
     ] {
         assert!(out.contains(id), "missing {id} in\n{out}");
     }
@@ -3023,10 +3033,14 @@ fn strategies_lists_the_registry_without_promising_a_backtest() {
     assert!(ok, "{err}");
     let report: serde_json::Value = serde_json::from_str(&out).expect("valid json");
     assert_eq!(report["command"], "strategies");
-    assert_eq!(report["count"], 6);
-    assert_eq!(report["ids"].as_array().map(Vec::len), Some(6));
+    assert_eq!(report["count"], 16);
+    assert_eq!(report["ids"].as_array().map(Vec::len), Some(16));
+    assert!(
+        report["benchmark_return"].is_null(),
+        "no symbol was given, so no benchmark is invented: {report}"
+    );
     let rules = report["rules"].as_array().expect("rules");
-    assert_eq!(rules.len(), 6);
+    assert_eq!(rules.len(), 16);
     for rule in rules {
         assert!(rule["id"].is_string(), "{rule}");
         assert!(rule["name"].is_string(), "{rule}");
@@ -3064,6 +3078,7 @@ fn strategies_backtests_every_rule_on_archived_bars() {
     assert!(ok, "{err}");
     assert!(out.contains("rules over 300 bars"), "{out}");
     assert!(out.contains("fee 10.0 bps"), "{out}");
+    assert!(out.contains("buy-and-hold over the same bars"), "{out}");
     for column in ["return", "maxDD", "Sharpe", "trades", "edge"] {
         assert!(out.contains(column), "missing {column} in\n{out}");
     }
@@ -3087,10 +3102,19 @@ fn strategies_backtests_every_rule_on_archived_bars() {
     assert!(ok, "{err}");
     let report: serde_json::Value = serde_json::from_str(&out).expect("valid json");
     assert_eq!(report["symbol"], "UPX");
+    assert_eq!(report["count"], 16);
     assert_eq!(report["bars_available"], 300);
     assert_eq!(report["costs"]["fee_bps"], 10.0);
+    assert!(
+        report["from"].is_null() && report["to"].is_null(),
+        "{report}"
+    );
+    let benchmark = report["benchmark_return"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("benchmark_return missing from {report}"));
+    assert!(benchmark.is_finite(), "{benchmark} is not a number");
     let rules = report["rules"].as_array().expect("rules");
-    assert_eq!(rules.len(), 6);
+    assert_eq!(rules.len(), 16);
     for rule in rules {
         for key in ["total_return", "max_drawdown", "sharpe", "periods_per_year"] {
             let value = rule[key]
@@ -3123,6 +3147,97 @@ fn strategies_backtests_every_rule_on_archived_bars() {
 }
 
 #[test]
+fn strategies_reads_only_the_day_window_the_operator_asked_for() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mybook = dir.path().join("mybook");
+    std::fs::create_dir_all(&mybook).unwrap();
+    let mybook = mybook.to_string_lossy().into_owned();
+    archive(dir.path(), &mybook, "UPX", 300, 0.15);
+
+    // The archive starts on 2024-01-01, so 2024-03-01 through 2024-06-30 is 122 bars.
+    let (out, err, ok) = stdout(
+        dir.path(),
+        &[
+            "--json",
+            "strategies",
+            "--symbol",
+            "UPX",
+            "--from",
+            "2024-03-01",
+            "--to",
+            "2024-06-30",
+            "--mybook",
+            &mybook,
+        ],
+    );
+    assert!(ok, "{err}");
+    let report: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+    assert_eq!(report["from"], "2024-03-01");
+    assert_eq!(report["to"], "2024-06-30");
+    assert_eq!(report["bars_available"], 122);
+    let rules = report["rules"].as_array().expect("rules");
+    assert_eq!(rules.len(), 16);
+    for rule in rules {
+        assert_eq!(rule["bars"], 122, "{}", rule["id"]);
+        for key in ["total_return", "max_drawdown", "sharpe", "periods_per_year"] {
+            let value = rule[key].as_f64().unwrap_or_else(|| panic!("{key}"));
+            assert!(value.is_finite(), "{key} {value} is not a number");
+        }
+    }
+
+    let (out, err, ok) = stdout(
+        dir.path(),
+        &[
+            "strategies",
+            "--symbol",
+            "UPX",
+            "--from",
+            "2024-03-01",
+            "--to",
+            "2024-06-30",
+            "--mybook",
+            &mybook,
+        ],
+    );
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("rules over 122 bars between 2024-03-01 and 2024-06-30"),
+        "{out}"
+    );
+    assert!(out.contains("buy-and-hold over the same bars"), "{out}");
+
+    let (_, err, ok) = stdout(
+        dir.path(),
+        &[
+            "strategies",
+            "--symbol",
+            "UPX",
+            "--from",
+            "2025-01-01",
+            "--mybook",
+            &mybook,
+        ],
+    );
+    assert!(!ok, "a window the archive never saw has no bars to read");
+    assert!(err.contains("no archived bars"), "{err}");
+
+    let (_, err, ok) = stdout(
+        dir.path(),
+        &[
+            "strategies",
+            "--symbol",
+            "UPX",
+            "--from",
+            "01-03-2024",
+            "--mybook",
+            &mybook,
+        ],
+    );
+    assert!(!ok, "a day written another way round is refused");
+    assert!(err.contains("--from wants a day as YYYY-MM-DD"), "{err}");
+}
+
+#[test]
 fn the_new_subcommands_document_their_own_flags() {
     let dir = tempfile::TempDir::new().unwrap();
     for (command, flags) in [
@@ -3139,7 +3254,15 @@ fn the_new_subcommands_document_their_own_flags() {
         ),
         (
             "strategies",
-            ["--symbol", "--fee-bps", "--slippage-bps", "--mybook"].to_vec(),
+            [
+                "--symbol",
+                "--from",
+                "--to",
+                "--fee-bps",
+                "--slippage-bps",
+                "--mybook",
+            ]
+            .to_vec(),
         ),
     ] {
         let (out, err, ok) = stdout(dir.path(), &[command, "--help"]);

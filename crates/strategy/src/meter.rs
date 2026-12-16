@@ -1418,7 +1418,7 @@ mod tests {
         };
         let component = consensus(&bars, &library.strategies(), &config);
         assert_eq!(component.weight, config.consensus);
-        assert_eq!(component.votes.len(), 6);
+        assert_eq!(component.votes.len(), library.len());
         for (strategy, vote) in library.strategies().iter().zip(component.votes.iter()) {
             assert_eq!(vote.indicator, strategy.id());
             assert!(
