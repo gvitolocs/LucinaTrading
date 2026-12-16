@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
-use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, SecondsFormat, Utc};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -610,6 +610,25 @@ pub struct IngestEuRun {
 
 /// Bar width `ingest-bitvavo` archives: the daily candles `hold-check` judges on.
 pub const BITVAVO_INTERVAL: &str = "1d";
+
+/// Duration of a Bitvavo candle interval, or `None` for calendar-month (`1M`) or unknown.
+fn interval_duration(interval: &str) -> Option<chrono::Duration> {
+    match interval {
+        "1m" => Some(chrono::Duration::minutes(1)),
+        "5m" => Some(chrono::Duration::minutes(5)),
+        "15m" => Some(chrono::Duration::minutes(15)),
+        "30m" => Some(chrono::Duration::minutes(30)),
+        "1h" => Some(chrono::Duration::hours(1)),
+        "2h" => Some(chrono::Duration::hours(2)),
+        "4h" => Some(chrono::Duration::hours(4)),
+        "6h" => Some(chrono::Duration::hours(6)),
+        "8h" => Some(chrono::Duration::hours(8)),
+        "12h" => Some(chrono::Duration::hours(12)),
+        "1d" => Some(chrono::Duration::days(1)),
+        "1w" => Some(chrono::Duration::weeks(1)),
+        _ => None,
+    }
+}
 /// Days requested unless told otherwise, comfortably inside the exchange limit.
 pub const DEFAULT_BITVAVO_DAYS: usize = 400;
 
@@ -618,15 +637,18 @@ pub const DEFAULT_BITVAVO_DAYS: usize = 400;
 #[derive(Debug)]
 pub struct IngestBitvavoRun {
     pub market: String,
-    /// MyBook key; `None` takes the market with its dash removed.
+    /// MyBook key; `None` takes the market with its dash removed (for 1d) or
+    /// `<MARKET>_<INTERVAL>` (for sub-daily intervals).
     pub symbol: Option<String>,
+    /// Bitvavo candle interval, e.g. `"1d"`, `"1h"`, `"15m"`.
+    pub interval: String,
     pub days: usize,
     pub client: BitvavoClient,
     pub paths: Paths,
     pub now: DateTime<Utc>,
 }
 
-/// Fetch Bitvavo daily candles and merge them into MyBook. Read-only: the public
+/// Fetch Bitvavo candles and merge them into MyBook. Read-only: the public
 /// endpoint needs no key, so no credential is ever read on this path.
 pub async fn ingest_bitvavo(run: &IngestBitvavoRun) -> Result<Rendered> {
     if run.days == 0 || run.days > MAX_CANDLE_LIMIT {
@@ -635,6 +657,14 @@ pub async fn ingest_bitvavo(run: &IngestBitvavoRun) -> Result<Rendered> {
             run.days
         ));
     }
+    let interval = run.interval.trim();
+    if !lucina_trading_broker::bitvavo::CANDLE_INTERVALS.contains(&interval) {
+        return Err(anyhow!(
+            "--interval must be one of {:?}, got `{interval}`",
+            lucina_trading_broker::bitvavo::CANDLE_INTERVALS
+        ));
+    }
+    let is_daily = interval == BITVAVO_INTERVAL;
     let market = normalize_market(&run.market).map_err(|error| anyhow!("--market: {error}"))?;
     let symbol = match run.symbol.as_deref().map(str::trim) {
         Some(explicit) if !explicit.is_empty() => explicit.to_string(),
@@ -643,7 +673,12 @@ pub async fn ingest_bitvavo(run: &IngestBitvavoRun) -> Result<Rendered> {
                 "--symbol must name the instrument to archive, e.g. BTCEUR"
             ))
         }
-        None => market.replace('-', ""),
+        None if is_daily => market.replace('-', ""),
+        None => format!(
+            "{}_{}",
+            market.replace('-', ""),
+            interval.to_ascii_uppercase()
+        ),
     };
 
     let book = run.paths.mybook();
@@ -661,27 +696,43 @@ pub async fn ingest_bitvavo(run: &IngestBitvavoRun) -> Result<Rendered> {
 
     let received = run
         .client
-        .candles(&market, BITVAVO_INTERVAL, run.days)
+        .candles(&market, interval, run.days)
         .await
         .map_err(|error| anyhow!("bitvavo candles for {market} failed: {error}"))?;
 
-    // A daily candle opens at 00:00 UTC and only closes with the day, so the bar
-    // stamped with today is still forming and must not be archived as history.
+    // Drop any still-forming candle so incomplete open bars never pollute history.
     let received_bars = received.len();
-    let open_day_start = run
-        .now
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .map(|moment| moment.and_utc())
-        .ok_or_else(|| anyhow!("the current UTC day is out of range"))?;
-    let mut bars: Vec<Bar> = received
-        .into_iter()
-        .filter(|bar| bar.timestamp < open_day_start)
-        .collect();
+    let mut bars: Vec<Bar> = if is_daily {
+        let open_day_start = run
+            .now
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .map(|moment| moment.and_utc())
+            .ok_or_else(|| anyhow!("the current UTC day is out of range"))?;
+        received
+            .into_iter()
+            .filter(|bar| bar.timestamp < open_day_start)
+            .collect()
+    } else if let Some(dur) = interval_duration(interval) {
+        received
+            .into_iter()
+            .filter(|bar| bar.timestamp + dur <= run.now)
+            .collect()
+    } else {
+        // Monthly (`1M`): drop candles from the current UTC year-month.
+        let now_ym = (run.now.date_naive().year(), run.now.date_naive().month());
+        received
+            .into_iter()
+            .filter(|bar| {
+                let d = bar.timestamp.date_naive();
+                (d.year(), d.month()) < now_ym
+            })
+            .collect()
+    };
     let dropped = received_bars - bars.len();
     if bars.is_empty() {
         return Err(anyhow!(
-            "bitvavo sent no completed daily candle for {market} \
+            "bitvavo sent no completed {interval} candle for {market} \
              ({received_bars} received, {dropped} still open)"
         ));
     }
@@ -690,12 +741,21 @@ pub async fn ingest_bitvavo(run: &IngestBitvavoRun) -> Result<Rendered> {
         bar.symbol = symbol.clone();
     }
 
-    let report = book
-        .upsert_daily_bars(&symbol, &bars)
-        .with_context(|| format!("cannot archive {symbol} into MyBook"))?;
+    let (added, updated, collapsed) = if is_daily {
+        let report = book
+            .upsert_daily_bars(&symbol, &bars)
+            .with_context(|| format!("cannot archive {symbol} into MyBook"))?;
+        (report.added, report.updated, report.collapsed)
+    } else {
+        let before = book.bar_count(&symbol).unwrap_or(0);
+        let after = book
+            .upsert_bars(&symbol, &bars)
+            .with_context(|| format!("cannot archive {symbol} into MyBook"))?;
+        let added = after.saturating_sub(before);
+        let updated = bars.len().saturating_sub(added);
+        (added, updated, 0)
+    };
     let stored = book.bar_count(&symbol).unwrap_or(0);
-    let added = report.added;
-    let updated = report.updated;
     let target = book.bar_file(&symbol)?;
     let stamp = |bar: &Bar| bar.timestamp.to_rfc3339_opts(SecondsFormat::Secs, true);
     let first = bars.first().map(&stamp).unwrap_or_default();
@@ -716,7 +776,7 @@ pub async fn ingest_bitvavo(run: &IngestBitvavoRun) -> Result<Rendered> {
             "mode": run.client.mode().as_str(),
             "market": market,
             "symbol": symbol,
-            "interval": BITVAVO_INTERVAL,
+            "interval": interval,
             "days": run.days,
             "currency": bars.first().and_then(|bar| bar.currency.clone()),
             "bars_received": received_bars,
@@ -724,7 +784,7 @@ pub async fn ingest_bitvavo(run: &IngestBitvavoRun) -> Result<Rendered> {
             "bars_archived": bars.len(),
             "bars_added": added,
             "bars_updated": updated,
-            "bars_collapsed": report.collapsed,
+            "bars_collapsed": collapsed,
             "bars_stored": stored,
             "first_bar": first,
             "last_bar": last,
@@ -736,18 +796,17 @@ pub async fn ingest_bitvavo(run: &IngestBitvavoRun) -> Result<Rendered> {
         }),
     );
     out.line(format!(
-        "source         bitvavo {market} interval={BITVAVO_INTERVAL} days={} (public, read-only)",
+        "source         bitvavo {market} interval={interval} days={} (public, read-only)",
         run.days
     ));
     out.line(format!(
-        "received       {received_bars} candles, {dropped} dropped for the open day {}",
+        "received       {received_bars} candles, {dropped} dropped for the open period {}",
         run.now.date_naive()
     ));
     out.line(format!(
-        "archived       {symbol}: {added} added, {updated} updated, {stored} now stored, {} collapsed",
-        report.collapsed
+        "archived       {symbol}: {added} added, {updated} updated, {stored} now stored, {collapsed} collapsed"
     ));
-    out.line(format!("range          {first_date} .. {last_date}"));
+    out.line(format!("range          {first} .. {last}"));
     out.line(format!("parquet        {}", target.display()));
     Ok(out)
 }

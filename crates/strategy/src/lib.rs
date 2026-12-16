@@ -25,8 +25,10 @@ pub use meter::{
     MeterReading, TechnicalRating, Vote, DEFAULT_FEE_BPS, DEFAULT_SLIPPAGE_BPS,
 };
 pub use quant::{
-    BouchaudOrderFlow, CarverVolTrend, ChanOuReversion, ElderTripleScreen, GrinoldIcAlpha,
-    IlmanenRegime, LopezCusumBarrier, TalebConvexTail, ThorpKellyMomentum, TsayGarchVol,
+    AzizVwapBreakout, BouchaudOrderFlow, CarteaOfiImpulse, CarverNoTradeBand, CarverVolTrend,
+    ChanOuReversion, ChanShortHalflife, ElderTripleScreen, GrinoldIcAlpha, HasbrouckVrRegime,
+    IlmanenRegime, LopezCusumBarrier, OharaInventorySweep, TalebConvexTail, ThorpKellyMomentum,
+    TsayGarchVol,
 };
 pub use registry::{
     BnfRules, DonchianBreakout, MacdTrend, Registry, Rsi2Reversion, RuleBacktest, RuleCosts,
