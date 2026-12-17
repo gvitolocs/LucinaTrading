@@ -1618,6 +1618,8 @@ operator_id = 4711
                     mybook: Some(temp.path().join("mybook")),
                     journal: Some(temp.path().join("journal.db")),
                 },
+                paper_state: None,
+                paper_log: None,
                 allow_non_loopback: false,
                 json: false,
             };

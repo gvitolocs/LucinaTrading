@@ -403,9 +403,15 @@ pub struct DeskConfig {
     pub token_file: PathBuf,
     pub secrets_dir: Option<PathBuf>,
     pub paths: Paths,
+    /// The paper engine's state file, when the operator named one.
+    pub paper_state: Option<PathBuf>,
+    /// The paper engine's thinking log, when the operator named one.
+    pub paper_log: Option<PathBuf>,
     pub allow_non_loopback: bool,
     pub json: bool,
 }
+
+
 
 /// The state that outlives one request: the journal, the watchlist and the daily
 /// bars the proposer has already proposed on.
@@ -427,6 +433,10 @@ pub struct Desk {
     placement: tokio::sync::Mutex<()>,
     bind_addr: SocketAddr,
     paths: Paths,
+    /// The paper engine's state and thinking log, resolved once so `GET
+    /// /api/paper-auto` never has to guess where they live.
+    paper_state: PathBuf,
+    paper_log: PathBuf,
 }
 
 impl Desk {
@@ -475,6 +485,7 @@ impl Desk {
         let journal = Journal::open(&journal_path)
             .with_context(|| format!("cannot open the journal {}", journal_path.display()))?;
         let watchlist = journal.load_watchlist()?;
+        let mybook_root = config.paths.mybook().root().to_path_buf();
         Ok(Self {
             engine,
             policy,
@@ -488,6 +499,14 @@ impl Desk {
             placement: tokio::sync::Mutex::new(()),
             bind_addr,
             paths: config.paths.clone(),
+            paper_state: config
+                .paper_state
+                .clone()
+                .unwrap_or_else(|| crate::paper_auto::default_beside_mybook(&mybook_root, crate::paper_auto::STATE_FILE_NAME)),
+            paper_log: config
+                .paper_log
+                .clone()
+                .unwrap_or_else(|| crate::paper_auto::default_beside_mybook(&mybook_root, crate::paper_auto::THINKING_LOG_NAME)),
         })
     }
 
@@ -509,6 +528,16 @@ impl Desk {
 
     pub fn book(&self) -> lucina_trading_storage::MyBook {
         self.paths.mybook()
+    }
+
+    /// The paper engine's state file, read by `GET /api/paper-auto`.
+    pub fn paper_state(&self) -> &Path {
+        &self.paper_state
+    }
+
+    /// The paper engine's thinking log, whose last lines the same route answers.
+    pub fn paper_log(&self) -> &Path {
+        &self.paper_log
     }
 
     pub fn bind_addr(&self) -> SocketAddr {
