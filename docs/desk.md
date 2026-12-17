@@ -153,6 +153,7 @@ to be allowed.
 | `POST /api/proposals/{id}/reject` | mark it rejected |
 | `DELETE /api/orders/{venue}/{orderId}` | cancel an open order |
 | `GET /api/journal?limit=N` | recent orders, fills and decisions |
+| `GET /api/paper-auto` | the paper engine's bankroll, sleeve and last cycles it thought through; `{"active": false, "state": null, "recent_thoughts": []}` while it has not run |
 
 Errors are always `{"error":{"code","message"}}`, whatever the status: an unknown path answers
 `404`, a known path with the wrong method `405` and names the methods it does answer, a body

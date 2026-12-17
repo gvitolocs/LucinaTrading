@@ -13,6 +13,8 @@
 //! `ingest-bitvavo` reads its public candles and nothing else. `compute` is the heavy
 //! half on its own machine: it lists the archive, ingests public candles and backtests
 //! rules, and holds no credential, places no order and writes no journal.
+//! `paper-auto` is the engine that runs those cycles by itself, on simulated fills only:
+//! it holds no credential, reaches no order path and moves no money.
 //! No subcommand sends an order the owner has not confirmed, and `serve` refuses a
 //! policy that asks for live trading.
 
@@ -21,6 +23,7 @@ mod compute;
 mod csv;
 mod desk;
 mod explain;
+mod paper_auto;
 mod pnl;
 mod serve;
 mod signals_ext;
@@ -295,6 +298,53 @@ enum Command {
         #[arg(long)]
         halt: bool,
     },
+    /// Run the autonomous paper-trading engine: judge the roster over live Bitvavo
+    /// candles and outside context, evolve how much each rule is trusted, and record
+    /// what it would have done with simulated fills. Paper money only — no broker
+    /// credential, no order path, no money movement.
+    PaperAuto {
+        /// Comma-separated Bitvavo EUR markets to trade.
+        #[arg(long, default_value = paper_auto::DEFAULT_MARKETS, value_name = "CSV")]
+        markets: String,
+        /// Candle cadence the rules are read on.
+        #[arg(long, default_value = paper_auto::DEFAULT_INTERVAL, value_name = "INTERVAL")]
+        interval: String,
+        /// The paper bankroll a fresh state starts with, in EUR.
+        #[arg(long, default_value_t = paper_auto::DEFAULT_CAPITAL_EUR, value_name = "EUR")]
+        capital: f64,
+        /// Simulated venue fee, in basis points, charged on both sides.
+        #[arg(long, default_value_t = paper_auto::DEFAULT_FEE_BPS, value_name = "BPS")]
+        fee_bps: f64,
+        /// Simulated adverse fill slippage, in basis points, charged on both sides.
+        #[arg(long, default_value_t = paper_auto::DEFAULT_SLIPPAGE_BPS, value_name = "BPS")]
+        slippage_bps: f64,
+        /// Thompson-sampling weight exploration temperature, in `0.0..=1.0`.
+        #[arg(
+            long,
+            default_value_t = paper_auto::DEFAULT_EXPLORATION_TEMP,
+            value_name = "TEMP"
+        )]
+        exploration_temp: f64,
+        /// Seconds between cycles when running continuously.
+        #[arg(long, default_value_t = paper_auto::DEFAULT_POLL_SECS, value_name = "SECS")]
+        poll_secs: u64,
+        /// Run exactly one complete cycle, then exit. Ideal for cron and for testing.
+        #[arg(long)]
+        once: bool,
+        /// The JSON state file the engine continues from.
+        #[arg(long, default_value = paper_auto::DEFAULT_STATE_FILE, value_name = "PATH")]
+        state_file: PathBuf,
+        /// The append-only JSONL thinking and trigger log.
+        #[arg(
+            long,
+            default_value = paper_auto::DEFAULT_THINKING_LOG,
+            value_name = "PATH"
+        )]
+        thinking_log: PathBuf,
+        /// MyBook archive root. Defaults to $LUCINA_MYBOOK_ROOT or the host mount.
+        #[arg(long, value_name = "PATH")]
+        mybook: Option<PathBuf>,
+    },
     /// Run the trading desk: Lucina proposes, the owner approves, and only then
     /// does an order go out. Loopback HTTP, authenticated by a token file.
     Desk {
@@ -317,6 +367,15 @@ enum Command {
         /// Directory holding the venue API key and secret files.
         #[arg(long, value_name = "PATH")]
         secrets_dir: Option<PathBuf>,
+        /// The paper engine's state file, read by `GET /api/paper-auto`. Defaults to
+        /// the sibling of the MyBook root named `paper-auto-state.json`.
+        #[arg(long, value_name = "PATH")]
+        paper_state: Option<PathBuf>,
+        /// The paper engine's thinking log, whose last lines `GET /api/paper-auto`
+        /// answers. Defaults to the sibling of the MyBook root named
+        /// `paper-thinking.jsonl`.
+        #[arg(long, value_name = "PATH")]
+        paper_log: Option<PathBuf>,
         /// Allow a bind address other than 127.0.0.1 or ::1.
         #[arg(long)]
         allow_non_loopback: bool,
@@ -688,6 +747,8 @@ async fn dispatch(cli: &Cli) -> Result<commands::Rendered> {
             mybook,
             journal,
             secrets_dir,
+            paper_state,
+            paper_log,
             allow_non_loopback,
         } => {
             let config = desk::DeskConfig {
@@ -699,10 +760,56 @@ async fn dispatch(cli: &Cli) -> Result<commands::Rendered> {
                     mybook: mybook.clone(),
                     journal: journal.clone(),
                 },
+                paper_state: paper_state.clone(),
+                paper_log: paper_log.clone(),
                 allow_non_loopback: *allow_non_loopback,
                 json: cli.json,
             };
             desk::run(config).await.context("desk failed")
+        }
+        Command::PaperAuto {
+            markets,
+            interval,
+            capital,
+            fee_bps,
+            slippage_bps,
+            exploration_temp,
+            poll_secs,
+            once,
+            state_file,
+            thinking_log,
+            mybook,
+        } => {
+            paper_auto::check_capital(*capital)?;
+            checked_bps("fee-bps", *fee_bps)?;
+            checked_bps("slippage-bps", *slippage_bps)?;
+            paper_auto::check_temp(*exploration_temp)?;
+            paper_auto::check_poll_secs(*poll_secs)?;
+            let markets = paper_auto::parse_markets(markets)?;
+            let interval = paper_auto::check_interval(interval)?;
+            let config = paper_auto::PaperAutoConfig {
+                markets,
+                interval,
+                capital_eur: *capital,
+                fee_bps: *fee_bps,
+                slippage_bps: *slippage_bps,
+                exploration_temp: *exploration_temp,
+                poll_secs: *poll_secs,
+                once: *once,
+                state_file: state_file.clone(),
+                thinking_log: thinking_log.clone(),
+                paths: Paths {
+                    mybook: mybook.clone(),
+                    journal: None,
+                },
+                client: BitvavoClient::public(),
+                signals: signals_ext::SignalsClient::new(),
+                seed: paper_auto::startup_seed(),
+            };
+            paper_auto::PaperAuto::new(config)
+                .run()
+                .await
+                .context("paper-auto failed")
         }
         Command::Compute {
             bind,

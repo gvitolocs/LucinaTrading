@@ -34,6 +34,7 @@ use crate::desk::{
     plugin_manifest, presented_token, unauthorized, Desk, DeskError, DESK_PAGE, MAX_REQUEST_BYTES,
     REQUEST_TIMEOUT,
 };
+use crate::paper_auto::THOUGHT_PAGE;
 
 /// Every route the desk answers, as (method, path), with parameters in braces.
 ///
@@ -42,7 +43,7 @@ use crate::desk::{
 /// 405, and [`methods_on`] reads this table to name the methods a 405 should point
 /// at. The test at the bottom of this file reads it for the words that would name a
 /// route moving money between accounts.
-const ROUTES: [(&str, &str); 18] = [
+const ROUTES: [(&str, &str); 19] = [
     ("GET", "/plugin.json"),
     ("GET", "/health"),
     ("GET", "/ui"),
@@ -61,6 +62,7 @@ const ROUTES: [(&str, &str); 18] = [
     ("POST", "/api/proposals/{id}/reject"),
     ("DELETE", "/api/orders/{venue}/{orderId}"),
     ("GET", "/api/journal"),
+    ("GET", "/api/paper-auto"),
 ];
 
 /// The two routes that answer without a token, so a host can find the desk and
@@ -189,6 +191,7 @@ pub fn router(desk: Arc<Desk>) -> Router {
         .route("/api/proposals/{id}/reject", post(reject))
         .route("/api/orders/{venue}/{orderId}", delete(cancel))
         .route("/api/journal", get(read_journal))
+        .route("/api/paper-auto", get(paper_auto))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .layer(middleware::from_fn(contract_errors))
@@ -747,6 +750,38 @@ async fn read_journal(State(desk): State<Arc<Desk>>, uri: Uri) -> Result<Respons
     .map_err(|error| DeskError::internal(error.to_string()))
 }
 
+/// The paper engine's own record: its state, and the last cycles it thought through.
+///
+/// This route reads two files the engine writes beside the archive and it never
+/// refuses. A state file that does not exist yet, a log that cannot be read, or a
+/// half-written last line all answer `{"active": false, "state": null,
+/// "recent_thoughts": []}` — a desk that answered a question about an engine that has
+/// not started with a 500 would be lying about it. The files are read on a blocking
+/// thread, because a twenty-megabyte thinking log is not something to read on the
+/// runtime that answers every other request.
+async fn paper_auto(State(desk): State<Arc<Desk>>) -> Response {
+    let state_path = desk.paper_state().to_path_buf();
+    let log_path = desk.paper_log().to_path_buf();
+    let read = tokio::task::spawn_blocking(move || {
+        let state = crate::paper_auto::load_state(Some(state_path.as_path()));
+        let recent_thoughts =
+            crate::paper_auto::read_recent_thoughts(Some(log_path.as_path()), THOUGHT_PAGE);
+        json!({
+            "active": state.is_some() || !recent_thoughts.is_empty(),
+            "state": state,
+            "recent_thoughts": recent_thoughts,
+        })
+    });
+    match read.await {
+        Ok(answer) => Response::json(answer),
+        Err(_) => Response::json(json!({
+            "active": false,
+            "state": Value::Null,
+            "recent_thoughts": Vec::<Value>::new(),
+        })),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Small readings
 // ---------------------------------------------------------------------------
@@ -894,6 +929,11 @@ maximum_spread_bps = 50.0
 
     impl Surface {
         async fn new() -> Surface {
+            Surface::with_paper(None, None).await
+        }
+
+        /// The same desk, with the paper engine's two files named explicitly.
+        async fn with_paper(paper_state: Option<PathBuf>, paper_log: Option<PathBuf>) -> Surface {
             let temp = tempfile::tempdir().expect("a temporary directory");
             let policy_path = temp.path().join("policy.toml");
             std::fs::write(&policy_path, PAPER_POLICY).expect("the policy writes");
@@ -906,6 +946,8 @@ maximum_spread_bps = 50.0
                     mybook: Some(temp.path().join("mybook")),
                     journal: Some(temp.path().join("journal.db")),
                 },
+                paper_state,
+                paper_log,
                 allow_non_loopback: false,
                 json: false,
             };
@@ -1001,6 +1043,7 @@ maximum_spread_bps = 50.0
             "/api/watchlist",
             "/api/proposals",
             "/api/journal",
+            "/api/paper-auto",
             "/ui",
         ] {
             let refused = surface.ask(&request("GET", target, None, b"")).await;
@@ -1168,5 +1211,94 @@ maximum_spread_bps = 50.0
             ))
             .await;
         assert_eq!(status_of(&three), 404, "{three}");
+    }
+
+    // -- the read-only paper engine -------------------------------------------
+
+    #[tokio::test]
+    async fn the_paper_route_needs_a_token_and_never_errors_when_no_engine_ran() {
+        let surface = Surface::new().await;
+        let refused = surface
+            .ask(&request("GET", "/api/paper-auto", None, b""))
+            .await;
+        assert_eq!(
+            status_of(&refused),
+            401,
+            "the route sits behind the token middleware: {refused}"
+        );
+        let refused: Value = serde_json::from_str(body_of(&refused)).expect("the body is json");
+        assert_eq!(refused["error"]["code"], "unauthorized");
+
+        let answered = surface
+            .ask(&request("GET", "/api/paper-auto", Some(TEST_TOKEN), b""))
+            .await;
+        assert_eq!(
+            status_of(&answered),
+            200,
+            "a desk whose engine has not run is idle, not broken: {answered}"
+        );
+        let idle: Value = serde_json::from_str(body_of(&answered)).expect("the body is json");
+        assert_eq!(idle["active"], false);
+        assert!(idle["state"].is_null(), "no state file means no state: {answered}");
+        assert_eq!(
+            idle["recent_thoughts"].as_array().expect("a list").len(),
+            0,
+            "no thinking log means no thoughts: {answered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_paper_route_reports_a_bankroll_and_the_last_thoughts() {
+        let temp = tempfile::tempdir().expect("a temporary directory");
+        let state_path = temp.path().join("paper-auto-state.json");
+        let log_path = temp.path().join("logs").join("paper-thinking.jsonl");
+        let now = Utc::now();
+
+        let mut state = crate::paper_auto::PaperAutoState::fresh(
+            1_000.0,
+            crate::paper_auto::DEFAULT_FEE_BPS,
+            crate::paper_auto::DEFAULT_SLIPPAGE_BPS,
+            crate::paper_auto::DEFAULT_EXPLORATION_TEMP,
+            now,
+        );
+        state.cycles = 3;
+        state.cash_eur = 900.0;
+        state.trades_count = 2;
+        let thought = crate::paper_auto::ThoughtEntry {
+            cycle: 3,
+            at: now,
+            paper_only: true,
+            equity_eur: 900.0,
+            cash_eur: 900.0,
+            total_realised_pnl_eur: 0.0,
+            thinking: vec!["paper money only, no order path".to_string()],
+            markets: Vec::new(),
+        };
+        state.last_thought = Some(thought.clone());
+        crate::paper_auto::save_state(&state, &state_path).expect("the state writes");
+        crate::paper_auto::append_thought(&thought, &log_path).expect("the thinking appends");
+
+        let surface = Surface::with_paper(Some(state_path), Some(log_path)).await;
+        let answered = surface
+            .ask(&request("GET", "/api/paper-auto", Some(TEST_TOKEN), b""))
+            .await;
+        assert_eq!(status_of(&answered), 200, "{answered}");
+        let body: Value = serde_json::from_str(body_of(&answered)).expect("the body is json");
+        assert_eq!(body["active"], true);
+        assert_eq!(body["state"]["cycles"], 3);
+        assert_eq!(body["state"]["cash_eur"], 900.0);
+        assert_eq!(body["state"]["paper_only"], true);
+        assert_eq!(
+            body["state"]["strategy_weights"]
+                .as_object()
+                .expect("the sleeve is a map")
+                .len(),
+            crate::paper_auto::DEFAULT_PAPER_STRATEGIES.len()
+        );
+        let thoughts = body["recent_thoughts"].as_array().expect("a list");
+        assert_eq!(thoughts.len(), 1);
+        assert_eq!(thoughts[0]["cycle"], 3);
+        assert_eq!(thoughts[0]["paper_only"], true);
+        assert_eq!(thoughts[0]["thinking"][0], "paper money only, no order path");
     }
 }

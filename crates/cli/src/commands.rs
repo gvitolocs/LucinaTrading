@@ -637,7 +637,7 @@ pub struct IngestEuRun {
 pub const BITVAVO_INTERVAL: &str = "1d";
 
 /// Duration of a Bitvavo candle interval, or `None` for calendar-month (`1M`) or unknown.
-fn interval_duration(interval: &str) -> Option<chrono::Duration> {
+pub fn interval_duration(interval: &str) -> Option<chrono::Duration> {
     match interval {
         "1m" => Some(chrono::Duration::minutes(1)),
         "5m" => Some(chrono::Duration::minutes(5)),
