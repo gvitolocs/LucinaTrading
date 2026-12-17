@@ -87,8 +87,14 @@ fn prev_low(values: &[f64], window: usize) -> Vec<Option<f64>> {
 /// property of the clock, not of the market. Clamped into `[1, 288]` so a corrupt feed
 /// (one-second bars, repeated stamps, a two-bar history) cannot inflate a window past the
 /// series that has to hold it.
+/// Initial prefix sampled to measure feed cadence. Strictly bounded by the smallest
+/// macro warm-up floor (`20`), so no bar past this prefix can ever alter `bars_per_day`
+/// or any earlier signal — even if later bars contain timestamp gaps or are truncated.
+const CADENCE_PREFIX_BARS: usize = 20;
+
 fn bars_per_day(bars: &[Bar]) -> f64 {
-    let ppy = periods_per_year_of(bars);
+    let prefix = &bars[..bars.len().min(CADENCE_PREFIX_BARS)];
+    let ppy = periods_per_year_of(prefix);
     if !ppy.is_finite() || ppy <= 0.0 {
         return 1.0;
     }
@@ -1210,12 +1216,18 @@ impl IntradayConvexBreakout {
         let mut in_pos = false;
         let mut peak_close = 0.0f64;
         let mut last_exit: Option<usize> = None;
+        let mut last_frac = 0.0f64;
 
         for (i, bar) in bars.iter().enumerate() {
             let (Some(macro_line), Some(fast_line), Some(range), Some(top), Some(bottom)) =
                 (e_macro[i], e_fast[i], a_bar[i], hi_prev[i], lo_prev[i])
             else {
-                out[i] = if in_pos { Signal::Hold } else { Signal::Exit };
+                if in_pos {
+                    out[i] = Signal::Hold;
+                    fracs[i] = last_frac;
+                } else {
+                    out[i] = Signal::Exit;
+                }
                 continue;
             };
             let close = bar.close;
@@ -1228,7 +1240,12 @@ impl IntradayConvexBreakout {
                 && bottom.is_finite();
             let daily_atr = range * sqrt_bpd;
             if !usable || !daily_atr.is_finite() {
-                out[i] = if in_pos { Signal::Hold } else { Signal::Exit };
+                if in_pos {
+                    out[i] = Signal::Hold;
+                    fracs[i] = last_frac;
+                } else {
+                    out[i] = Signal::Exit;
+                }
                 continue;
             }
             let size = vol_fraction(
@@ -1245,11 +1262,13 @@ impl IntradayConvexBreakout {
                 if close < trail || (close < macro_line && close < bottom) {
                     out[i] = Signal::Exit;
                     fracs[i] = 0.0;
+                    last_frac = 0.0;
                     in_pos = false;
                     last_exit = Some(i);
                 } else {
                     out[i] = Signal::Hold;
                     fracs[i] = size;
+                    last_frac = size;
                 }
                 continue;
             }
@@ -1264,6 +1283,7 @@ impl IntradayConvexBreakout {
             if warmed && cooled && clears_cost && breaks_out {
                 out[i] = Signal::Enter;
                 fracs[i] = size;
+                last_frac = size;
                 in_pos = true;
                 peak_close = close;
             } else {
@@ -1382,6 +1402,7 @@ impl IntradayVolExpansion {
         let mut in_pos = false;
         let mut peak_close = 0.0f64;
         let mut last_exit: Option<usize> = None;
+        let mut last_frac = 0.0f64;
 
         for (i, bar) in bars.iter().enumerate() {
             let prior_slow = i
@@ -1390,7 +1411,12 @@ impl IntradayVolExpansion {
             let (Some(fast_line), Some(slow_line), Some(macro_line), Some(sharp), Some(settled)) =
                 (e_fast[i], e_slow[i], e_macro[i], a_short[i], a_long[i])
             else {
-                out[i] = if in_pos { Signal::Hold } else { Signal::Exit };
+                if in_pos {
+                    out[i] = Signal::Hold;
+                    fracs[i] = last_frac;
+                } else {
+                    out[i] = Signal::Exit;
+                }
                 continue;
             };
             let close = bar.close;
@@ -1403,7 +1429,12 @@ impl IntradayVolExpansion {
                 && settled.is_finite();
             let daily_atr = settled * sqrt_bpd;
             let Some(slow_before) = prior_slow.filter(|_| usable && daily_atr.is_finite()) else {
-                out[i] = if in_pos { Signal::Hold } else { Signal::Exit };
+                if in_pos {
+                    out[i] = Signal::Hold;
+                    fracs[i] = last_frac;
+                } else {
+                    out[i] = Signal::Exit;
+                }
                 continue;
             };
             let size = vol_fraction(
@@ -1420,11 +1451,13 @@ impl IntradayVolExpansion {
                 if close < trail || (fast_line < slow_line && close < macro_line) {
                     out[i] = Signal::Exit;
                     fracs[i] = 0.0;
+                    last_frac = 0.0;
                     in_pos = false;
                     last_exit = Some(i);
                 } else {
                     out[i] = Signal::Hold;
                     fracs[i] = size;
+                    last_frac = size;
                 }
                 continue;
             }
@@ -1441,6 +1474,7 @@ impl IntradayVolExpansion {
             if warmed && cooled && clears_cost && expands && trending {
                 out[i] = Signal::Enter;
                 fracs[i] = size;
+                last_frac = size;
                 in_pos = true;
                 peak_close = close;
             } else {
@@ -2100,5 +2134,96 @@ mod tests {
             let flat_fractions = strategy.target_fractions(&flat).unwrap();
             assert!(flat_fractions.iter().all(|fraction| *fraction == 0.0));
         }
+    }
+
+    #[test]
+    fn future_timestamp_gaps_never_alter_bars_per_day_or_earlier_signals() {
+        // 80 daily bars; appending 200 hourly bars at the tail must not shift cadence or
+        // any signal/fraction over the first 80 bars.
+        let mut base = Vec::with_capacity(80);
+        let start = chrono::DateTime::parse_from_rfc3339("2025-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        for i in 0..80 {
+            let price = 100.0 + (i as f64) * 1.2 + ((i % 3) as f64 - 1.0) * 2.5;
+            base.push(Bar::new(
+                "TEST",
+                start + chrono::Duration::days(i as i64),
+                price - 1.0,
+                price + 3.0,
+                price - 3.0,
+                price,
+                1000.0,
+                None::<String>,
+            ));
+        }
+        let mut extended = base.clone();
+        let tail_start = base.last().unwrap().timestamp;
+        for j in 1..=200 {
+            extended.push(Bar::new(
+                "TEST",
+                tail_start + chrono::Duration::hours(j),
+                200.0,
+                204.0,
+                196.0,
+                201.0,
+                1000.0,
+                None::<String>,
+            ));
+        }
+        assert!((bars_per_day(&base) - bars_per_day(&extended)).abs() < 1e-12);
+        for strat in [
+            &IntradayConvexBreakout as &dyn Strategy,
+            &IntradayVolExpansion as &dyn Strategy,
+        ] {
+            let s_base = strat.signals(&base);
+            let s_ext = strat.signals(&extended);
+            assert_eq!(s_base, s_ext[..base.len()], "{} signals shifted", strat.id());
+            let f_base = strat.target_fractions(&base).unwrap();
+            let f_ext = strat.target_fractions(&extended).unwrap();
+            assert_eq!(f_base, f_ext[..base.len()], "{} fractions shifted", strat.id());
+        }
+    }
+
+    #[test]
+    fn unusable_bar_while_in_position_preserves_nonzero_hold_fraction() {
+        let start = chrono::DateTime::parse_from_rfc3339("2025-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let mut bars = Vec::with_capacity(90);
+        for i in 0..90 {
+            let (price, spread) = if i < 55 {
+                (100.0 + (i as f64) * 0.4 + if i % 2 == 0 { 1.5 } else { -1.5 }, 2.0)
+            } else {
+                (125.0 + ((i - 55) as f64) * 5.0, 4.0)
+            };
+            bars.push(Bar::new(
+                "TEST",
+                start + chrono::Duration::days(i as i64),
+                price - 2.0,
+                price + spread,
+                price - spread,
+                price,
+                1000.0,
+                None::<String>,
+            ));
+        }
+        // Find an Enter bar for IntradayConvexBreakout, then poison the following bar with NaN close.
+        let clean_sigs = IntradayConvexBreakout.signals(&bars);
+        let enter_idx = clean_sigs
+            .iter()
+            .position(|&sig| sig == Signal::Enter)
+            .expect("convex enters on uptrend breakout");
+        let poison_idx = enter_idx + 1;
+        bars[poison_idx].close = f64::NAN;
+        let sigs = IntradayConvexBreakout.signals(&bars);
+        let fracs = IntradayConvexBreakout.target_fractions(&bars).unwrap();
+        assert_eq!(sigs[poison_idx], Signal::Hold);
+        assert!(
+            fracs[poison_idx] > 0.0 && (fracs[poison_idx] - fracs[enter_idx]).abs() < 1e-12,
+            "expected preserved hold fraction {}, got {}",
+            fracs[enter_idx],
+            fracs[poison_idx]
+        );
     }
 }
