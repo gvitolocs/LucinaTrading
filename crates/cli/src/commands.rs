@@ -329,11 +329,17 @@ fn describe_journal(health: &JournalHealth) -> String {
 // ---------------------------------------------------------------------------
 
 /// Parse an OHLCV CSV and merge it into the MyBook Parquet archive.
+///
+/// `intraday` decides what one UTC calendar day may hold. Without it the archive is
+/// daily: same-date duplicates collapse to one bar, the way a daily feed expects.
+/// With it every timestamp the file carries is kept, so a CSV of hourly candles holds
+/// its hours instead of being flattened to a single bar per day.
 pub fn ingest_csv(
     symbol: &str,
     input: &Path,
     currency: Option<&str>,
     paths: &Paths,
+    intraday: bool,
 ) -> Result<Rendered> {
     let bars = read_bars(input, symbol, currency)
         .with_context(|| format!("cannot parse {} as OHLCV", input.display()))?;
@@ -350,9 +356,19 @@ pub fn ingest_csv(
         ));
     }
 
-    let report = book
-        .upsert_daily_bars(symbol, &bars)
-        .with_context(|| format!("cannot archive {symbol} into MyBook"))?;
+    let (added, updated, collapsed) = if intraday {
+        let before = book.bar_count(symbol).unwrap_or(0);
+        book.upsert_bars(symbol, &bars)
+            .with_context(|| format!("cannot archive {symbol} into MyBook"))?;
+        let after = book.bar_count(symbol).unwrap_or(0);
+        let added = after.saturating_sub(before);
+        (added, bars.len().saturating_sub(added), 0)
+    } else {
+        let report = book
+            .upsert_daily_bars(symbol, &bars)
+            .with_context(|| format!("cannot archive {symbol} into MyBook"))?;
+        (report.added, report.updated, report.collapsed)
+    };
     let stored = book.bar_count(symbol).unwrap_or(0);
     let target = book.bar_file(symbol)?;
     let first = bars
@@ -371,9 +387,10 @@ pub fn ingest_csv(
             "input": input,
             "currency": bars.first().and_then(|bar| bar.currency.clone()),
             "rows_parsed": bars.len(),
-            "bars_added": report.added,
-            "bars_updated": report.updated,
-            "bars_collapsed": report.collapsed,
+            "intraday": intraday,
+            "bars_added": added,
+            "bars_updated": updated,
+            "bars_collapsed": collapsed,
             "bars_now_stored": stored,
             "first_bar": first,
             "last_bar": last,
@@ -386,8 +403,16 @@ pub fn ingest_csv(
         input.display()
     ));
     out.line(format!(
-        "archived       {symbol}: {} new bars, {} updated, {} collapsed, {} now stored",
-        report.added, report.updated, report.collapsed, stored
+        "archived       {symbol}: {} new bars, {} updated, {} collapsed, {} now stored ({})",
+        added,
+        updated,
+        collapsed,
+        stored,
+        if intraday {
+            "intraday, every timestamp kept"
+        } else {
+            "daily, one bar per UTC day"
+        }
     ));
     out.line(format!("parquet        {}", target.display()));
     out.line(format!("range          {first} .. {last}"));
@@ -3219,7 +3244,7 @@ VWCEd_EQ = "global-equities"
             mybook: Some(dir.path().join("not-mounted")),
             journal: None,
         };
-        let error = ingest_csv("VWCEd_EQ", &input, None, &paths).unwrap_err();
+        let error = ingest_csv("VWCEd_EQ", &input, None, &paths, false).unwrap_err();
         assert!(error.to_string().contains("MyBook"), "{error}");
         assert!(error.to_string().contains("nothing was written"), "{error}");
     }
@@ -3235,13 +3260,13 @@ VWCEd_EQ = "global-equities"
         };
         std::fs::create_dir_all(dir.path().join("mybook")).unwrap();
 
-        let first = ingest_csv("VWCEd_EQ", &input, Some("EUR"), &paths).unwrap();
+        let first = ingest_csv("VWCEd_EQ", &input, Some("EUR"), &paths, false).unwrap();
         assert_eq!(first.value["rows_parsed"], json!(30));
         assert_eq!(first.value["bars_now_stored"], json!(30));
         assert_eq!(first.value["currency"], json!("EUR"));
         assert!(first.render(false).contains("VWCEd_EQ"));
 
-        let second = ingest_csv("VWCEd_EQ", &input, Some("EUR"), &paths).unwrap();
+        let second = ingest_csv("VWCEd_EQ", &input, Some("EUR"), &paths, false).unwrap();
         assert_eq!(
             second.value["bars_added"],
             json!(0),
@@ -3251,7 +3276,7 @@ VWCEd_EQ = "global-equities"
 
         let longer = dir.path().join("more.csv");
         std::fs::write(&longer, csv(35, 100.0)).unwrap();
-        let third = ingest_csv("VWCEd_EQ", &longer, Some("EUR"), &paths).unwrap();
+        let third = ingest_csv("VWCEd_EQ", &longer, Some("EUR"), &paths, false).unwrap();
         assert_eq!(third.value["bars_now_stored"], json!(35));
 
         let book = paths.mybook();
@@ -3261,6 +3286,105 @@ VWCEd_EQ = "global-equities"
         assert!(bars
             .windows(2)
             .all(|pair| pair[0].timestamp <= pair[1].timestamp));
+    }
+
+    /// A CSV of intraday rows carries several bars per UTC day. The default daily
+    /// path collapses them to one bar per day; `--intraday` keeps every timestamp.
+    #[test]
+    fn ingest_csv_keeps_every_intraday_timestamp_only_when_asked() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mybook = dir.path().join("mybook");
+        std::fs::create_dir_all(&mybook).unwrap();
+        let input = dir.path().join("hours.csv");
+        // Two bars on each of three UTC days, stamped at 00:00 and 08:00.
+        let mut text = "date,open,high,low,close,volume\n".to_string();
+        let first = Utc.with_ymd_and_hms(2026, 3, 2, 0, 0, 0).unwrap();
+        for day in 0..3 {
+            for (hour, close) in [(0u32, 100.0), (8, 101.0)] {
+                let moment = first + chrono::Duration::days(day as i64)
+                    + chrono::Duration::hours(hour as i64);
+                text.push_str(&format!(
+                    "{},{:.2},{:.2},{:.2},{:.2},250000\n",
+                    moment.format("%Y-%m-%dT%H:%M:%SZ"),
+                    close - 0.4,
+                    close + 0.6,
+                    close - 0.8,
+                    close,
+                ));
+            }
+        }
+        std::fs::write(&input, text).unwrap();
+
+        let daily = Paths {
+            mybook: Some(dir.path().join("daily")),
+            journal: None,
+        };
+        std::fs::create_dir_all(daily.mybook.as_ref().unwrap()).unwrap();
+        let collapsed = ingest_csv("VWCEd_EQ", &input, Some("EUR"), &daily, false).unwrap();
+        assert_eq!(collapsed.value["rows_parsed"], json!(6));
+        assert_eq!(collapsed.value["intraday"], json!(false));
+        assert_eq!(
+            collapsed.value["bars_now_stored"],
+            json!(3),
+            "the daily path keeps one bar per UTC day"
+        );
+        assert_eq!(
+            collapsed.value["bars_added"],
+            json!(3),
+            "three of the six rows are the same UTC day as another"
+        );
+
+        let intraday = Paths {
+            mybook: Some(dir.path().join("intraday")),
+            journal: None,
+        };
+        std::fs::create_dir_all(intraday.mybook.as_ref().unwrap()).unwrap();
+        let kept = ingest_csv("VWCEd_EQ", &input, Some("EUR"), &intraday, true).unwrap();
+        assert_eq!(kept.value["rows_parsed"], json!(6));
+        assert_eq!(kept.value["intraday"], json!(true));
+        assert_eq!(
+            kept.value["bars_now_stored"],
+            json!(6),
+            "every timestamp is stored"
+        );
+        assert_eq!(kept.value["bars_collapsed"], json!(0));
+        assert_eq!(kept.value["bars_added"], json!(6));
+
+        let stored = intraday.mybook().load_bars("VWCEd_EQ").unwrap();
+        assert_eq!(stored.len(), 6);
+        let stamps: Vec<String> = stored
+            .iter()
+            .map(|bar| bar.timestamp.format("%Y-%m-%dT%H:%M:%S").to_string())
+            .collect();
+        assert_eq!(
+            stamps,
+            vec![
+                "2026-03-02T00:00:00",
+                "2026-03-02T08:00:00",
+                "2026-03-03T00:00:00",
+                "2026-03-03T08:00:00",
+                "2026-03-04T00:00:00",
+                "2026-03-04T08:00:00",
+            ]
+        );
+
+        // Re-ingesting the same hours adds nothing: the archive is keyed by timestamp.
+        let again = ingest_csv("VWCEd_EQ", &input, Some("EUR"), &intraday, true).unwrap();
+        assert_eq!(again.value["bars_added"], json!(0));
+        assert_eq!(again.value["bars_now_stored"], json!(6));
+
+        // Incremental batch: 1 overlapping timestamp + 2 new timestamps on the same day.
+        let incremental_csv = dir.path().join("incremental.csv");
+        std::fs::write(
+            &incremental_csv,
+            "date,open,high,low,close,volume\n             2026-03-04T08:00:00Z,100.60,101.60,100.20,101.00,250000\n             2026-03-04T16:00:00Z,101.60,102.60,101.20,102.00,250000\n             2026-03-05T00:00:00Z,102.60,103.60,102.20,103.00,250000\n",
+        )
+        .unwrap();
+        let inc = ingest_csv("VWCEd_EQ", &incremental_csv, Some("EUR"), &intraday, true).unwrap();
+        assert_eq!(inc.value["bars_added"], json!(2));
+        assert_eq!(inc.value["bars_updated"], json!(1));
+        assert_eq!(inc.value["bars_collapsed"], json!(0));
+        assert_eq!(inc.value["bars_now_stored"], json!(8));
     }
 
     #[test]
@@ -3504,7 +3628,7 @@ VWCEd_EQ = "global-equities"
 
         let input = dir.path().join("sap.csv");
         std::fs::write(&input, csv(120, 200.0)).unwrap();
-        ingest_csv("SAPd_EQ", &input, Some("EUR"), &paths).unwrap();
+        ingest_csv("SAPd_EQ", &input, Some("EUR"), &paths, false).unwrap();
         let error = backtest(&run).unwrap_err();
         assert!(
             error.to_string().contains("benchmark VWCEd_EQ"),

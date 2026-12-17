@@ -29,6 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
+use axum::http::HeaderMap;
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
@@ -170,6 +171,31 @@ pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
         difference |= (a ^ b) as usize;
     }
     difference == 0
+}
+
+/// The token a request presented in its header, or nothing at all.
+///
+/// Every authenticated surface — the desk and the compute server — reads its
+/// credential this way, so the header name and the constant-time comparison behind it
+/// live in one place and cannot drift apart.
+pub fn presented_token(headers: &HeaderMap) -> &str {
+    headers
+        .get(TOKEN_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+}
+
+/// The refusal every authenticated route answers with when no token was presented.
+pub fn unauthorized() -> DeskError {
+    DeskError::new(
+        401,
+        "unauthorized",
+        format!(
+            "this route needs the {} header holding the token the operator's token file \
+             carries",
+            TOKEN_HEADER.to_ascii_uppercase()
+        ),
+    )
 }
 
 /// The uid this process runs as. Read from the kernel rather than guessed, so a

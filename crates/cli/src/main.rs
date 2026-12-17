@@ -10,11 +10,14 @@
 //! local interface (`serve`). `desk` is the owner's own surface: Lucina proposes,
 //! the owner approves, and an order goes out only after a confirmation code.
 //! `bitvavo-balance` reads that exchange's account and nothing else;
-//! `ingest-bitvavo` reads its public candles and nothing else. No subcommand sends
-//! an order the owner has not confirmed, and `serve` refuses a policy that asks
-//! for live trading.
+//! `ingest-bitvavo` reads its public candles and nothing else. `compute` is the heavy
+//! half on its own machine: it lists the archive, ingests public candles and backtests
+//! rules, and holds no credential, places no order and writes no journal.
+//! No subcommand sends an order the owner has not confirmed, and `serve` refuses a
+//! policy that asks for live trading.
 
 mod commands;
+mod compute;
 mod csv;
 mod desk;
 mod explain;
@@ -76,6 +79,10 @@ enum Command {
         /// priced later.
         #[arg(long, value_name = "CODE")]
         currency: Option<String>,
+        /// Keep every timestamp the file carries instead of collapsing same-date rows
+        /// to one bar per UTC day, for a CSV of intraday candles.
+        #[arg(long)]
+        intraday: bool,
         #[arg(long, value_name = "PATH")]
         mybook: Option<PathBuf>,
     },
@@ -313,6 +320,24 @@ enum Command {
         #[arg(long)]
         allow_non_loopback: bool,
     },
+    /// Run the heavy half of Lucina on its own machine: archive listings, ingest and
+    /// rule backtests over loopback HTTP. Read-only — no credential, no order, no
+    /// journal write, no money.
+    Compute {
+        /// Address to serve on. Outside the loopback range it needs --allow-non-loopback.
+        #[arg(long, default_value = compute::DEFAULT_BIND, value_name = "ADDR:PORT")]
+        bind: String,
+        /// The file holding the token every authenticated route demands: a regular
+        /// file, mode 0600, owned by the running user, at least 32 bytes.
+        #[arg(long, value_name = "PATH")]
+        token_file: PathBuf,
+        /// MyBook archive root. Defaults to $LUCINA_MYBOOK_ROOT or the host mount.
+        #[arg(long, value_name = "PATH")]
+        mybook: Option<PathBuf>,
+        /// Allow a bind address other than 127.0.0.1 or ::1.
+        #[arg(long)]
+        allow_non_loopback: bool,
+    },
     /// Run paper cycles on a timer and serve read-only status over loopback HTTP.
     Serve {
         /// Policy file, for the authorized instruments, the limits and the capital.
@@ -398,13 +423,14 @@ async fn dispatch(cli: &Cli) -> Result<commands::Rendered> {
             symbol,
             input,
             currency,
+            intraday,
             mybook,
         } => {
             let paths = Paths {
                 mybook: mybook.clone(),
                 journal: None,
             };
-            commands::ingest_csv(symbol, input, currency.as_deref(), &paths)
+            commands::ingest_csv(symbol, input, currency.as_deref(), &paths, *intraday)
         }
         Command::IngestEu {
             symbols,
@@ -676,6 +702,24 @@ async fn dispatch(cli: &Cli) -> Result<commands::Rendered> {
                 json: cli.json,
             };
             desk::run(config).await.context("desk failed")
+        }
+        Command::Compute {
+            bind,
+            token_file,
+            mybook,
+            allow_non_loopback,
+        } => {
+            let config = compute::ComputeConfig {
+                bind: bind.clone(),
+                token_file: token_file.clone(),
+                paths: Paths {
+                    mybook: mybook.clone(),
+                    journal: None,
+                },
+                allow_non_loopback: *allow_non_loopback,
+                json: cli.json,
+            };
+            compute::run(config).await.context("compute failed")
         }
         Command::Serve {
             policy,
