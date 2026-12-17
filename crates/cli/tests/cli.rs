@@ -2826,7 +2826,7 @@ fn the_meter_reads_a_gauge_from_archived_bars_and_writes_nothing() {
     assert_eq!(report["bars_available"], 300);
     assert_eq!(
         report["strategies_consulted"].as_array().map(Vec::len),
-        Some(22)
+        Some(24)
     );
     assert_eq!(
         report["disclaimer"],
@@ -3029,6 +3029,8 @@ fn strategies_lists_the_registry_without_promising_a_backtest() {
         "ilmanen-regime",
         "elder-triple",
         "taleb-convex-tail",
+        "intraday-convex-breakout",
+        "intraday-vol-expansion",
     ] {
         assert!(out.contains(id), "missing {id} in\n{out}");
     }
@@ -3040,14 +3042,14 @@ fn strategies_lists_the_registry_without_promising_a_backtest() {
     assert!(ok, "{err}");
     let report: serde_json::Value = serde_json::from_str(&out).expect("valid json");
     assert_eq!(report["command"], "strategies");
-    assert_eq!(report["count"], 22);
-    assert_eq!(report["ids"].as_array().map(Vec::len), Some(22));
+    assert_eq!(report["count"], 24);
+    assert_eq!(report["ids"].as_array().map(Vec::len), Some(24));
     assert!(
         report["benchmark_return"].is_null(),
         "no symbol was given, so no benchmark is invented: {report}"
     );
     let rules = report["rules"].as_array().expect("rules");
-    assert_eq!(rules.len(), 22);
+    assert_eq!(rules.len(), 24);
     for rule in rules {
         assert!(rule["id"].is_string(), "{rule}");
         assert!(rule["name"].is_string(), "{rule}");
@@ -3109,7 +3111,7 @@ fn strategies_backtests_every_rule_on_archived_bars() {
     assert!(ok, "{err}");
     let report: serde_json::Value = serde_json::from_str(&out).expect("valid json");
     assert_eq!(report["symbol"], "UPX");
-    assert_eq!(report["count"], 22);
+    assert_eq!(report["count"], 24);
     assert_eq!(report["bars_available"], 300);
     assert_eq!(report["costs"]["fee_bps"], 10.0);
     assert!(
@@ -3121,7 +3123,7 @@ fn strategies_backtests_every_rule_on_archived_bars() {
         .unwrap_or_else(|| panic!("benchmark_return missing from {report}"));
     assert!(benchmark.is_finite(), "{benchmark} is not a number");
     let rules = report["rules"].as_array().expect("rules");
-    assert_eq!(rules.len(), 22);
+    assert_eq!(rules.len(), 24);
     for rule in rules {
         for key in ["total_return", "max_drawdown", "sharpe", "periods_per_year"] {
             let value = rule[key]
@@ -3183,7 +3185,7 @@ fn strategies_reads_only_the_day_window_the_operator_asked_for() {
     assert_eq!(report["to"], "2024-06-30");
     assert_eq!(report["bars_available"], 122);
     let rules = report["rules"].as_array().expect("rules");
-    assert_eq!(rules.len(), 22);
+    assert_eq!(rules.len(), 24);
     for rule in rules {
         assert_eq!(rule["bars"], 122, "{}", rule["id"]);
         for key in ["total_return", "max_drawdown", "sharpe", "periods_per_year"] {

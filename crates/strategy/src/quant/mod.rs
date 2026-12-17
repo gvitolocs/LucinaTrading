@@ -19,7 +19,7 @@ pub use alpha_regime::{GrinoldIcAlpha, IlmanenRegime, LopezCusumBarrier};
 pub use reversion_micro::{BouchaudOrderFlow, ChanOuReversion};
 pub use short_term::{
     AzizVwapBreakout, CarteaOfiImpulse, CarverNoTradeBand, ChanShortHalflife, HasbrouckVrRegime,
-    OharaInventorySweep,
+    IntradayConvexBreakout, IntradayVolExpansion, OharaInventorySweep,
 };
 pub use trend_vol::{
     CarverVolTrend, ElderTripleScreen, TalebConvexTail, ThorpKellyMomentum, TsayGarchVol,

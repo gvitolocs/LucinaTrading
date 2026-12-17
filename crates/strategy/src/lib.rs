@@ -28,8 +28,8 @@ pub use meter::{
 pub use quant::{
     AzizVwapBreakout, BouchaudOrderFlow, CarteaOfiImpulse, CarverNoTradeBand, CarverVolTrend,
     ChanOuReversion, ChanShortHalflife, ElderTripleScreen, GrinoldIcAlpha, HasbrouckVrRegime,
-    IlmanenRegime, LopezCusumBarrier, OharaInventorySweep, TalebConvexTail, ThorpKellyMomentum,
-    TsayGarchVol,
+    IlmanenRegime, IntradayConvexBreakout, IntradayVolExpansion, LopezCusumBarrier,
+    OharaInventorySweep, TalebConvexTail, ThorpKellyMomentum, TsayGarchVol,
 };
 pub use registry::{
     BnfRules, DonchianBreakout, MacdTrend, Registry, Rsi2Reversion, RuleBacktest, RuleCosts,
