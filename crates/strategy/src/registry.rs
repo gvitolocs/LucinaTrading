@@ -2,9 +2,9 @@
 //!
 //! A rule here is a pure function from a bar prefix to a *stance* on every bar: enter,
 //! hold, or stay out. Nothing in this module places an order, sizes a live position or
-//! talks to a venue. It exists so the meter can ask sixteen independent rules what they
-//! think of a market, and so `lucina-trading strategies` can show what each one would
-//! have done with the archived bars, priced with the operator's own friction.
+//! talks to a venue. It exists so the meter can ask every rule it holds what they think
+//! of a market, and so `lucina-trading strategies` can show what each one would have done
+//! with the archived bars, priced with the operator's own friction.
 //!
 //! Stances are per-bar and look only backwards, so the same prefix always yields the
 //! same answer; the tests assert that directly rather than trusting the code shape.
@@ -28,8 +28,8 @@ use crate::indicators::{closes, donchian, ema, macd, rsi, sma};
 use crate::quant::{
     AzizVwapBreakout, BouchaudOrderFlow, CarteaOfiImpulse, CarverNoTradeBand, CarverVolTrend,
     ChanOuReversion, ChanShortHalflife, ElderTripleScreen, GrinoldIcAlpha, HasbrouckVrRegime,
-    IlmanenRegime, LopezCusumBarrier, OharaInventorySweep, TalebConvexTail, ThorpKellyMomentum,
-    TsayGarchVol,
+    IlmanenRegime, IntradayConvexBreakout, IntradayVolExpansion, LopezCusumBarrier,
+    OharaInventorySweep, TalebConvexTail, ThorpKellyMomentum, TsayGarchVol,
 };
 
 /// Fast average of the trend-following cross.
@@ -502,6 +502,8 @@ impl Registry {
                 Box::new(CarverNoTradeBand),
                 Box::new(OharaInventorySweep),
                 Box::new(AzizVwapBreakout),
+                Box::new(IntradayConvexBreakout),
+                Box::new(IntradayVolExpansion),
             ],
         }
     }
@@ -920,7 +922,7 @@ mod tests {
     // -- the registry itself ---------------------------------------------------
 
     #[test]
-    fn the_registry_offers_the_twenty_two_documented_rules() {
+    fn the_registry_offers_the_twenty_four_documented_rules() {
         let registry = Registry::builtin();
         assert_eq!(
             registry.ids(),
@@ -947,11 +949,44 @@ mod tests {
                 "carver-notrade-band",
                 "ohara-inventory-sweep",
                 "aziz-vwap-breakout",
+                "intraday-convex-breakout",
+                "intraday-vol-expansion",
             ]
         );
-        assert_eq!(registry.len(), 22);
+        assert_eq!(registry.len(), 24);
         assert!(!registry.is_empty());
         assert!(registry.get("nope").is_none());
+    }
+
+    #[test]
+    fn the_cadence_rules_are_selectable_and_survive_the_tester() {
+        let registry = Registry::builtin();
+        let wanted: Vec<String> = vec![
+            "intraday-convex-breakout".to_owned(),
+            "intraday-vol-expansion".to_owned(),
+        ];
+        let chosen = registry.select(&wanted).expect("both cadence rules are registered");
+        assert_eq!(chosen.len(), 2);
+        let bars = ranged(260);
+        for strategy in chosen {
+            assert!(
+                strategy
+                    .params()
+                    .as_object()
+                    .expect("parameters are an object")
+                    .keys()
+                    .any(|key| key.ends_with("_days")),
+                "{} never publishes the day lengths it scales",
+                strategy.id()
+            );
+            let outcome = backtest(&*strategy, &bars, 10_000.0, &RuleCosts::default());
+            assert_eq!(outcome.equity.len(), bars.len(), "{}", strategy.id());
+            assert!(
+                outcome.total_return.is_finite() && outcome.sharpe.is_finite(),
+                "{} produced an unusable report: {outcome:?}",
+                strategy.id()
+            );
+        }
     }
 
     #[test]
@@ -1106,7 +1141,7 @@ mod tests {
         );
 
         let registry = Registry::builtin();
-        assert_eq!(registry.len(), 22);
+        assert_eq!(registry.len(), 24);
         for strategy in registry.strategies() {
             let whole = strategy.signals(&bars);
             assert_eq!(whole.len(), bars.len(), "{}", strategy.id());
