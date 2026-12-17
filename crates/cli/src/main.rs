@@ -23,6 +23,7 @@ mod desk;
 mod explain;
 mod pnl;
 mod serve;
+mod signals_ext;
 mod yahoo;
 
 use std::path::PathBuf;

@@ -6,6 +6,7 @@ pub mod indicators;
 pub mod meter;
 pub mod quant;
 pub mod registry;
+pub mod scenarios;
 
 pub use backtest::{
     buy_and_hold, copenhagen_day, max_drawdown, periods_per_year_of, run, sharpe_ratio,
@@ -33,4 +34,11 @@ pub use quant::{
 pub use registry::{
     BnfRules, DonchianBreakout, MacdTrend, Registry, Rsi2Reversion, RuleBacktest, RuleCosts,
     SmaCross, Strategy,
+};
+pub use scenarios::{
+    simulate_scenarios, stochastic_ensemble, EnsembleMember, FeeHurdle, PriceFan,
+    RandomBaselineStats, ScenarioConfig, ScenarioRegime, ScenarioReport, Stance,
+    StochasticEnsemble, StrategyScenarioStats, DEFAULT_BLOCK_LEN, DEFAULT_CAPITAL,
+    DEFAULT_HORIZON_BARS, DEFAULT_PATHS, MAX_BLOCK_LEN, MAX_HORIZON_BARS, MAX_PATHS,
+    MIN_BLOCK_LEN, MIN_HISTORY_BARS, MIN_HORIZON_BARS, MIN_PATHS,
 };

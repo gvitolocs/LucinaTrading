@@ -565,7 +565,7 @@ impl Default for Registry {
 }
 
 /// Friction the registry's tester charges, in basis points.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct RuleCosts {
     /// Venue fee on every fill, buy and sell.
     pub fee_bps: f64,

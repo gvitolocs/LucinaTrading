@@ -2,14 +2,17 @@
 //!
 //! The desk proposes and the owner confirms; this process does the arithmetic the desk
 //! is too small to carry: it lists what MyBook holds, pulls completed Bitvavo candles,
-//! and runs every rule in the registry over an archive, a window, or a whole sweep of
-//! symbols and cost regimes. It is meant to run on `nezopt` while the desk runs on
-//! `tetris`.
+//! runs every rule in the registry over an archive, a window, or a whole sweep of symbols
+//! and cost regimes, draws a forward scenario fan over the same bars, and reads the
+//! outside world — live fees, sentiment, funding and the wire — into one context. It is
+//! meant to run on `nezopt` while the desk runs on `tetris`.
 //!
 //! What it is not: it reads no broker credential, places no order, writes no journal row
 //! and moves no money. The only thing it writes is the Parquet bars an ingest route was
-//! asked for, and the only network it reaches is Bitvavo's public candle endpoint.
-//! Everything else here reads.
+//! asked for, and the only network it reaches is public and read-only: Bitvavo's candles
+//! and its book, the fear and greed index, a perp premium index and the wire's RSS. Those
+//! last four are context rather than a signal — each one degrades into a record when it
+//! does not answer, and nothing here turns a reading of the world into an order.
 //!
 //! Three things hold the design together:
 //!
@@ -20,8 +23,10 @@
 //!   answers the requests, with a sweep bounding itself by a semaphore;
 //! * every refusal carries `{"error":{"code","message"}}`, the desk's own contract.
 
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,6 +39,7 @@ use axum::response::{IntoResponse, Response as HttpResponse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{NaiveDate, SecondsFormat, Utc};
+use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
@@ -46,12 +52,20 @@ use lucina_trading_storage::MyBook;
 use lucina_trading_strategy::backtest::buy_and_hold;
 use lucina_trading_strategy::registry::backtest as registry_backtest;
 use lucina_trading_strategy::{
-    periods_per_year_of, Registry, RuleBacktest, RuleCosts, DEFAULT_FEE_BPS, DEFAULT_SLIPPAGE_BPS,
+    periods_per_year_of, simulate_scenarios, stochastic_ensemble, Registry, RuleBacktest,
+    RuleCosts, ScenarioConfig, ScenarioRegime, ScenarioReport, StochasticEnsemble,
+    DEFAULT_BLOCK_LEN, DEFAULT_FEE_BPS, DEFAULT_HORIZON_BARS, DEFAULT_PATHS, DEFAULT_SLIPPAGE_BPS,
+    MAX_BLOCK_LEN, MAX_HORIZON_BARS, MAX_PATHS, MIN_BLOCK_LEN, MIN_HISTORY_BARS, MIN_HORIZON_BARS,
+    MIN_PATHS,
 };
 
 use crate::commands::{self, Paths, Rendered};
 use crate::desk::{presented_token, unauthorized, DeskError, Token};
 use crate::serve;
+use crate::signals_ext::{
+    ExternalContext, FeedStatus, SignalsClient, BITVAVO_MAKER_FEE_BPS, BITVAVO_TAKER_FEE_BPS,
+    TAKER_SLIPPAGE_BPS_PER_SIDE,
+};
 
 /// Address the compute server binds when the operator names none.
 pub const DEFAULT_BIND: &str = "127.0.0.1:18769";
@@ -83,6 +97,18 @@ pub const SPLIT_FULL: &str = "full";
 pub const SPLIT_IN_SAMPLE: &str = "in_sample";
 /// The window a split sweep reports from `oos_from` onwards under.
 pub const SPLIT_OUT_OF_SAMPLE: &str = "out_of_sample";
+/// The friction `POST /compute/scenarios` charges when the caller names none: the maker
+/// regime `default_regimes` already prices, the cheapest way to rest an order.
+pub const SCENARIO_FEE_BPS: f64 = 15.0;
+pub const SCENARIO_SLIPPAGE_BPS: f64 = 2.0;
+/// The exploration temperature the sleeve draws at when the caller names none: enough to
+/// move a rule's weight, not enough to overwrite the rule's own backtest.
+pub const DEFAULT_EXPLORATION_TEMP: f64 = 0.15;
+/// The paths `POST /compute/outlook` draws when the caller names none. Smaller than a pure
+/// scenario run's, because the same request also waits on four live feeds.
+pub const DEFAULT_OUTLOOK_PATHS: usize = 300;
+/// The execution modes `POST /compute/outlook` prices a round trip under.
+pub const EXECUTION_MODES: [&str; 2] = ["maker", "taker"];
 
 // ---------------------------------------------------------------------------
 // The cost regimes a sweep runs under
@@ -267,6 +293,9 @@ pub fn router(compute: Arc<Compute>) -> Router {
         .route("/compute/ingest", post(ingest))
         .route("/compute/strategies", post(strategies))
         .route("/compute/sweep", post(sweep))
+        .route("/compute/context", post(context))
+        .route("/compute/scenarios", post(scenarios))
+        .route("/compute/outlook", post(outlook))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .layer(middleware::from_fn(contract_errors))
@@ -457,10 +486,7 @@ async fn ingest(
     body: Bytes,
 ) -> Result<Json<Value>, DeskError> {
     let body = parse_json(&body)?;
-    let asked = text(&body, "market")?;
-    let market = crate::desk::proposals::bitvavo_market(&asked).ok_or_else(|| {
-        DeskError::bad_request(format!("'{asked}' is not a Bitvavo EUR market such as BTC-EUR"))
-    })?;
+    let market = market_of(&text(&body, "market")?)?;
     let interval = optional_text(&body, "interval")?
         .unwrap_or_else(|| DEFAULT_INTERVAL.to_string());
     if !CANDLE_INTERVALS.contains(&interval.as_str()) {
@@ -619,6 +645,443 @@ async fn sweep(
         "strategies": strategies,
         "results": results,
     })))
+}
+
+// ---------------------------------------------------------------------------
+// The routes that read the outside world
+// ---------------------------------------------------------------------------
+
+/// The live external context for one market: Bitvavo's fees and book, the fear and greed
+/// index, perp funding and the wire, read in parallel and composed into one record.
+///
+/// Nothing here is a prediction, and no quiet feed is a refusal: a source that does not
+/// answer degrades into its record and lowers `confidence`. Only a market the venue cannot
+/// quote is refused, and it is refused before a single request goes out.
+async fn context(body: Bytes) -> Result<Json<ExternalContext>, DeskError> {
+    let body = parse_json(&body)?;
+    let market = market_of(&text(&body, "market")?)?;
+    let read = SignalsClient::new()
+        .fetch_context(&market)
+        .await
+        .map_err(DeskError::bad_request)?;
+    Ok(Json(read))
+}
+
+/// A forward scenario fan over one symbol's archived bars, and the Thompson-sampled sleeve
+/// that reads the same rules against the same costs.
+///
+/// Both are drawn from one seed, so an operator can name a seed and replay the whole answer.
+async fn scenarios(
+    State(compute): State<Arc<Compute>>,
+    body: Bytes,
+) -> Result<Json<ScenariosAnswer>, DeskError> {
+    let body = parse_json(&body)?;
+    let request = scenario_request(&compute, &body)?;
+    let symbol = request.symbol.clone();
+    let _permit = compute
+        .permits()
+        .acquire_owned()
+        .await
+        .map_err(|error| DeskError::internal(error.to_string()))?;
+    let (report, ensemble) = scenarios_blocking(request).await?;
+    Ok(Json(ScenariosAnswer {
+        symbol,
+        scenarios: report,
+        ensemble,
+    }))
+}
+
+/// The whole reading in one call: the live outside world, the fees that reading implies, a
+/// forward fan drawn in the regime the outside world recommends, and a verdict that says
+/// plainly what answered, what a round trip costs and what the paths did.
+async fn outlook(
+    State(compute): State<Arc<Compute>>,
+    body: Bytes,
+) -> Result<Json<OutlookAnswer>, DeskError> {
+    let body = parse_json(&body)?;
+    let market = market_of(&text(&body, "market")?)?;
+    let mode = execution_mode(&body)?;
+    let book = compute.book();
+    let symbol = match optional_text(&body, "symbol")? {
+        Some(asked) => valid_symbol(&book, &asked)?,
+        // A market named without a symbol reads the archive key it becomes, because the
+        // caller should not have to know that BTC-EUR is stored as BTCEUR_1D.
+        None => valid_symbol(&book, &market.replace('-', ""))?,
+    };
+    let strategies = strategy_ids(&body, &Registry::builtin())?;
+    let horizon_bars = bounded_count(
+        &body,
+        "horizon_bars",
+        DEFAULT_HORIZON_BARS,
+        MIN_HORIZON_BARS,
+        MAX_HORIZON_BARS,
+    )?;
+    let paths = bounded_count(&body, "paths", DEFAULT_OUTLOOK_PATHS, MIN_PATHS, MAX_PATHS)?;
+    let exploration_temp = bounded_fraction(
+        &body,
+        "exploration_temp",
+        DEFAULT_EXPLORATION_TEMP,
+        0.0,
+        1.0,
+    )?;
+    let seed = seed_of(&body)?;
+
+    let read = SignalsClient::new()
+        .fetch_context(&market)
+        .await
+        .map_err(DeskError::bad_request)?;
+    let costs = live_costs(read.venue.spread_bps, mode == "maker");
+    let request = ScenarioRequest {
+        archive: compute.paths().clone(),
+        symbol,
+        strategies,
+        exploration_temp,
+        live_round_trip_bps: all_in_bps(&costs),
+        config: ScenarioConfig {
+            horizon_bars,
+            paths,
+            block_len: DEFAULT_BLOCK_LEN,
+            seed,
+            // The regime the wire, the crowd and the tape point at. An unreadable name
+            // falls back to the archive's own volatility rather than to a guess.
+            regime: ScenarioRegime::from_str(read.recommended_regime)
+                .unwrap_or(ScenarioRegime::Neutral),
+            news_bias: read.news.news_score.clamp(-1.0, 1.0),
+            costs,
+            capital: BACKTEST_CAPITAL,
+        },
+    };
+    let asked_symbol = request.symbol.clone();
+    let _permit = compute
+        .permits()
+        .acquire_owned()
+        .await
+        .map_err(|error| DeskError::internal(error.to_string()))?;
+    let (report, ensemble) = scenarios_blocking(request).await?;
+    let verdict = outlook_verdict(&read, &ensemble, &report, mode);
+    Ok(Json(OutlookAnswer {
+        market,
+        symbol: asked_symbol,
+        live_price: read.venue.mid,
+        execution_mode: mode,
+        all_in_round_trip_bps: all_in_bps(&costs),
+        external_context: read,
+        ensemble,
+        scenarios: report,
+        verdict,
+    }))
+}
+
+/// What `POST /compute/scenarios` answers.
+#[derive(Serialize)]
+struct ScenariosAnswer {
+    symbol: String,
+    scenarios: ScenarioReport,
+    ensemble: StochasticEnsemble,
+}
+
+/// What `POST /compute/outlook` answers.
+#[derive(Serialize)]
+struct OutlookAnswer {
+    market: String,
+    symbol: String,
+    /// The venue's mid, and nothing at all when its book did not answer.
+    live_price: Option<f64>,
+    execution_mode: &'static str,
+    all_in_round_trip_bps: f64,
+    external_context: ExternalContext,
+    ensemble: StochasticEnsemble,
+    scenarios: ScenarioReport,
+    verdict: OutlookVerdict,
+}
+
+/// The combined reading: a stance, how much of the world answered, what the fee gate says,
+/// and the lines that explain each of them.
+#[derive(Serialize)]
+struct OutlookVerdict {
+    stance: &'static str,
+    confidence: f64,
+    fee_gate: &'static str,
+    summary: Vec<String>,
+}
+
+/// The honest combined reading. Every line names what it was drawn from, and the last one
+/// says what a bootstrap is not.
+fn outlook_verdict(
+    read: &ExternalContext,
+    ensemble: &StochasticEnsemble,
+    report: &ScenarioReport,
+    mode: &str,
+) -> OutlookVerdict {
+    let mut summary = Vec::with_capacity(9);
+    let traded = ensemble
+        .members
+        .iter()
+        .filter(|member| member.avg_edge_rt_bps.is_some())
+        .count();
+    summary.push(format!(
+        "{} rules read on {} bars, and {traded} of them traded often enough to have a \
+         round trip worth comparing against a live one",
+        ensemble.members.len(),
+        report.bars_used
+    ));
+    match read.news.status {
+        FeedStatus::Ok => summary.push(format!(
+            "the wire scored {:+.2} over {} kept of {} headlines, with event risk {} on {} \
+             high-impact terms",
+            read.news.news_score,
+            read.news.items_kept,
+            read.news.items_seen,
+            read.news.event_risk,
+            read.news.event_risk_hits
+        )),
+        FeedStatus::Unavailable => summary.push(gap("the wire", read.news.detail.as_deref())),
+    }
+    match read.sentiment.status {
+        FeedStatus::Ok => {
+            let value = match read.sentiment.value {
+                Some(value) => format!("{value:.0}"),
+                None => "no reading".to_string(),
+            };
+            let label = read
+                .sentiment
+                .classification
+                .as_deref()
+                .unwrap_or("unclassified");
+            summary.push(format!(
+                "fear & greed reads {value} ({label}), which is contrarian {:+.2}",
+                read.sentiment.contrarian_score
+            ));
+        }
+        FeedStatus::Unavailable => {
+            summary.push(gap("fear & greed", read.sentiment.detail.as_deref()))
+        }
+    }
+    match read.funding.status {
+        FeedStatus::Ok => {
+            let basis = match read.funding.basis_bps {
+                Some(basis) => format!("{basis:.1} bps"),
+                None => "no index to read".to_string(),
+            };
+            summary.push(format!(
+                "funding on {} is {:.1} bps against {}, putting positioning at {:+.2}",
+                read.funding.symbol,
+                read.funding.funding_rate_bps,
+                basis,
+                read.funding.positioning_score
+            ));
+        }
+        FeedStatus::Unavailable => {
+            summary.push(gap("perp funding", read.funding.detail.as_deref()))
+        }
+    }
+    match read.venue.status {
+        FeedStatus::Ok => {
+            let spread = read
+                .venue
+                .spread_bps
+                .map_or_else(|| "unquoted".to_string(), |spread| format!("{spread:.1} bps"));
+            let moved = match read.venue.change_24h_pct {
+                Some(change) => format!("{change:+.2}%"),
+                None => "nothing readable".to_string(),
+            };
+            summary.push(format!(
+                "the book on {} shows a {spread} and a day that moved {moved}",
+                read.venue.market
+            ));
+        }
+        FeedStatus::Unavailable => {
+            summary.push(gap("the Bitvavo book", read.venue.detail.as_deref()))
+        }
+    }
+    summary.push(format!(
+        "a {mode} round trip on {} costs {:.1} bps against a weighted historical edge of \
+         {:+.1} bps, so the fee gate reads {}",
+        read.market,
+        ensemble.live_round_trip_cost_bps,
+        ensemble.expected_edge_rt_bps,
+        ensemble.fee_hurdle
+    ));
+    let fan = &report.price_fan;
+    summary.push(format!(
+        "{} paths of {} bars drawn in the {} regime from a last close of {:.2} end at a \
+         median of {:.2} with a 5th percentile of {:.2}; {:.0}% finish above where they \
+         started and the worst 5% average {:+.2}%",
+        report.paths,
+        report.horizon_bars,
+        report.regime,
+        report.last_close,
+        fan.p50,
+        fan.p5,
+        fan.prob_up * 100.0,
+        fan.cvar_95_return * 100.0
+    ));
+    let viable = report.strategies.iter().filter(|row| row.fee_viable).count();
+    summary.push(format!(
+        "{viable} of {} rules are fee-viable over the horizon; a rule that entered and left \
+         at random medians {:+.2}% over the same paths while paying {:.1} bps of fee drag",
+        report.strategies.len(),
+        report.random_baseline.p50_return * 100.0,
+        report.random_baseline.avg_fee_drag_bps
+    ));
+    summary.push(format!(
+        "these paths resample this archive's own volatility, so they describe a \
+         distribution of the past and not a promise; confidence is {:.2} because not every \
+         feed answered",
+        read.confidence
+    ));
+
+    OutlookVerdict {
+        stance: ensemble.stance.as_str(),
+        confidence: read.confidence,
+        fee_gate: ensemble.fee_hurdle.as_str(),
+        summary,
+    }
+}
+
+/// The line a feed that did not answer leaves behind. A missing feed is a fact about the
+/// reading, so it is named with the reason it gave rather than left blank.
+fn gap(feed: &str, detail: Option<&str>) -> String {
+    match detail {
+        Some(detail) => format!("{feed} did not answer: {detail}"),
+        None => format!("{feed} did not answer and gave no reason"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The scenario fan, and the request that describes it
+// ---------------------------------------------------------------------------
+
+/// One unit of heavy work: read a symbol's bars, draw the fan and the sleeve over them.
+///
+/// Owned end to end, because it crosses into a blocking thread: no registry, no borrow of
+/// the server, nothing that cannot be moved.
+struct ScenarioRequest {
+    archive: Paths,
+    symbol: String,
+    strategies: Vec<String>,
+    exploration_temp: f64,
+    /// What one live round trip costs, the number the sleeve's edge is judged against.
+    live_round_trip_bps: f64,
+    config: ScenarioConfig,
+}
+
+/// Validate a scenario body and turn it into the work to hand to a blocking thread. Every
+/// bound is checked here, before a permit is taken or a thread is spawned.
+fn scenario_request(compute: &Compute, body: &Value) -> Result<ScenarioRequest, DeskError> {
+    let book = compute.book();
+    let symbol = valid_symbol(&book, &text(body, "symbol")?)?;
+    let strategies = strategy_ids(body, &Registry::builtin())?;
+    let horizon_bars = bounded_count(
+        body,
+        "horizon_bars",
+        DEFAULT_HORIZON_BARS,
+        MIN_HORIZON_BARS,
+        MAX_HORIZON_BARS,
+    )?;
+    let paths = bounded_count(body, "paths", DEFAULT_PATHS, MIN_PATHS, MAX_PATHS)?;
+    let block_len = bounded_count(
+        body,
+        "block_len",
+        DEFAULT_BLOCK_LEN,
+        MIN_BLOCK_LEN,
+        MAX_BLOCK_LEN,
+    )?;
+    let config = ScenarioConfig {
+        horizon_bars,
+        paths,
+        block_len,
+        seed: seed_of(body)?,
+        regime: regime_of(body)?,
+        news_bias: bounded_fraction(body, "news_bias", 0.0, -1.0, 1.0)?,
+        costs: RuleCosts {
+            fee_bps: bps(body, "fee_bps", SCENARIO_FEE_BPS)?,
+            slippage_bps: bps(body, "slippage_bps", SCENARIO_SLIPPAGE_BPS)?,
+        },
+        capital: BACKTEST_CAPITAL,
+    };
+    Ok(ScenarioRequest {
+        archive: compute.paths().clone(),
+        symbol,
+        strategies,
+        exploration_temp: bounded_fraction(
+            body,
+            "exploration_temp",
+            DEFAULT_EXPLORATION_TEMP,
+            0.0,
+            1.0,
+        )?,
+        live_round_trip_bps: all_in_bps(&config.costs),
+        config,
+    })
+}
+
+/// Hand the fan and the sleeve to a blocking thread. Paths over paths of bars is CPU, and
+/// the runtime that answers the other requests must not be the one doing it.
+async fn scenarios_blocking(
+    request: ScenarioRequest,
+) -> Result<(ScenarioReport, StochasticEnsemble), DeskError> {
+    tokio::task::spawn_blocking(move || run_scenarios(&request))
+        .await
+        .map_err(|error| DeskError::internal(format!("the compute worker stopped: {error}")))?
+}
+
+/// Draw the fan and sample the sleeve. Pure CPU and disk: no await, no network, nothing
+/// held across a yield.
+fn run_scenarios(
+    request: &ScenarioRequest,
+) -> Result<(ScenarioReport, StochasticEnsemble), DeskError> {
+    let bars = request
+        .archive
+        .mybook()
+        .load_bars(&request.symbol)
+        .map_err(|error| {
+            DeskError::internal(format!("cannot read bars for {}: {error}", request.symbol))
+        })?;
+    if bars.len() < MIN_HISTORY_BARS {
+        return Err(DeskError::not_found(format!(
+            "{} holds {} bars, and a scenario bootstraps from at least {MIN_HISTORY_BARS}",
+            request.symbol,
+            bars.len()
+        )));
+    }
+    let report = simulate_scenarios(&bars, &request.strategies, &request.config)
+        .map_err(DeskError::bad_request)?;
+    let ensemble = stochastic_ensemble(
+        &bars,
+        &request.strategies,
+        &request.config.costs,
+        request.exploration_temp,
+        request.config.seed,
+        request.live_round_trip_bps,
+    )
+    .map_err(DeskError::bad_request)?;
+    Ok((report, ensemble))
+}
+
+/// What one round trip costs at these friction levels: both sides pay the fee and the slip.
+fn all_in_bps(costs: &RuleCosts) -> f64 {
+    2.0 * (costs.fee_bps + costs.slippage_bps)
+}
+
+/// The friction a live round trip really carries, read off the venue's own book.
+///
+/// A maker rests an order and pays the published maker fee plus half the spread; a taker
+/// crosses and pays the taker fee plus half the spread plus the slip a crossing costs. When
+/// the book did not answer there is no spread to read, and the schedule is all that is
+/// known — which is why the answer says so rather than quoting a price nobody saw.
+fn live_costs(spread_bps: Option<f64>, maker: bool) -> RuleCosts {
+    let spread = spread_bps.unwrap_or(0.0);
+    if maker {
+        return RuleCosts {
+            fee_bps: BITVAVO_MAKER_FEE_BPS,
+            slippage_bps: spread / 2.0,
+        };
+    }
+    RuleCosts {
+        fee_bps: BITVAVO_TAKER_FEE_BPS,
+        slippage_bps: spread / 2.0 + TAKER_SLIPPAGE_BPS_PER_SIDE,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -970,6 +1433,101 @@ fn regime_list(body: &Value) -> Result<Vec<Regime>, DeskError> {
         .collect()
 }
 
+/// One Bitvavo EUR market, refused before a single request goes out.
+fn market_of(asked: &str) -> Result<String, DeskError> {
+    crate::desk::proposals::bitvavo_market(asked).ok_or_else(|| {
+        DeskError::bad_request(format!("'{asked}' is not a Bitvavo EUR market such as BTC-EUR"))
+    })
+}
+
+/// The execution mode a round trip is priced under, and the only two the venue publishes.
+fn execution_mode(body: &Value) -> Result<&'static str, DeskError> {
+    let asked = optional_text(body, "execution_mode")?.unwrap_or_else(|| "maker".to_string());
+    match asked.to_ascii_lowercase().as_str() {
+        "maker" => Ok("maker"),
+        "taker" => Ok("taker"),
+        other => Err(DeskError::bad_request(format!(
+            "'execution_mode' must be one of {EXECUTION_MODES:?}, got `{other}`"
+        ))),
+    }
+}
+
+/// One whole number inside an inclusive range, refused with the bound it broke: a path
+/// count of a million is a denial of service against the caller's own machine.
+fn bounded_count(
+    body: &Value,
+    name: &str,
+    default: usize,
+    min: usize,
+    max: usize,
+) -> Result<usize, DeskError> {
+    let value = number(body, name, default)?;
+    if !(min..=max).contains(&value) {
+        return Err(DeskError::bad_request(format!(
+            "'{name}' must be between {min} and {max}, got {value}"
+        )));
+    }
+    Ok(value)
+}
+
+/// One bounded fraction: a direction or a temperature rather than a cost, so a negative is
+/// meaningful and has to be asked for inside its own range.
+fn bounded_fraction(
+    body: &Value,
+    name: &str,
+    default: f64,
+    min: f64,
+    max: f64,
+) -> Result<f64, DeskError> {
+    match body.get(name) {
+        None | Some(Value::Null) => Ok(default),
+        Some(value) => {
+            let asked = value
+                .as_f64()
+                .ok_or_else(|| DeskError::bad_request(format!("'{name}' must be a number")))?;
+            if !asked.is_finite() || !(min..=max).contains(&asked) {
+                return Err(DeskError::bad_request(format!(
+                    "'{name}' must be a finite number between {min} and {max}, got {asked}"
+                )));
+            }
+            Ok(asked)
+        }
+    }
+}
+
+/// The regime a scenario is drawn in: named by the caller, or left at the archive's own.
+fn regime_of(body: &Value) -> Result<ScenarioRegime, DeskError> {
+    let asked = optional_text(body, "regime")?.unwrap_or_else(|| "neutral".to_string());
+    ScenarioRegime::from_str(&asked).map_err(DeskError::bad_request)
+}
+
+/// The seed: the caller's when one was named, the machine's own entropy when none was. A
+/// negative or fractional seed is refused rather than quietly read as zero.
+fn seed_of(body: &Value) -> Result<u64, DeskError> {
+    match body.get("seed") {
+        None | Some(Value::Null) => Ok(live_seed()),
+        Some(Value::Number(value)) => match value.as_u64() {
+            Some(seed) => Ok(seed),
+            None => Err(DeskError::bad_request("'seed' must be a whole number")),
+        },
+        Some(_) => Err(DeskError::bad_request("'seed' must be a whole number")),
+    }
+}
+
+/// A seed from the clock and the system's own entropy, so an operator who names none gets a
+/// different fan every run — and the seed that came back is written in the answer, so that
+/// run can still be replayed exactly.
+fn live_seed() -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos() as u64);
+    let mut entropy = [0u8; 8];
+    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+        let _ = file.read_exact(&mut entropy);
+    }
+    (nanos ^ u64::from_le_bytes(entropy)).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1041,6 +1599,105 @@ mod tests {
 
         let nonsense = json!({ "from": "01-01-2025" });
         assert_eq!(day(&nonsense, "from").expect_err("a date is refused").status, 400);
+    }
+
+    #[test]
+    fn a_live_round_trip_is_the_fee_and_the_slip_on_both_sides() {
+        // A maker rests an order: the published maker fee and half the spread.
+        let maker = live_costs(Some(4.0), true);
+        assert_eq!(all_in_bps(&maker), 2.0 * (BITVAVO_MAKER_FEE_BPS + 2.0));
+        // A taker crosses: the taker fee, half the spread, and the slip a crossing costs.
+        let taker = live_costs(Some(4.0), false);
+        assert_eq!(
+            all_in_bps(&taker),
+            2.0 * (BITVAVO_TAKER_FEE_BPS + 2.0 + TAKER_SLIPPAGE_BPS_PER_SIDE)
+        );
+        // A book that did not answer leaves the schedule to speak for itself, and says so.
+        let unknown = live_costs(None, false);
+        assert_eq!(
+            all_in_bps(&unknown),
+            2.0 * (BITVAVO_TAKER_FEE_BPS + TAKER_SLIPPAGE_BPS_PER_SIDE)
+        );
+    }
+
+    #[test]
+    fn the_market_is_the_venues_or_the_request_is_refused() {
+        let market = market_of("btc-eur");
+        assert_eq!(market.expect("a Bitvavo EUR market"), "BTC-EUR");
+        let refused = market_of("VWCEd_EQ");
+        assert_eq!(refused.expect_err("not a venue market").status, 400);
+    }
+
+    #[test]
+    fn the_scenario_knobs_are_read_within_their_bounds_or_not_at_all() {
+        let named = json!({ "paths": 20, "horizon_bars": 10 });
+        let paths = bounded_count(&named, "paths", DEFAULT_PATHS, MIN_PATHS, MAX_PATHS);
+        assert_eq!(paths.expect("in range"), 20);
+        let horizon = bounded_count(
+            &named,
+            "horizon_bars",
+            DEFAULT_HORIZON_BARS,
+            MIN_HORIZON_BARS,
+            MAX_HORIZON_BARS,
+        );
+        assert_eq!(horizon.expect("in range"), 10);
+
+        let defaulted = bounded_count(&json!({}), "paths", DEFAULT_PATHS, MIN_PATHS, MAX_PATHS);
+        assert_eq!(defaulted.expect("the default"), DEFAULT_PATHS);
+
+        let too_many = json!({ "paths": MAX_PATHS + 1 });
+        let over = bounded_count(&too_many, "paths", DEFAULT_PATHS, MIN_PATHS, MAX_PATHS);
+        assert_eq!(over.expect_err("over the cap").status, 400);
+
+        let too_short = json!({ "horizon_bars": MIN_HORIZON_BARS - 1 });
+        let under = bounded_count(
+            &too_short,
+            "horizon_bars",
+            DEFAULT_HORIZON_BARS,
+            MIN_HORIZON_BARS,
+            MAX_HORIZON_BARS,
+        );
+        assert_eq!(under.expect_err("under the floor").status, 400);
+
+        let direction = bounded_fraction(
+            &json!({ "news_bias": -0.5 }),
+            "news_bias",
+            0.0,
+            -1.0,
+            1.0,
+        );
+        assert_eq!(direction.expect("a direction"), -0.5);
+        let hot = json!({ "exploration_temp": 1.5 });
+        let over_temp = bounded_fraction(
+            &hot,
+            "exploration_temp",
+            DEFAULT_EXPLORATION_TEMP,
+            0.0,
+            1.0,
+        );
+        assert_eq!(over_temp.expect_err("over the temperature").status, 400);
+    }
+
+    #[test]
+    fn the_regime_seed_and_execution_mode_are_read_or_refused() {
+        let bear = regime_of(&json!({ "regime": "bear_crash" }));
+        assert_eq!(bear.expect("a named regime"), ScenarioRegime::BearCrash);
+        let quiet = regime_of(&json!({}));
+        assert_eq!(quiet.expect("the default"), ScenarioRegime::Neutral);
+        let moonshot = regime_of(&json!({ "regime": "moonshot" }));
+        assert_eq!(moonshot.expect_err("no such regime").status, 400);
+
+        let seed = seed_of(&json!({ "seed": 7 }));
+        assert_eq!(seed.expect("a seed"), 7);
+        let negative = seed_of(&json!({ "seed": -1 }));
+        assert_eq!(negative.expect_err("not a count of draws").status, 400);
+
+        let taker = execution_mode(&json!({ "execution_mode": "TAKER" }));
+        assert_eq!(taker.expect("a mode, whatever case it arrived in"), "taker");
+        let resting = execution_mode(&json!({}));
+        assert_eq!(resting.expect("the default"), "maker");
+        let swap = execution_mode(&json!({ "execution_mode": "swap" }));
+        assert_eq!(swap.expect_err("no such mode").status, 400);
     }
 
     // -- the server answering on a real socket ----------------------------------
@@ -1229,6 +1886,9 @@ mod tests {
             "/compute/ingest",
             "/compute/strategies",
             "/compute/sweep",
+            "/compute/context",
+            "/compute/scenarios",
+            "/compute/outlook",
         ] {
             let missing = surface.get(target, None).await;
             assert_eq!(status_of(&missing), 401, "{target} was refused: {missing}");
@@ -1542,5 +2202,252 @@ mod tests {
                 .is_some_and(|message| message.contains("262144")),
             "the refusal names the cap: {refusal}"
         );
+    }
+
+    // -- the routes that read the world, and the fan drawn over the archive -----------
+
+    #[tokio::test]
+    async fn the_live_routes_refuse_a_post_that_carries_no_token() {
+        let surface = Surface::new().await;
+        for target in [
+            "/compute/context",
+            "/compute/scenarios",
+            "/compute/outlook",
+        ] {
+            let missing = surface
+                .post(target, None, json!({ "market": "BTC-EUR" }))
+                .await;
+            assert_eq!(status_of(&missing), 401, "{target} was refused: {missing}");
+            assert_eq!(json_of(&missing)["error"]["code"], "unauthorized");
+
+            let wrong = surface
+                .post(
+                    target,
+                    Some("00000000000000000000000000000000"),
+                    json!({ "market": "BTC-EUR" }),
+                )
+                .await;
+            assert_eq!(status_of(&wrong), 401, "{target} took a wrong token");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_scenarios_route_draws_a_fan_and_a_sleeve() {
+        let surface = Surface::new().await;
+        let answered = surface
+            .post(
+                "/compute/scenarios",
+                Some(TEST_TOKEN),
+                json!({
+                    "symbol": "BTCEUR_4H",
+                    "strategies": ["sma-cross", "rsi2-reversion"],
+                    "horizon_bars": 15,
+                    "paths": 30,
+                    "seed": 7,
+                }),
+            )
+            .await;
+        assert_eq!(status_of(&answered), 200, "{answered}");
+        let body = json_of(&answered);
+        assert_eq!(body["symbol"], "BTCEUR_4H");
+
+        let scenarios = &body["scenarios"];
+        assert_eq!(scenarios["bars_used"], FIXTURE_BARS);
+        assert_eq!(scenarios["horizon_bars"], 15);
+        assert_eq!(scenarios["paths"], 30);
+        assert_eq!(scenarios["seed"], 7);
+        assert_eq!(scenarios["regime"], "neutral");
+        assert_eq!(scenarios["news_bias"], 0.0);
+        assert_eq!(scenarios["costs"]["fee_bps"], SCENARIO_FEE_BPS);
+        assert_eq!(scenarios["costs"]["slippage_bps"], SCENARIO_SLIPPAGE_BPS);
+        assert!(scenarios["last_close"].as_f64().is_some_and(|close| close > 0.0));
+
+        let fan = &scenarios["price_fan"];
+        let prices = [
+            fan["p5"].as_f64().expect("a 5th percentile price"),
+            fan["p25"].as_f64().expect("a price"),
+            fan["p50"].as_f64().expect("a median price"),
+            fan["p75"].as_f64().expect("a price"),
+            fan["p95"].as_f64().expect("a 95th percentile price"),
+        ];
+        for price in prices {
+            assert!(price > 0.0, "every terminal price is positive: {prices:?}");
+        }
+        for pair in prices.windows(2) {
+            assert!(pair[0] <= pair[1], "the fan is ordered: {prices:?}");
+        }
+        let prob_up = fan["prob_up"].as_f64().expect("a share");
+        assert!((0.0..=1.0).contains(&prob_up), "{prob_up} is not a share");
+        let tail = fan["cvar_95_return"].as_f64().expect("a tail");
+        let p5 = fan["p5_return"].as_f64().expect("a 5th percentile return");
+        assert!(tail <= p5, "the tail is worse than the 5% mark: {tail} vs {p5}");
+
+        let rules = scenarios["strategies"].as_array().expect("the rules");
+        assert_eq!(rules.len(), 2);
+        for rule in rules {
+            for field in [
+                "id",
+                "name",
+                "prob_profit",
+                "prob_beat_bh",
+                "p5_return",
+                "p50_return",
+                "p95_return",
+                "cvar_95_return",
+                "p50_max_drawdown",
+                "p95_max_drawdown",
+                "avg_trades",
+                "avg_fee_drag_bps",
+                "fee_viable",
+            ] {
+                assert!(rule.get(field).is_some(), "{field} is missing: {rule}");
+            }
+            let share = rule["prob_profit"].as_f64().expect("a share");
+            assert!((0.0..=1.0).contains(&share), "{rule}");
+        }
+
+        let baseline = &scenarios["random_baseline"];
+        for field in ["p5_return", "p50_return", "p95_return", "prob_profit", "avg_trades"] {
+            assert!(baseline[field].is_number(), "{field} is missing: {baseline}");
+        }
+
+        let ensemble = &body["ensemble"];
+        assert_eq!(ensemble["seed"], 7);
+        assert_eq!(ensemble["exploration_temp"], DEFAULT_EXPLORATION_TEMP);
+        assert!(ensemble["stance"].as_str().is_some());
+        assert!(ensemble["fee_hurdle"].as_str().is_some());
+        assert!(ensemble["live_round_trip_cost_bps"].as_f64().is_some_and(|cost| cost > 0.0));
+        let members = ensemble["members"].as_array().expect("the members");
+        assert_eq!(members.len(), 2);
+        for member in members {
+            for field in [
+                "id",
+                "last_signal",
+                "edge_verdict",
+                "base_weight",
+                "sampled_weight",
+                "historical_sharpe",
+            ] {
+                assert!(member.get(field).is_some(), "{field} is missing: {member}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_named_seed_replays_the_same_fan_and_the_same_sleeve() {
+        let surface = Surface::new().await;
+        let body = json!({
+            "symbol": "BTCEUR_1D",
+            "strategies": ["sma-cross"],
+            "horizon_bars": 10,
+            "paths": 20,
+            "seed": 11,
+        });
+        let first = surface
+            .post("/compute/scenarios", Some(TEST_TOKEN), body.clone())
+            .await;
+        let second = surface
+            .post("/compute/scenarios", Some(TEST_TOKEN), body.clone())
+            .await;
+        let first_body = json_of(&first);
+        let second_body = json_of(&second);
+        assert_eq!(first_body["scenarios"], second_body["scenarios"]);
+        assert_eq!(first_body["ensemble"], second_body["ensemble"]);
+    }
+
+    #[tokio::test]
+    async fn the_scenario_route_refuses_a_body_outside_its_bounds() {
+        let surface = Surface::new().await;
+        let cases: Vec<Value> = vec![
+            json!({}),
+            json!({ "symbol": "not a symbol!!" }),
+            json!({ "symbol": "BTCEUR_4H", "paths": MIN_PATHS - 1 }),
+            json!({ "symbol": "BTCEUR_4H", "paths": MAX_PATHS + 1 }),
+            json!({ "symbol": "BTCEUR_4H", "horizon_bars": MIN_HORIZON_BARS - 1 }),
+            json!({ "symbol": "BTCEUR_4H", "horizon_bars": MAX_HORIZON_BARS + 1 }),
+            json!({ "symbol": "BTCEUR_4H", "block_len": MIN_BLOCK_LEN - 1 }),
+            json!({ "symbol": "BTCEUR_4H", "block_len": MAX_BLOCK_LEN + 1 }),
+            json!({ "symbol": "BTCEUR_4H", "exploration_temp": -0.1 }),
+            json!({ "symbol": "BTCEUR_4H", "exploration_temp": 1.5 }),
+            json!({ "symbol": "BTCEUR_4H", "regime": "moonshot" }),
+            json!({ "symbol": "BTCEUR_4H", "news_bias": 2.0 }),
+            json!({ "symbol": "BTCEUR_4H", "news_bias": "loud" }),
+            json!({ "symbol": "BTCEUR_4H", "fee_bps": -1.0 }),
+            json!({ "symbol": "BTCEUR_4H", "slippage_bps": -0.5 }),
+            json!({ "symbol": "BTCEUR_4H", "seed": -1 }),
+            json!({ "symbol": "BTCEUR_4H", "strategies": ["no-such-rule"] }),
+        ];
+        for body in cases {
+            let answered = surface
+                .post("/compute/scenarios", Some(TEST_TOKEN), body.clone())
+                .await;
+            assert_eq!(
+                status_of(&answered),
+                400,
+                "{body} was refused with {answered}"
+            );
+            let refusal = json_of(&answered);
+            assert_eq!(refusal["error"]["code"], "bad_request", "{refusal}");
+            assert!(refusal["error"]["message"]
+                .as_str()
+                .is_some_and(|message| !message.is_empty()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_scenario_over_history_too_short_to_draw_is_a_404() {
+        let surface = Surface::new().await;
+        let answered = surface
+            .post(
+                "/compute/scenarios",
+                Some(TEST_TOKEN),
+                json!({ "symbol": "BTCEUR_15M" }),
+            )
+            .await;
+        assert_eq!(status_of(&answered), 404, "{answered}");
+        assert_eq!(json_of(&answered)["error"]["code"], "not_found");
+    }
+
+    #[tokio::test]
+    async fn the_live_routes_refuse_a_body_before_they_reach_out() {
+        let surface = Surface::new().await;
+        let cases: Vec<(&str, Value)> = vec![
+            ("/compute/context", json!({})),
+            ("/compute/context", json!({ "market": "VWCEd_EQ" })),
+            ("/compute/outlook", json!({ "market": "VWCEd_EQ" })),
+            (
+                "/compute/outlook",
+                json!({ "market": "BTC-EUR", "symbol": "not a symbol!!" }),
+            ),
+            (
+                "/compute/outlook",
+                json!({ "market": "BTC-EUR", "symbol": "BTCEUR_4H", "execution_mode": "swap" }),
+            ),
+            (
+                "/compute/outlook",
+                json!({
+                    "market": "BTC-EUR",
+                    "symbol": "BTCEUR_4H",
+                    "paths": MAX_PATHS + 1,
+                }),
+            ),
+            (
+                "/compute/outlook",
+                json!({
+                    "market": "BTC-EUR",
+                    "symbol": "BTCEUR_4H",
+                    "exploration_temp": 2.0,
+                }),
+            ),
+        ];
+        for (target, body) in cases {
+            let answered = surface.post(target, Some(TEST_TOKEN), body.clone()).await;
+            assert_eq!(
+                status_of(&answered),
+                400,
+                "{target} with {body} was refused with {answered}"
+            );
+            assert_eq!(json_of(&answered)["error"]["code"], "bad_request", "{answered}");
+        }
     }
 }
