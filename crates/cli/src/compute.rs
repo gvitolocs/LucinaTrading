@@ -27,6 +27,7 @@ use std::io::Read;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,7 +43,7 @@ use chrono::{NaiveDate, SecondsFormat, Utc};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
 use lucina_trading_broker::bitvavo::{CANDLE_INTERVALS, MAX_CANDLE_LIMIT};
@@ -178,6 +179,9 @@ pub struct Compute {
     bind_addr: SocketAddr,
     rule_count: usize,
     permits: Arc<Semaphore>,
+    context_permits: Arc<Semaphore>,
+    signals: Arc<SignalsClient>,
+    seed_counter: AtomicU64,
 }
 
 impl Compute {
@@ -192,11 +196,33 @@ impl Compute {
             bind_addr,
             rule_count: Registry::builtin().len(),
             permits: Arc::new(Semaphore::new(SWEEP_CONCURRENCY)),
+            context_permits: Arc::new(Semaphore::new(SWEEP_CONCURRENCY)),
+            signals: Arc::new(SignalsClient::new()),
+            seed_counter: AtomicU64::new(startup_seed()),
         })
     }
 
     pub fn permits(&self) -> Arc<Semaphore> {
         Arc::clone(&self.permits)
+    }
+
+    pub fn context_permits(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.context_permits)
+    }
+
+    pub fn signals(&self) -> &SignalsClient {
+        &self.signals
+    }
+
+    pub fn next_seed(&self) -> u64 {
+        let step = self.seed_counter.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos() as u64);
+        let mut z = (step ^ nanos).wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
     }
 
     pub fn token(&self) -> &Token {
@@ -445,13 +471,14 @@ async fn health(State(compute): State<Arc<Compute>>) -> Json<Value> {
 
 /// Every symbol the archive holds, how long its history is and what cadence it reads as.
 async fn archives(State(compute): State<Arc<Compute>>) -> Result<Json<Value>, DeskError> {
-    let _permit = compute
+    let permit = compute
         .permits()
         .acquire_owned()
         .await
         .map_err(|error| DeskError::internal(error.to_string()))?;
     let paths = compute.paths().clone();
     let rows = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, DeskError> {
+        let _permit = permit;
         let book = paths.mybook();
         let symbols = book
             .stored_symbols()
@@ -528,12 +555,12 @@ async fn strategies(
 ) -> Result<Json<Value>, DeskError> {
     let body = parse_json(&body)?;
     let request = rule_request(&compute, &body)?;
-    let _permit = compute
+    let permit = compute
         .permits()
         .acquire_owned()
         .await
         .map_err(|error| DeskError::internal(error.to_string()))?;
-    Ok(Json(compute_blocking(request).await?))
+    Ok(Json(compute_blocking(request, permit).await?))
 }
 
 /// Run every rule over every symbol and every cost regime, and — when `oos_from` is
@@ -612,8 +639,7 @@ async fn sweep(
                         Err(error) => return (slot, Err(DeskError::internal(error.to_string()))),
                     };
                     let outcome = async move {
-                        let _permit = permit;
-                        let mut value = compute_blocking(request).await?;
+                        let mut value = compute_blocking(request, permit).await?;
                         value["split"] = json!(split);
                         value["regime"] = regime.value();
                         Ok(value)
@@ -657,10 +683,19 @@ async fn sweep(
 /// Nothing here is a prediction, and no quiet feed is a refusal: a source that does not
 /// answer degrades into its record and lowers `confidence`. Only a market the venue cannot
 /// quote is refused, and it is refused before a single request goes out.
-async fn context(body: Bytes) -> Result<Json<ExternalContext>, DeskError> {
+async fn context(
+    State(compute): State<Arc<Compute>>,
+    body: Bytes,
+) -> Result<Json<ExternalContext>, DeskError> {
     let body = parse_json(&body)?;
     let market = market_of(&text(&body, "market")?)?;
-    let read = SignalsClient::new()
+    let _permit = compute
+        .context_permits()
+        .acquire_owned()
+        .await
+        .map_err(|error| DeskError::internal(error.to_string()))?;
+    let read = compute
+        .signals()
         .fetch_context(&market)
         .await
         .map_err(DeskError::bad_request)?;
@@ -678,12 +713,12 @@ async fn scenarios(
     let body = parse_json(&body)?;
     let request = scenario_request(&compute, &body)?;
     let symbol = request.symbol.clone();
-    let _permit = compute
+    let permit = compute
         .permits()
         .acquire_owned()
         .await
         .map_err(|error| DeskError::internal(error.to_string()))?;
-    let (report, ensemble) = scenarios_blocking(request).await?;
+    let (report, ensemble) = scenarios_blocking(request, permit).await?;
     Ok(Json(ScenariosAnswer {
         symbol,
         scenarios: report,
@@ -702,11 +737,22 @@ async fn outlook(
     let market = market_of(&text(&body, "market")?)?;
     let mode = execution_mode(&body)?;
     let book = compute.book();
+    let market_key = market.replace('-', "");
     let symbol = match optional_text(&body, "symbol")? {
-        Some(asked) => valid_symbol(&book, &asked)?,
+        Some(asked) => {
+            let valid = valid_symbol(&book, &asked)?;
+            let upper = valid.to_ascii_uppercase();
+            let prefix = format!("{market_key}_");
+            if upper != market_key && !upper.starts_with(&prefix) {
+                return Err(DeskError::bad_request(format!(
+                    "'symbol' ({valid}) does not belong to market {market} (expected {market_key} or {market_key}_<INTERVAL>)"
+                )));
+            }
+            valid
+        }
         // A market named without a symbol reads the archive key it becomes, because the
         // caller should not have to know that BTC-EUR is stored as BTCEUR_1D.
-        None => valid_symbol(&book, &market.replace('-', ""))?,
+        None => valid_symbol(&book, &market_key)?,
     };
     let strategies = strategy_ids(&body, &Registry::builtin())?;
     let horizon_bars = bounded_count(
@@ -724,12 +770,20 @@ async fn outlook(
         0.0,
         1.0,
     )?;
-    let seed = seed_of(&body)?;
+    let seed = seed_of(&body, &compute)?;
 
-    let read = SignalsClient::new()
-        .fetch_context(&market)
-        .await
-        .map_err(DeskError::bad_request)?;
+    let read = {
+        let _ctx_permit = compute
+            .context_permits()
+            .acquire_owned()
+            .await
+            .map_err(|error| DeskError::internal(error.to_string()))?;
+        compute
+            .signals()
+            .fetch_context(&market)
+            .await
+            .map_err(DeskError::bad_request)?
+    };
     let costs = live_costs(read.venue.spread_bps, mode == "maker");
     let request = ScenarioRequest {
         archive: compute.paths().clone(),
@@ -752,12 +806,12 @@ async fn outlook(
         },
     };
     let asked_symbol = request.symbol.clone();
-    let _permit = compute
+    let permit = compute
         .permits()
         .acquire_owned()
         .await
         .map_err(|error| DeskError::internal(error.to_string()))?;
-    let (report, ensemble) = scenarios_blocking(request).await?;
+    let (report, ensemble) = scenarios_blocking(request, permit).await?;
     let verdict = outlook_verdict(&read, &ensemble, &report, mode);
     Ok(Json(OutlookAnswer {
         market,
@@ -991,7 +1045,7 @@ fn scenario_request(compute: &Compute, body: &Value) -> Result<ScenarioRequest, 
         horizon_bars,
         paths,
         block_len,
-        seed: seed_of(body)?,
+        seed: seed_of(body, compute)?,
         regime: regime_of(body)?,
         news_bias: bounded_fraction(body, "news_bias", 0.0, -1.0, 1.0)?,
         costs: RuleCosts {
@@ -1020,10 +1074,14 @@ fn scenario_request(compute: &Compute, body: &Value) -> Result<ScenarioRequest, 
 /// the runtime that answers the other requests must not be the one doing it.
 async fn scenarios_blocking(
     request: ScenarioRequest,
+    permit: OwnedSemaphorePermit,
 ) -> Result<(ScenarioReport, StochasticEnsemble), DeskError> {
-    tokio::task::spawn_blocking(move || run_scenarios(&request))
-        .await
-        .map_err(|error| DeskError::internal(format!("the compute worker stopped: {error}")))?
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        run_scenarios(&request)
+    })
+    .await
+    .map_err(|error| DeskError::internal(format!("the compute worker stopped: {error}")))?
 }
 
 /// Draw the fan and sample the sleeve. Pure CPU and disk: no await, no network, nothing
@@ -1122,10 +1180,16 @@ fn rule_request(compute: &Compute, body: &Value) -> Result<RuleRequest, DeskErro
 
 /// Hand the work to a blocking thread. A rule over a thousand bars is CPU, and the
 /// runtime that answers the other requests must not be the one doing it.
-async fn compute_blocking(request: RuleRequest) -> Result<Value, DeskError> {
-    tokio::task::spawn_blocking(move || run_rules(&request))
-        .await
-        .map_err(|error| DeskError::internal(format!("the compute worker stopped: {error}")))?
+async fn compute_blocking(
+    request: RuleRequest,
+    permit: OwnedSemaphorePermit,
+) -> Result<Value, DeskError> {
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        run_rules(&request)
+    })
+    .await
+    .map_err(|error| DeskError::internal(format!("the compute worker stopped: {error}")))?
 }
 
 /// Read the bars, window them and run every rule. Pure CPU and disk: no await, no
@@ -1503,11 +1567,15 @@ fn regime_of(body: &Value) -> Result<ScenarioRegime, DeskError> {
 
 /// The seed: the caller's when one was named, the machine's own entropy when none was. A
 /// negative or fractional seed is refused rather than quietly read as zero.
-fn seed_of(body: &Value) -> Result<u64, DeskError> {
+fn seed_of(body: &Value, compute: &Compute) -> Result<u64, DeskError> {
+    Ok(parse_seed(body)?.unwrap_or_else(|| compute.next_seed()))
+}
+
+fn parse_seed(body: &Value) -> Result<Option<u64>, DeskError> {
     match body.get("seed") {
-        None | Some(Value::Null) => Ok(live_seed()),
+        None | Some(Value::Null) => Ok(None),
         Some(Value::Number(value)) => match value.as_u64() {
-            Some(seed) => Ok(seed),
+            Some(seed) => Ok(Some(seed)),
             None => Err(DeskError::bad_request("'seed' must be a whole number")),
         },
         Some(_) => Err(DeskError::bad_request("'seed' must be a whole number")),
@@ -1517,7 +1585,7 @@ fn seed_of(body: &Value) -> Result<u64, DeskError> {
 /// A seed from the clock and the system's own entropy, so an operator who names none gets a
 /// different fan every run — and the seed that came back is written in the answer, so that
 /// run can still be replayed exactly.
-fn live_seed() -> u64 {
+fn startup_seed() -> u64 {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos() as u64);
@@ -1687,9 +1755,9 @@ mod tests {
         let moonshot = regime_of(&json!({ "regime": "moonshot" }));
         assert_eq!(moonshot.expect_err("no such regime").status, 400);
 
-        let seed = seed_of(&json!({ "seed": 7 }));
-        assert_eq!(seed.expect("a seed"), 7);
-        let negative = seed_of(&json!({ "seed": -1 }));
+        let seed = parse_seed(&json!({ "seed": 7 }));
+        assert_eq!(seed.expect("a seed"), Some(7));
+        let negative = parse_seed(&json!({ "seed": -1 }));
         assert_eq!(negative.expect_err("not a count of draws").status, 400);
 
         let taker = execution_mode(&json!({ "execution_mode": "TAKER" }));
@@ -2418,6 +2486,10 @@ mod tests {
             (
                 "/compute/outlook",
                 json!({ "market": "BTC-EUR", "symbol": "not a symbol!!" }),
+            ),
+            (
+                "/compute/outlook",
+                json!({ "market": "ETH-EUR", "symbol": "BTCEUR_4H" }),
             ),
             (
                 "/compute/outlook",

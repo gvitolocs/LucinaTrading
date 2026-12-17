@@ -484,62 +484,56 @@ impl History {
         let mut volumes = Vec::with_capacity(bars.len());
         for pair in bars.windows(2) {
             let (before, bar) = (&pair[0], &pair[1]);
-            if before.close > 0.0 && bar.close.is_finite() && bar.close > 0.0 {
-                let value = (bar.close / before.close).ln();
-                if value.is_finite() {
-                    returns.push(value);
-                }
+            if !(before.close > 0.0 && bar.close.is_finite() && bar.close > 0.0) {
+                continue;
             }
-            if before.close > 0.0 && bar.open.is_finite() && bar.open > 0.0 {
-                open_ratios.push(bar.open / before.close);
+            let value = (bar.close / before.close).ln();
+            if !value.is_finite() {
+                continue;
             }
+            // Keep every ratio/volume vector strictly lock-stepped with `returns` so
+            // `index` in `0..returns.len()` can never index out of bounds even when a
+            // candle carries zero volume or an unusable intra-bar price.
+            returns.push(value);
+            let open_ratio = if bar.open.is_finite() && bar.open > 0.0 {
+                bar.open / before.close
+            } else {
+                1.0
+            };
+            open_ratios.push(open_ratio);
             let body_high = bar.open.max(bar.close);
+            let high_ratio = if body_high > 0.0 && bar.high.is_finite() && bar.high > 0.0 {
+                (bar.high / body_high).max(1.0)
+            } else {
+                1.0
+            };
+            high_ratios.push(high_ratio);
             let body_low = bar.open.min(bar.close);
-            if body_high > 0.0 && bar.high.is_finite() && bar.high > 0.0 {
-                high_ratios.push(bar.high / body_high);
-            }
-            if body_low > 0.0 && bar.low.is_finite() && bar.low > 0.0 {
-                low_ratios.push(bar.low / body_low);
-            }
-            if bar.volume.is_finite() && bar.volume > 0.0 {
-                volumes.push(bar.volume);
-            }
+            let low_ratio = if body_low > 0.0 && bar.low.is_finite() && bar.low > 0.0 {
+                (bar.low / body_low).min(1.0)
+            } else {
+                1.0
+            };
+            low_ratios.push(low_ratio);
+            let volume = if bar.volume.is_finite() && bar.volume >= 0.0 {
+                bar.volume
+            } else {
+                0.0
+            };
+            volumes.push(volume);
         }
         if returns.is_empty() {
             return None;
         }
-        // A ratio the archive does not carry falls back to a neutral one rather than
-        // dropping the path: every series here is sanitized once, so a simulated bar is
-        // always a bar that could have happened.
-        let fallback_high = vec![1.0];
-        let fallback_low = vec![1.0];
-        let fallback_open = vec![1.0];
-        let median_volume = median(&volumes).unwrap_or(0.0);
         Some(History {
             symbol: last.symbol.clone(),
             currency: last.currency.clone(),
             sigma: std_dev(&returns),
             returns,
-            open_ratios: if open_ratios.is_empty() {
-                fallback_open
-            } else {
-                open_ratios
-            },
-            high_ratios: if high_ratios.is_empty() {
-                fallback_high
-            } else {
-                high_ratios
-            },
-            low_ratios: if low_ratios.is_empty() {
-                fallback_low
-            } else {
-                low_ratios
-            },
-            volumes: if volumes.is_empty() {
-                vec![median_volume.max(0.0)]
-            } else {
-                volumes
-            },
+            open_ratios,
+            high_ratios,
+            low_ratios,
+            volumes,
             step: median_step(bars),
             last_close: last.close,
             last_timestamp: last.timestamp,
@@ -547,6 +541,7 @@ impl History {
     }
 }
 
+#[allow(dead_code)]
 fn median(values: &[f64]) -> Option<f64> {
     if values.is_empty() {
         return None;
@@ -817,18 +812,23 @@ fn forward_stats(
         };
     }
 
-    let start = equity.get(window.start).copied().unwrap_or(capital);
+    let start = window
+        .start
+        .checked_sub(1)
+        .and_then(|before| equity.get(before).copied())
+        .unwrap_or(capital);
     let end = equity.last().copied().unwrap_or(capital);
+    let dd_start = window.start.saturating_sub(1);
     PathStats {
         net_return: if start > 0.0 && start.is_finite() {
             end / start - 1.0
         } else {
             0.0
         },
-        max_drawdown: max_drawdown(&equity[window]),
+        max_drawdown: max_drawdown(&equity[dd_start..window.end]),
         trades,
-        fee_drag_bps: if capital > 0.0 {
-            friction / capital * 10_000.0
+        fee_drag_bps: if start > 0.0 && start.is_finite() {
+            friction / start * 10_000.0
         } else {
             0.0
         },
@@ -1102,8 +1102,24 @@ pub fn stochastic_ensemble(
     let mut rng = Rng::new(seed);
     let mut members = Vec::with_capacity(selected.len());
     let mut base_total = 0.0f64;
+    let zero_costs = RuleCosts {
+        fee_bps: 0.0,
+        slippage_bps: 0.0,
+    };
     for strategy in selected.iter() {
+        // Net backtest drives the edge verdict, Sharpe, and prior weight; gross backtest
+        // supplies the pre-cost round-trip edge compared against `live_round_trip_cost_bps`
+        // so execution fees are never double-charged in the hurdle.
         let outcome = registry::backtest(*strategy, bars, 1.0, costs);
+        let gross = if costs.fee_bps == 0.0 && costs.slippage_bps == 0.0 {
+            None
+        } else {
+            Some(registry::backtest(*strategy, bars, 1.0, &zero_costs))
+        };
+        let gross_edge = match &gross {
+            Some(raw) => round_trip_bps(raw.trades, raw.total_return),
+            None => round_trip_bps(outcome.trades, outcome.total_return),
+        };
         let verdict = outcome.edge.as_ref().map(|edge| edge.verdict);
         let prior = edge_weight(verdict);
         let sharpe = outcome.sharpe.clamp(MIN_ENSEMBLE_SHARPE, MAX_ENSEMBLE_SHARPE);
@@ -1121,27 +1137,30 @@ pub fn stochastic_ensemble(
             base_weight: base,
             sampled_weight: sampled,
             historical_sharpe: outcome.sharpe,
-            avg_edge_rt_bps: round_trip_bps(outcome.trades, outcome.total_return),
+            avg_edge_rt_bps: gross_edge,
         });
     }
 
+    let uniform = 1.0 / members.len().max(1) as f64;
     if base_total > 0.0 {
         for member in &mut members {
             member.base_weight /= base_total;
         }
-    }
-    let mut sampled_total: f64 = members.iter().map(|member| member.sampled_weight).sum();
-    if sampled_total <= 0.0 {
-        // Every draw landed on zero: a floor keeps the weights summing to one rather
-        // than dividing by nothing.
-        sampled_total = ALL_ZERO_FLOOR * exploration_temp * members.len() as f64;
+    } else {
         for member in &mut members {
-            member.sampled_weight = ALL_ZERO_FLOOR * exploration_temp;
+            member.base_weight = uniform;
         }
     }
+    let sampled_total: f64 = members.iter().map(|member| member.sampled_weight).sum();
     if sampled_total > 0.0 {
         for member in &mut members {
             member.sampled_weight /= sampled_total;
+        }
+    } else {
+        // Every draw landed on zero (including at exploration_temp == 0.0): fall back to
+        // uniform weights so the sum-to-one invariant holds regardless of temperature.
+        for member in &mut members {
+            member.sampled_weight = uniform;
         }
     }
 
@@ -1909,5 +1928,21 @@ mod tests {
             let index = first.below(7);
             assert!((0..7).contains(&index), "{index}");
         }
+    }
+
+    #[test]
+    fn zero_volume_bars_never_panic_simulate_scenarios() {
+        let mut bars = fixture();
+        for (i, b) in bars.iter_mut().enumerate() {
+            if i % 3 == 0 {
+                b.volume = 0.0;
+            }
+        }
+        let mut cfg = config();
+        cfg.paths = 60;
+        let report = simulate_scenarios(&bars, &ids(&["sma-cross"]), &cfg)
+            .expect("zero-volume bars resample without panic");
+        assert_eq!(report.paths, 60);
+        assert!(report.price_fan.p5 <= report.price_fan.p95);
     }
 }

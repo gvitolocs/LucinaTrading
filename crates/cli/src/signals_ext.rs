@@ -400,6 +400,7 @@ impl SignalsClient {
         Self {
             http: reqwest::Client::builder()
                 .timeout(SOURCE_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::limited(3))
                 .user_agent("LucinaTrading/1.0")
                 .build()
                 .expect("a default client with a timeout always builds"),
@@ -513,8 +514,11 @@ impl SignalsClient {
                 Err(error) => failures.push(format!("a feed worker stopped: {error}")),
             }
         }
-        if raw.is_empty() && !failures.is_empty() {
-            return Err(failures.join("; "));
+        if raw.is_empty() {
+            if !failures.is_empty() {
+                return Err(failures.join("; "));
+            }
+            return Err("the wire returned no parseable RSS items".to_string());
         }
         // Feeds that answered alongside the ones that refused still get their reasons read.
         let detail = (!failures.is_empty()).then(|| failures.join("; "));
@@ -543,17 +547,37 @@ where
     }
 }
 
+/// Maximum bytes buffered from any single external feed response (2 MiB).
+const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
 async fn get_text(http: &reqwest::Client, url: &str) -> Result<String, String> {
-    let response = http
+    let mut response = http
         .get(url)
         .send()
         .await
         .map_err(|error| format!("the request to {url} failed: {error}"))?;
     let status = response.status();
-    let body = response
-        .text()
+    if let Some(len) = response.content_length() {
+        if len > MAX_RESPONSE_BYTES as u64 {
+            return Err(format!(
+                "{url} response exceeds the {MAX_RESPONSE_BYTES}-byte cap ({len} bytes)"
+            ));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|error| format!("the body of {url} could not be read: {error}"))?;
+        .map_err(|error| format!("the body of {url} could not be read: {error}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            return Err(format!(
+                "{url} response exceeded the {MAX_RESPONSE_BYTES}-byte cap while reading"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let body = String::from_utf8_lossy(&buf).into_owned();
     if !status.is_success() {
         return Err(format!(
             "{url} answered {} with {}",
@@ -722,6 +746,10 @@ pub fn parse_rss_items(xml: &str) -> Vec<RawItem> {
             break;
         };
         let body_start = after_name + gap + 1;
+        if xml[after_name..after_name + gap].trim_end().ends_with('/') {
+            cursor = body_start;
+            continue;
+        }
         let Some(close) = xml[body_start..].find("</item>") else {
             break;
         };
@@ -2082,5 +2110,31 @@ mod tests {
         );
         assert_eq!(client.fng_url, "https://api.example.test/fng/");
         assert_eq!(client.news_urls.len(), 1);
+    }
+
+    #[test]
+    fn self_closing_item_does_not_swallow_the_next_headline() {
+        let xml = "<rss><channel><item/><item><title>Bitcoin ETF inflow rises</title><link>https://example.com/1</link></item></channel></rss>";
+        let items = parse_rss_items(xml);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Bitcoin ETF inflow rises");
+    }
+
+    #[tokio::test]
+    async fn non_rss_html_on_200_degrades_news_to_unavailable() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rss"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<html><body>not a feed</body></html>"))
+            .mount(&server)
+            .await;
+        let client = SignalsClient::with_sources(
+            format!("{}/v2", server.uri()),
+            format!("{}/fng/", server.uri()),
+            format!("{}/fapi/v1/premiumIndex", server.uri()),
+            vec![format!("{}/rss", server.uri())],
+        );
+        let ctx = client.fetch_context("BTC-EUR").await.expect("degrades cleanly");
+        assert_eq!(ctx.news.status, FeedStatus::Unavailable);
     }
 }
