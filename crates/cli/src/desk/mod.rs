@@ -411,15 +411,7 @@ pub struct DeskConfig {
     pub json: bool,
 }
 
-/// A file sitting beside a directory: `<mybook>/../paper-auto-state.json`. The paper
-/// engine keeps its state next to the archive rather than inside it, so a broken
-/// archive never takes the engine's memory with it.
-fn beside(directory: &Path, name: &str) -> PathBuf {
-    directory
-        .parent()
-        .map(|parent| parent.join(name))
-        .unwrap_or_else(|| PathBuf::from(name))
-}
+
 
 /// The state that outlives one request: the journal, the watchlist and the daily
 /// bars the proposer has already proposed on.
@@ -510,11 +502,11 @@ impl Desk {
             paper_state: config
                 .paper_state
                 .clone()
-                .unwrap_or_else(|| beside(&mybook_root, crate::paper_auto::STATE_FILE_NAME)),
+                .unwrap_or_else(|| crate::paper_auto::default_beside_mybook(&mybook_root, crate::paper_auto::STATE_FILE_NAME)),
             paper_log: config
                 .paper_log
                 .clone()
-                .unwrap_or_else(|| beside(&mybook_root, crate::paper_auto::THINKING_LOG_NAME)),
+                .unwrap_or_else(|| crate::paper_auto::default_beside_mybook(&mybook_root, crate::paper_auto::THINKING_LOG_NAME)),
         })
     }
 

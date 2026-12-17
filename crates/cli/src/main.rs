@@ -331,16 +331,14 @@ enum Command {
         /// Run exactly one complete cycle, then exit. Ideal for cron and for testing.
         #[arg(long)]
         once: bool,
-        /// The JSON state file the engine continues from.
-        #[arg(long, default_value = paper_auto::DEFAULT_STATE_FILE, value_name = "PATH")]
-        state_file: PathBuf,
-        /// The append-only JSONL thinking and trigger log.
-        #[arg(
-            long,
-            default_value = paper_auto::DEFAULT_THINKING_LOG,
-            value_name = "PATH"
-        )]
-        thinking_log: PathBuf,
+        /// The JSON state file the engine continues from. Defaults to the sibling of
+        /// the MyBook root named `paper-auto-state.json` (matching `desk`).
+        #[arg(long, value_name = "PATH")]
+        state_file: Option<PathBuf>,
+        /// The append-only JSONL thinking and trigger log. Defaults to the sibling of
+        /// the MyBook root named `paper-thinking.jsonl` (matching `desk`).
+        #[arg(long, value_name = "PATH")]
+        thinking_log: Option<PathBuf>,
         /// MyBook archive root. Defaults to $LUCINA_MYBOOK_ROOT or the host mount.
         #[arg(long, value_name = "PATH")]
         mybook: Option<PathBuf>,
@@ -787,6 +785,17 @@ async fn dispatch(cli: &Cli) -> Result<commands::Rendered> {
             paper_auto::check_poll_secs(*poll_secs)?;
             let markets = paper_auto::parse_markets(markets)?;
             let interval = paper_auto::check_interval(interval)?;
+            let paths = Paths {
+                mybook: mybook.clone(),
+                journal: None,
+            };
+            let mybook_root = paths.mybook().root().to_path_buf();
+            let resolved_state = state_file.clone().unwrap_or_else(|| {
+                paper_auto::default_beside_mybook(&mybook_root, paper_auto::STATE_FILE_NAME)
+            });
+            let resolved_log = thinking_log.clone().unwrap_or_else(|| {
+                paper_auto::default_beside_mybook(&mybook_root, paper_auto::THINKING_LOG_NAME)
+            });
             let config = paper_auto::PaperAutoConfig {
                 markets,
                 interval,
@@ -796,12 +805,9 @@ async fn dispatch(cli: &Cli) -> Result<commands::Rendered> {
                 exploration_temp: *exploration_temp,
                 poll_secs: *poll_secs,
                 once: *once,
-                state_file: state_file.clone(),
-                thinking_log: thinking_log.clone(),
-                paths: Paths {
-                    mybook: mybook.clone(),
-                    journal: None,
-                },
+                state_file: resolved_state,
+                thinking_log: resolved_log,
+                paths,
                 client: BitvavoClient::public(),
                 signals: signals_ext::SignalsClient::new(),
                 seed: paper_auto::startup_seed(),

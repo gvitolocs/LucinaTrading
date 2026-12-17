@@ -20,8 +20,9 @@
 //!   weight wiggle of a few basis points never turns into churn.
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
@@ -74,10 +75,6 @@ pub const DEFAULT_EXPLORATION_TEMP: f64 = 0.10;
 pub const DEFAULT_POLL_SECS: u64 = 900;
 /// The shortest gap between cycles the engine will accept.
 pub const MIN_POLL_SECS: u64 = 30;
-/// The state file the engine writes when it is not told otherwise.
-pub const DEFAULT_STATE_FILE: &str = "./paper-auto-state.json";
-/// The thinking log the engine appends to when it is not told otherwise.
-pub const DEFAULT_THINKING_LOG: &str = "./paper-thinking.jsonl";
 /// The state file's name, for a desk resolving its default beside the MyBook root.
 pub const STATE_FILE_NAME: &str = "paper-auto-state.json";
 /// The thinking log's name, for a desk resolving its default beside the MyBook root.
@@ -94,6 +91,23 @@ pub const THOUGHT_PAGE: usize = 20;
 pub const MAX_THOUGHT_LOG_BYTES: u64 = 20 * 1024 * 1024;
 /// The thinking log is trimmed back down to this many bytes.
 pub const KEEP_THOUGHT_LOG_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum byte slice read from the tail of the thinking log for `GET /api/paper-auto`.
+const THOUGHT_TAIL_READ_BYTES: u64 = 2 * 1024 * 1024;
+/// Hard ceiling on a single exchange/signal feed await so one hung feed cannot stall a cycle.
+pub const FEED_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum accepted quoted spread in basis points (50% = 5,000 bps) so derived bid stays strictly positive.
+const MAX_SPREAD_BPS: f64 = 5_000.0;
+/// Process-wide nonce for unique atomic-save temp filenames.
+static TEMP_NONCE: AtomicU64 = AtomicU64::new(1);
+
+/// Resolve a sibling file beside the MyBook root: `<mybook>/../<name>`.
+/// Shared by both `paper-auto` and `desk` so default paths always match.
+pub fn default_beside_mybook(mybook_root: &Path, name: &str) -> PathBuf {
+    mybook_root
+        .parent()
+        .map(|parent| parent.join(name))
+        .unwrap_or_else(|| PathBuf::from(name))
+}
 
 /// Online Hedge's learning rate: how hard one bar's reading moves a weight.
 pub const HEDGE_ETA: f64 = 0.15;
@@ -611,27 +625,53 @@ pub struct Quote {
 /// live with, so a degraded feed degrades the price and not the accounting.
 pub fn quote(context: Option<&ExternalContext>, last_close: f64) -> Quote {
     let venue = context.map(|context| &context.venue);
-    let finite_positive = |value: Option<f64>| value.filter(|value| value.is_finite() && *value > 0.0);
-    let mid = finite_positive(venue.and_then(|venue| venue.mid)).unwrap_or(last_close);
+    let finite_positive =
+        |value: Option<f64>| value.filter(|value| value.is_finite() && *value > 0.0);
+    let safe_close = if last_close.is_finite() && last_close > 0.0 {
+        last_close
+    } else {
+        0.0
+    };
+    let mid = finite_positive(venue.and_then(|venue| venue.mid)).unwrap_or(safe_close);
     let spread_bps = venue
         .and_then(|venue| venue.spread_bps)
         .filter(|value| value.is_finite() && *value >= 0.0)
+        .map(|value| value.clamp(0.0, MAX_SPREAD_BPS))
         .unwrap_or(FALLBACK_SPREAD_BPS);
     let half = spread_bps / 20_000.0;
-    let ask =
-        finite_positive(venue.and_then(|venue| venue.ask)).unwrap_or(mid * (1.0 + half));
-    let bid =
-        finite_positive(venue.and_then(|venue| venue.bid)).unwrap_or(mid * (1.0 - half));
+    let derived_ask = mid * (1.0 + half);
+    let derived_bid = mid * (1.0 - half);
+    let raw_ask = finite_positive(venue.and_then(|venue| venue.ask));
+    let raw_bid = finite_positive(venue.and_then(|venue| venue.bid));
+    // Trust-boundary check: accept live bid/ask only when positive, non-inverted,
+    // and consistent with mid; otherwise fall back to mid +/- clamped half-spread.
+    let (bid, ask) = match (raw_bid, raw_ask) {
+        (Some(b), Some(a)) if b <= a && mid > 0.0 && b <= mid * 1.5 && a >= mid * 0.5 => (b, a),
+        _ => (derived_bid, derived_ask),
+    };
     Quote {
         mid,
         bid,
         ask,
         spread_bps,
-        stale: venue.is_none_or(|venue| !venue.status.answered()),
+        stale: venue.is_none_or(|venue| !venue.status.answered()) || mid <= 0.0,
     }
 }
 
 impl Quote {
+    /// True iff all prices and spread are finite and strictly positive (non-inverted).
+    pub fn is_valid(&self) -> bool {
+        self.mid.is_finite()
+            && self.mid > 0.0
+            && self.bid.is_finite()
+            && self.bid > 0.0
+            && self.ask.is_finite()
+            && self.ask > 0.0
+            && self.bid <= self.ask
+            && self.spread_bps.is_finite()
+            && self.spread_bps >= 0.0
+    }
+
     /// What one round trip costs on this book, in basis points: both fees, both
     /// slippage allowances and the spread crossed once.
     pub fn round_trip_bps(&self, fee_bps: f64, slippage_bps: f64) -> f64 {
@@ -1149,6 +1189,18 @@ pub fn apply_trade(
     now: DateTime<Utc>,
     reason: &str,
 ) -> Option<PaperTrade> {
+    if !quote.is_valid() {
+        return None;
+    }
+    let fee_rate = state.fee_bps / 10_000.0;
+    let slip_bps = state.slippage_bps;
+    if !fee_rate.is_finite()
+        || !(0.0..1.0).contains(&fee_rate)
+        || !slip_bps.is_finite()
+        || !(0.0..MAX_SPREAD_BPS).contains(&slip_bps)
+    {
+        return None;
+    }
     let target = if target_notional_eur.is_finite() {
         target_notional_eur.max(0.0)
     } else {
@@ -1167,11 +1219,12 @@ pub fn apply_trade(
     if !(band_cleared || full_exit) {
         return None;
     }
-    let fee_rate = state.fee_bps / 10_000.0;
-    let slip_bps = state.slippage_bps;
 
     if delta > 0.0 {
         let fill = quote.buy_fill(slip_bps);
+        if !fill.is_finite() || fill <= 0.0 {
+            return None;
+        }
         let mut quantity = delta / fill;
         // Zero leverage: the cash spent, fees included, never exceeds the bankroll.
         let affordable = state.cash_eur / (fill * (1.0 + fee_rate));
@@ -1232,11 +1285,17 @@ pub fn apply_trade(
             return None;
         }
         let fill = quote.sell_fill(slip_bps);
+        if !fill.is_finite() || fill <= 0.0 {
+            return None;
+        }
         let quantity = if full_exit {
             current_quantity
         } else {
             (-delta / fill).min(current_quantity)
         };
+        if !quantity.is_finite() || quantity <= 0.0 {
+            return None;
+        }
         let notional_eur = quantity * fill;
         // A full exit clears the floor too: paper dust left in the book is worse than
         // the few cents it costs to close it.
@@ -1250,9 +1309,12 @@ pub fn apply_trade(
             .get(market)
             .map(|position| position.avg_entry_eur)
             .unwrap_or(fill);
-        let realised_pnl_eur = (fill - entry_eur) * quantity - fee_eur;
+        // Gross price PnL on the closed quantity; fees from both legs are tracked
+        // separately in `total_fees_eur` so the exact accounting identity holds:
+        // equity - initial_capital == total_realised_pnl + total_unrealised_pnl - total_fees.
+        let realised_pnl_eur = (fill - entry_eur) * quantity;
 
-        state.cash_eur += notional_eur - fee_eur;
+        state.cash_eur += (notional_eur - fee_eur).max(0.0);
         state.total_realised_pnl_eur += realised_pnl_eur;
         state.total_fees_eur += fee_eur;
         state.total_slippage_eur += slippage_eur;
@@ -1392,6 +1454,81 @@ fn judge_market(
     let book = quote(item.context.as_ref(), item.last_close().unwrap_or(0.0));
     let live_round_trip_bps = book.round_trip_bps(state.fee_bps, state.slippage_bps);
 
+    // Degraded-data guard: if no bars or no valid positive price exist, preserve any
+    // open position rather than running empty strategies or filling at price 0.
+    if item.bars.is_empty() || !book.is_valid() {
+        let held_notional = state.notional_eur(&item.market);
+        let reason = if item.bars.is_empty() {
+            "degraded data: no archived bars available; holding existing state untouched"
+        } else {
+            "degraded data: no valid positive price available; holding existing state untouched"
+        };
+        thinking.push(format!("{prefix} {reason}"));
+        let mut market_notes = item.notes.clone();
+        market_notes.push(reason.to_string());
+        let position = state.positions.get(&item.market).cloned();
+        return MarketThought {
+            market: item.market.clone(),
+            symbol: item.symbol.clone(),
+            bars: item.bars.len(),
+            last_bar_ts: item.bars.last().map(|bar| bar.timestamp),
+            last_close: item.last_close(),
+            mid_price: book.mid,
+            spread_bps: book.spread_bps,
+            live_round_trip_bps,
+            book_answered: !book.stale,
+            sentiment_value: item
+                .context
+                .as_ref()
+                .and_then(|context| context.sentiment.value)
+                .filter(|value| value.is_finite()),
+            sentiment_class: item
+                .context
+                .as_ref()
+                .and_then(|context| context.sentiment.classification.clone()),
+            funding_rate_bps: item
+                .context
+                .as_ref()
+                .map(|context| context.funding.funding_rate_bps)
+                .unwrap_or(0.0),
+            news_score: item
+                .context
+                .as_ref()
+                .map(|context| context.news.news_score)
+                .unwrap_or(0.0),
+            event_risk: item
+                .context
+                .as_ref()
+                .map(|context| context.news.event_risk.to_string())
+                .unwrap_or_else(|| "low".to_string()),
+            factor_size_mult: 1.0,
+            factor_notes: Vec::new(),
+            contrarian_note: None,
+            fee_gate: "blocked".to_string(),
+            weighted_gross_edge_bps: 0.0,
+            long_weight: 0.0,
+            equity_eur: state.equity_eur(),
+            cash_eur: state.cash_eur,
+            max_market_share: (1.0 / market_count.max(1) as f64).min(MAX_MARKET_SHARE),
+            gross_target_eur: held_notional,
+            target_notional_eur: held_notional,
+            current_notional_eur: held_notional,
+            action: "hold".to_string(),
+            action_reason: reason.to_string(),
+            trade: None,
+            triggers: trigger_watch(item, position.as_ref()),
+            votes: Vec::new(),
+            weight_deltas: Vec::new(),
+            effective_weights: state
+                .strategy_weights
+                .iter()
+                .map(|(k, v)| (k.clone(), v.weight))
+                .collect(),
+            position,
+            notes: market_notes,
+        };
+    }
+
     let mut votes: Vec<StrategyVote> = Vec::with_capacity(selected.len());
     let mut deltas: Vec<WeightDelta> = Vec::new();
     let cost_bps = flip_cost_bps(state.fee_bps, state.slippage_bps, spread_bps);
@@ -1523,8 +1660,14 @@ fn judge_market(
 
     let factor = factor_from_context(item.context.as_ref());
     let equity_eur = state.equity_eur();
-    let current_notional_eur = state.notional_eur(&item.market);
-    let plan = plan_exposure(
+    // Use the exact same live-mid mark as `apply_trade` so a blocked fee gate or
+    // contrarian hold cannot drift into a spurious buy or sell due to close/mid gap.
+    let position = state.positions.get(&item.market).cloned();
+    let current_notional_eur = position
+        .as_ref()
+        .map(|pos| pos.quantity * book.mid)
+        .unwrap_or(0.0);
+    let mut plan = plan_exposure(
         long_weight,
         factor.multiplier,
         gate,
@@ -1532,25 +1675,43 @@ fn judge_market(
         market_count,
         current_notional_eur,
     );
+    // Finding #4: enforce the extreme-fear contrarian hold — when sentiment <= EXTREME_FEAR
+    // and the sleeve still holds conviction (>= MIN_LONG_WEIGHT), suppress noise trims and
+    // sell only on a confirmed rule exit.
+    if factor.contrarian_note.is_some()
+        && current_notional_eur > 0.0
+        && long_weight >= MIN_LONG_WEIGHT
+        && plan.target_eur < current_notional_eur
+    {
+        plan.target_eur = current_notional_eur;
+        plan.reason =
+            "extreme fear contrarian hold: noise trim suppressed; only a confirmed rule exit sells"
+                .to_string();
+    }
+    // Finding #6: hard invariant — a blocked fee gate never initiates or adds to a buy.
+    if gate == "blocked" && plan.target_eur > current_notional_eur {
+        plan.target_eur = current_notional_eur;
+    }
 
-    let position = state.positions.get(&item.market).cloned();
     let triggers = trigger_watch(item, position.as_ref());
-    let trade = apply_trade(
-        state,
-        &item.market,
-        book,
-        plan.target_eur,
-        now,
-        &plan.reason,
-    );
+    let trade = if gate == "blocked" && plan.target_eur > current_notional_eur {
+        None
+    } else {
+        apply_trade(
+            state,
+            &item.market,
+            book,
+            plan.target_eur,
+            now,
+            &plan.reason,
+        )
+    };
     if let Some(trade) = &trade {
         trades.push(trade.clone());
     }
 
     let action = match &trade {
         Some(trade) => trade.side.clone(),
-        None if plan.target_eur > current_notional_eur => "buy".to_string(),
-        None if current_notional_eur > 0.0 => "sell".to_string(),
         None => "hold".to_string(),
     };
     let action_reason = match &trade {
@@ -1849,11 +2010,37 @@ pub fn run_cycle(
 // Persistence
 // ---------------------------------------------------------------------------
 
-/// A sibling path used for the half-written file an atomic rename replaces.
+/// A unique sibling path (`<path>.tmp.<pid>.<nonce>`) used for atomic rename,
+/// avoiding collisions if two invocations overlap.
 fn temporary_sibling(path: &Path) -> PathBuf {
+    let nonce = TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
     let mut name = path.as_os_str().to_os_string();
-    name.push(".tmp");
+    name.push(format!(".tmp.{}.{nonce}", std::process::id()));
     PathBuf::from(name)
+}
+
+/// Write bytes to a unique temp file, flush and `sync_all`, then atomically rename.
+fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    create_parent(path)?;
+    let temp = temporary_sibling(path);
+    let write_res = (|| -> Result<()> {
+        let mut file = std::fs::File::create(&temp)
+            .with_context(|| format!("cannot create {}", temp.display()))?;
+        file.write_all(bytes)
+            .with_context(|| format!("cannot write {}", temp.display()))?;
+        file.sync_all()
+            .with_context(|| format!("cannot fsync {}", temp.display()))?;
+        Ok(())
+    })();
+    if let Err(error) = write_res {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&temp, path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(anyhow!("cannot replace {} ({})", path.display(), error));
+    }
+    Ok(())
 }
 
 fn create_parent(path: &Path) -> Result<()> {
@@ -1875,43 +2062,29 @@ pub fn load_state(path: Option<&Path>) -> Option<PaperAutoState> {
     (state.version == STATE_VERSION).then_some(state)
 }
 
-/// Write the state atomically: a sibling temporary file, then a rename, so a reader
-/// never sees a half-written bankroll and a crash never loses the old one.
+/// Write the state atomically: unique sibling temp file, fsync, then rename, so a
+/// reader never sees a half-written bankroll and a crash never loses the old one.
 pub fn save_state(state: &PaperAutoState, path: &Path) -> Result<()> {
-    create_parent(path)?;
     let body =
         serde_json::to_string_pretty(state).context("the paper state does not serialise")?;
-    let temp = temporary_sibling(path);
-    std::fs::write(&temp, body).with_context(|| format!("cannot write {}", temp.display()))?;
-    if let Err(error) = std::fs::rename(&temp, path) {
-        let _ = std::fs::remove_file(&temp);
-        return Err(anyhow!(
-            "cannot replace {} ({})",
-            path.display(),
-            error
-        ));
-    }
-    Ok(())
+    write_atomic_bytes(path, body.as_bytes())
 }
 
 /// Drop whole lines from the front of the thinking log until the remainder fits.
+/// Scans raw bytes for `b'\n'` (ASCII 0x0A never appears inside a multi-byte UTF-8
+/// sequence), so multibyte characters like em-dashes never trigger a char-boundary panic.
 fn trim_thought_log(path: &Path) -> Result<()> {
-    let text = std::fs::read_to_string(path)
+    let bytes = std::fs::read(path)
         .with_context(|| format!("cannot read the thinking log {}", path.display()))?;
-    if (text.len() as u64) <= KEEP_THOUGHT_LOG_BYTES {
+    if (bytes.len() as u64) <= KEEP_THOUGHT_LOG_BYTES {
         return Ok(());
     }
-    let cut = text.len() - KEEP_THOUGHT_LOG_BYTES as usize;
-    let start = match text[cut..].find('\n') {
+    let cut = bytes.len() - KEEP_THOUGHT_LOG_BYTES as usize;
+    let start = match bytes[cut..].iter().position(|&b| b == b'\n') {
         Some(offset) => cut + offset + 1,
-        None => text.len(),
+        None => bytes.len(),
     };
-    let temp = temporary_sibling(path);
-    std::fs::write(&temp, &text[start..])
-        .with_context(|| format!("cannot write {}", temp.display()))?;
-    std::fs::rename(&temp, path)
-        .with_context(|| format!("cannot replace the thinking log {}", path.display()))?;
-    Ok(())
+    write_atomic_bytes(path, &bytes[start..])
 }
 
 /// Append one cycle's thinking as a single JSON line, creating the directory when it
@@ -1938,12 +2111,38 @@ pub fn append_thought(entry: &ThoughtEntry, path: &Path) -> Result<()> {
 /// The last `limit` thinking lines, oldest first. Nothing here fails: a missing,
 /// unreadable or half-written log answers an empty list.
 pub fn read_recent_thoughts(path: Option<&Path>, limit: usize) -> Vec<ThoughtEntry> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let Some(path) = path else {
         return Vec::new();
     };
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(mut file) = std::fs::File::open(path) else {
         return Vec::new();
     };
+    let Ok(meta) = file.metadata() else {
+        return Vec::new();
+    };
+    let len = meta.len();
+    // Bounded tail read so GET /api/paper-auto never allocates a 20 MB log in memory.
+    let seek_to = len.saturating_sub(THOUGHT_TAIL_READ_BYTES);
+    if seek_to > 0 && file.seek(SeekFrom::Start(seek_to)).is_err() {
+        return Vec::new();
+    }
+    let mut raw = Vec::new();
+    if file.read_to_end(&mut raw).is_err() {
+        return Vec::new();
+    }
+    // If we sought mid-file, skip past the first newline to start cleanly at a UTF-8 line boundary.
+    let slice = if seek_to > 0 {
+        match raw.iter().position(|&b| b == b'\n') {
+            Some(pos) => &raw[pos + 1..],
+            None => &raw[..],
+        }
+    } else {
+        &raw[..]
+    };
+    let text = String::from_utf8_lossy(slice);
     let mut out = Vec::new();
     for line in text.lines().rev() {
         let line = line.trim();
@@ -2049,13 +2248,17 @@ impl PaperAuto {
     async fn evidence_for(&self, market: &str, now: DateTime<Utc>) -> MarketEvidence {
         let symbol = archive_symbol(market, &self.config.interval);
         let mut notes = Vec::new();
-        let received = self
-            .config
-            .client
-            .candles(market, &self.config.interval, INGEST_DAYS)
-            .await;
+        let (received, context_res) = tokio::join!(
+            tokio::time::timeout(
+                FEED_TIMEOUT,
+                self.config
+                    .client
+                    .candles(market, &self.config.interval, INGEST_DAYS),
+            ),
+            tokio::time::timeout(FEED_TIMEOUT, self.config.signals.fetch_context(market)),
+        );
         match received {
-            Ok(candles) => {
+            Ok(Ok(candles)) => {
                 let completed = drop_forming(candles, &self.config.interval, now);
                 if completed.is_empty() {
                     notes.push(format!(
@@ -2077,9 +2280,14 @@ impl PaperAuto {
                     }
                 }
             }
-            Err(error) => notes.push(format!(
+            Ok(Err(error)) => notes.push(format!(
                 "the candle ingest for {market} failed ({error}); the archived bars are read \
                  instead"
+            )),
+            Err(_) => notes.push(format!(
+                "the candle ingest for {market} timed out after {}s; the archived bars are read \
+                 instead",
+                FEED_TIMEOUT.as_secs()
             )),
         }
 
@@ -2090,12 +2298,20 @@ impl PaperAuto {
             ));
         }
 
-        let context = match self.config.signals.fetch_context(market).await {
-            Ok(context) => Some(context),
-            Err(error) => {
+        let context = match context_res {
+            Ok(Ok(context)) => Some(context),
+            Ok(Err(error)) => {
                 notes.push(format!(
                     "the external context for {market} could not be read ({error}); sizing is \
                      left unscaled"
+                ));
+                None
+            }
+            Err(_) => {
+                notes.push(format!(
+                    "the external context for {market} timed out after {}s; sizing is left \
+                     unscaled",
+                    FEED_TIMEOUT.as_secs()
                 ));
                 None
             }
@@ -2902,11 +3118,20 @@ mod tests {
 
         let fee = sold.quantity * sold.fill_price * (DEFAULT_FEE_BPS / 10_000.0);
         assert!((sold.fee_eur - fee).abs() < 1e-12);
-        let realised = (sold.fill_price - entry) * sold.quantity - fee;
+        let realised = (sold.fill_price - entry) * sold.quantity;
         assert!(
             (sold.realised_pnl_eur - realised).abs() < 1e-12,
-            "the realised pnl is the fill against the entry, net of the fee: {}",
+            "the realised pnl is the gross fill against entry (fees tracked separately): {}",
             sold.realised_pnl_eur
+        );
+        // Exact accounting identity: equity - initial == realised + unrealised - total_fees.
+        let unrealised: f64 = state.positions.values().map(|pos| pos.unrealised_pnl_eur).sum();
+        assert!(
+            ((state.equity_eur() - state.initial_capital_eur)
+                - (state.total_realised_pnl_eur + unrealised - state.total_fees_eur))
+                .abs()
+                < 1e-9,
+            "equity delta must reconcile exactly with realised + unrealised - total_fees"
         );
         assert!(
             realised < 0.0,
@@ -3400,4 +3625,231 @@ mod tests {
             format!("trade-{}", MAX_RECENT_TRADES + 24)
         );
     }
+
+    fn test_context(
+        mid: f64,
+        spread_bps: f64,
+        sentiment_value: f64,
+        funding_bps: f64,
+        news_score: f64,
+        event_risk: EventRisk,
+    ) -> ExternalContext {
+        use crate::signals_ext::{
+            FeedStatus, FundingContext, NewsContext, SentimentContext, VenueContext,
+        };
+        let half = spread_bps / 20_000.0;
+        ExternalContext {
+            market: "BTC-EUR".to_string(),
+            symbol: "BTC".to_string(),
+            venue: VenueContext {
+                market: "BTC-EUR".to_string(),
+                status: FeedStatus::Ok,
+                detail: None,
+                bid: Some(mid * (1.0 - half)),
+                ask: Some(mid * (1.0 + half)),
+                mid: Some(mid),
+                spread_bps: Some(spread_bps),
+                book_imbalance: Some(0.0),
+                change_24h_pct: Some(0.0),
+                volume_24h_quote: Some(1_000_000.0),
+                maker_fee_bps: 15.0,
+                taker_fee_bps: 25.0,
+                maker_round_trip_bps: Some(30.0 + spread_bps),
+                taker_round_trip_bps: Some(50.0 + spread_bps),
+            },
+            sentiment: SentimentContext {
+                status: FeedStatus::Ok,
+                detail: None,
+                value: Some(sentiment_value),
+                classification: Some("Test".to_string()),
+                delta_7d: Some(0.0),
+                samples: 7,
+                sentiment_score: (sentiment_value - 50.0) / 50.0,
+                contrarian_score: (50.0 - sentiment_value) / 50.0,
+            },
+            funding: FundingContext {
+                symbol: "BTCUSDT".to_string(),
+                status: FeedStatus::Ok,
+                detail: None,
+                last_funding_rate: Some(funding_bps / 10_000.0),
+                funding_rate_bps: funding_bps,
+                mark_price: Some(mid),
+                index_price: Some(mid),
+                basis_bps: Some(0.0),
+                positioning_score: 0.0,
+            },
+            news: NewsContext {
+                status: FeedStatus::Ok,
+                detail: None,
+                news_score,
+                event_risk,
+                event_risk_hits: 0,
+                bullish_hits: 0,
+                bearish_hits: 0,
+                items_seen: 1,
+                items_kept: 1,
+                headlines: Vec::new(),
+            },
+            external_score: 0.0,
+            confidence: 1.0,
+            recommended_regime: "neutral",
+            reasons: Vec::new(),
+            as_of: now(),
+        }
+    }
+
+    #[test]
+    fn missing_market_data_preserves_open_position_instead_of_zero_fill_exit() {
+        let at = now();
+        let mut state = PaperAutoState::fresh(
+            1_000.0,
+            DEFAULT_FEE_BPS,
+            DEFAULT_SLIPPAGE_BPS,
+            DEFAULT_EXPLORATION_TEMP,
+            at,
+        );
+        state.positions.insert(
+            "BTC-EUR".to_string(),
+            PaperPosition {
+                market: "BTC-EUR".to_string(),
+                quantity: 0.005,
+                avg_entry_eur: 80_000.0,
+                last_price_eur: 80_000.0,
+                unrealised_pnl_eur: 0.0,
+                opened_at: at,
+                peak_price_eur: 80_000.0,
+            },
+        );
+        state.cash_eur = 600.0;
+
+        let empty_ev = vec![MarketEvidence::new("BTC-EUR", "BTC4H", Vec::new())];
+        let report = run_cycle(&mut state, &empty_ev, 1, at, 42).expect("cycle succeeds degraded");
+        assert!(report.trades.is_empty(), "must not liquidate on empty bars");
+        assert!(state.positions.contains_key("BTC-EUR"), "position preserved");
+        assert_eq!(state.total_realised_pnl_eur, 0.0, "no fabricated -100% loss");
+        assert_eq!(report.thought.markets[0].action, "hold");
+    }
+
+    #[test]
+    fn trim_thought_log_handles_multibyte_utf8_boundaries_without_panic() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("utf8-thoughts.jsonl");
+        let line = "{\"cycle\":1,\"note\":\"BTC — extreme fear — hold — stay patient — ok\"}\n";
+        let needed = (MAX_THOUGHT_LOG_BYTES as usize / line.len()) + 200;
+        {
+            let mut file = std::fs::File::create(&path).expect("create log");
+            for _ in 0..needed {
+                file.write_all(line.as_bytes()).expect("write line");
+            }
+        }
+        trim_thought_log(&path).expect("UTF-8 safe trim must not panic");
+        let trimmed = std::fs::read_to_string(&path).expect("trimmed file is valid UTF-8");
+        assert!((trimmed.len() as u64) <= KEEP_THOUGHT_LOG_BYTES);
+        assert!(trimmed.starts_with('{'));
+        assert!(trimmed.ends_with('\n'));
+    }
+
+    #[test]
+    fn quote_clamps_extreme_spread_and_apply_trade_rejects_invalid_prices_or_fees() {
+        let at = now();
+        let mut ctx = test_context(100.0, 50_000.0, 50.0, 0.0, 0.0, EventRisk::Low);
+        ctx.venue.bid = Some(-10.0);
+        ctx.venue.ask = Some(0.0);
+        let q = quote(Some(&ctx), 100.0);
+        assert!(q.is_valid(), "extreme spread clamped to keep positive bid/ask");
+        assert!(q.bid > 0.0 && q.ask > q.bid);
+        assert!((q.spread_bps - MAX_SPREAD_BPS).abs() < 1e-9);
+
+        let mut state = PaperAutoState::fresh(1_000.0, 15.0, 3.0, 0.1, at);
+        let zero_q = quote(None, 0.0);
+        assert!(!zero_q.is_valid());
+        assert!(apply_trade(&mut state, "BTC-EUR", zero_q, 500.0, at, "zero").is_none());
+
+        state.fee_bps = 15_000.0;
+        let good_q = quote(None, 100.0);
+        assert!(apply_trade(&mut state, "BTC-EUR", good_q, 500.0, at, "bad fee").is_none());
+    }
+
+    #[test]
+    fn blocked_fee_gate_and_extreme_fear_contrarian_gate_are_enforced() {
+        let at = now();
+        let bars = fixture_bars("BTC4H", 120, at - chrono::Duration::hours(480), chrono::Duration::hours(4), 17);
+        let mut state = PaperAutoState::fresh(1_000.0, 500.0, 200.0, 0.0, at);
+        state.positions.insert(
+            "BTC-EUR".to_string(),
+            PaperPosition {
+                market: "BTC-EUR".to_string(),
+                quantity: 2.0,
+                avg_entry_eur: 100.0,
+                last_price_eur: 100.0,
+                unrealised_pnl_eur: 0.0,
+                opened_at: at,
+                peak_price_eur: 100.0,
+            },
+        );
+        state.cash_eur = 800.0;
+        let ctx = test_context(500.0, 5.0, 50.0, 0.0, 0.0, EventRisk::Low);
+        let ev = vec![MarketEvidence {
+            market: "BTC-EUR".to_string(),
+            symbol: "BTC4H".to_string(),
+            bars: bars.clone(),
+            context: Some(ctx),
+            notes: Vec::new(),
+        }];
+        let report = run_cycle(&mut state, &ev, 1, at, 7).expect("cycle runs");
+        assert!(
+            !report.trades.iter().any(|t| t.side == "buy"),
+            "blocked fee gate must never execute a buy even on large mid/close divergence"
+        );
+
+        let mut fearful_state = PaperAutoState::fresh(1_000.0, 15.0, 3.0, 0.0, at);
+        let last_close = bars.last().unwrap().close;
+        fearful_state.positions.insert(
+            "BTC-EUR".to_string(),
+            PaperPosition {
+                market: "BTC-EUR".to_string(),
+                quantity: 4.0,
+                avg_entry_eur: last_close,
+                last_price_eur: last_close,
+                unrealised_pnl_eur: 0.0,
+                opened_at: at,
+                peak_price_eur: last_close,
+            },
+        );
+        fearful_state.cash_eur = 200.0;
+        let fear_ctx = test_context(last_close, 2.0, 10.0, 0.0, -0.5, EventRisk::High);
+        let fear_ev = vec![MarketEvidence {
+            market: "BTC-EUR".to_string(),
+            symbol: "BTC4H".to_string(),
+            bars,
+            context: Some(fear_ctx),
+            notes: Vec::new(),
+        }];
+        let fear_report = run_cycle(&mut fearful_state, &fear_ev, 1, at, 7).expect("fear cycle");
+        if fear_report.thought.markets[0].long_weight >= MIN_LONG_WEIGHT {
+            assert!(
+                !fear_report.trades.iter().any(|t| t.side == "sell"),
+                "extreme fear must suppress noise trims when rules remain long"
+            );
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let log_path = temp.path().join("t.jsonl");
+        append_thought(&fear_report.thought, &log_path).expect("append");
+        assert!(read_recent_thoughts(Some(log_path.as_path()), 0).is_empty());
+    }
+
+    #[test]
+    fn default_paths_match_desk_sibling_layout() {
+        let root = Path::new("/var/lib/lucina-trading/mybook");
+        assert_eq!(
+            default_beside_mybook(root, STATE_FILE_NAME),
+            PathBuf::from("/var/lib/lucina-trading/paper-auto-state.json")
+        );
+        assert_eq!(
+            default_beside_mybook(root, THINKING_LOG_NAME),
+            PathBuf::from("/var/lib/lucina-trading/paper-thinking.jsonl")
+        );
+    }
 }
+
