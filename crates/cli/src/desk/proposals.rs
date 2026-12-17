@@ -142,7 +142,10 @@ pub fn profile_for(item: &WatchlistItem) -> BnfProfile {
 pub struct HoldCheck {
     pub action: String,
     pub rationale: String,
-    pub stop: f64,
+    /// The protective stop, or `None` when the venue reported no cost basis to take it
+    /// from. Bitvavo's spot balances carry an average price of `0.0`, and a stop of
+    /// `0.0 - k * ATR` is a negative number that reads as a position already gone.
+    pub stop: Option<f64>,
     pub stop_breached: bool,
     pub close: f64,
     /// The rules want the position gone: they said exit, or price is through the stop.
@@ -157,6 +160,12 @@ pub struct HoldCheck {
 /// silences the horizon rule, rather than the other way round: a proposal to sell
 /// is a decision about the owner's money and should not rest on an age the desk
 /// invented.
+///
+/// A venue that reports no cost basis (`0.0`, or anything not a positive finite
+/// price) gets the last close in its place for the rationale, so the reversion and
+/// trend readings still have something to say, and no stop at all: with no entry
+/// price there is nothing to measure a protective stop against, and inventing one
+/// would read as a stop-loss exit the rules never called.
 pub fn hold_check(
     bars: &[Bar],
     quantity: f64,
@@ -165,16 +174,21 @@ pub fn hold_check(
 ) -> Option<HoldCheck> {
     let last = bars.len().checked_sub(1)?;
     let bar = &bars[last];
+    let cost_basis = average_price.is_finite() && average_price > 0.0;
     let holding = Holding {
         quantity,
-        average_price,
+        average_price: if cost_basis {
+            average_price
+        } else {
+            bar.close
+        },
         opened_at_index: last,
     };
     let strategy = BnfStrategy::for_profile(profile);
     let params = strategy.params();
     let signal = strategy.signal(bars, last, Some(&holding))?;
-    let stop = params.protective_stop(bars, &holding);
-    let stop_breached = bar.close <= stop;
+    let stop = cost_basis.then(|| params.protective_stop(bars, &holding));
+    let stop_breached = stop.is_some_and(|stop| bar.close <= stop);
     Some(HoldCheck {
         action: action_name(&signal.action),
         rationale: signal.rationale,
@@ -270,17 +284,23 @@ fn rationale(
         ));
     }
     if let Some(hold) = hold {
-        lines.push(format!(
-            "hold-check {}: stop {:.4}, {} — {}",
-            hold.action,
-            hold.stop,
-            if hold.stop_breached {
-                "the last close is through it"
-            } else {
-                "the stop is intact"
-            },
-            hold.rationale
-        ));
+        match hold.stop {
+            Some(stop) => lines.push(format!(
+                "hold-check {}: stop {:.4}, {} — {}",
+                hold.action,
+                stop,
+                if hold.stop_breached {
+                    "the last close is through it"
+                } else {
+                    "the stop is intact"
+                },
+                hold.rationale
+            )),
+            None => lines.push(format!(
+                "hold-check {}: no stop to read — the venue reports no cost basis — {}",
+                hold.action, hold.rationale
+            )),
+        }
     }
     lines.push(DISCLAIMER.to_string());
     lines
@@ -2593,6 +2613,49 @@ operator_id = 4711
             "{:?}",
             made[0].rationale
         );
+    }
+
+    /// A venue that reports no cost basis — Bitvavo's spot balances say `0.0` — gets no
+    /// stop at all. Taking the stop from a zero entry price would report a negative
+    /// number, and the rationale would be judged against an entry nobody paid.
+    #[test]
+    fn a_holding_with_no_cost_basis_has_no_stop_and_is_not_stopped_out() {
+        let mut bars: Vec<Bar> = (0..59).map(|index| bar("BTCEUR", index, 100.0)).collect();
+        // Last bar sits -10% below the 25-bar average so BNF stays in (no reversion exit),
+        // letting us verify that a missing cost basis never fabricates a stop-loss exit.
+        bars.push(bar("BTCEUR", 59, 90.0));
+        for price in [0.0, -1.0, f64::NAN] {
+            let check =
+                hold_check(&bars, 0.5, price, BnfProfile::Baseline).expect("the rules answer");
+            assert_eq!(
+                check.stop,
+                None,
+                "average_price {price} names no cost basis, so there is no stop"
+            );
+            assert!(
+                !check.stop_breached,
+                "a stop that was never computed is never breached"
+            );
+            assert!(
+                !check.exit,
+                "a missing stop must not read as a stop-loss exit: {check:?}"
+            );
+            assert_eq!(check.close, 90.0);
+        }
+    }
+
+    /// A holding the venue priced keeps its stop, so the fix changes nothing about the
+    /// positions that do carry a cost basis.
+    #[test]
+    fn a_holding_with_a_cost_basis_keeps_its_stop() {
+        let bars: Vec<Bar> = (0..60).map(|index| bar("BTCEUR", index, 100.0)).collect();
+        let check = hold_check(&bars, 0.5, 100.0, BnfProfile::Baseline).expect("the rules answer");
+        let stop = check.stop.expect("a positive entry price names a stop");
+        assert!(
+            stop > 0.0 && stop < 100.0,
+            "the stop sits below the entry and above zero: {stop}"
+        );
+        assert!(!check.stop_breached, "a close of 100 is not through it");
     }
 
     /// One open proposal per symbol, venue and side: a second pass on the same bar

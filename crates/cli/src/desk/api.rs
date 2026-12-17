@@ -31,7 +31,8 @@ use lucina_trading_strategy::{Registry, DEFAULT_FEE_BPS, DEFAULT_SLIPPAGE_BPS};
 
 use crate::desk::proposals::{self, Held, RefreshOptions, PROPOSAL_PAGE};
 use crate::desk::{
-    plugin_manifest, Desk, DeskError, DESK_PAGE, MAX_REQUEST_BYTES, REQUEST_TIMEOUT, TOKEN_HEADER,
+    plugin_manifest, presented_token, unauthorized, Desk, DeskError, DESK_PAGE, MAX_REQUEST_BYTES,
+    REQUEST_TIMEOUT,
 };
 
 /// Every route the desk answers, as (method, path), with parameters in braces.
@@ -221,26 +222,6 @@ async fn require_token(
 fn authorized(desk: &Desk, method: &Method, uri: &Uri, headers: &HeaderMap) -> bool {
     let open = *method == Method::GET && OPEN_ROUTES.contains(&uri.path());
     open || desk.token().accepts(presented_token(headers))
-}
-
-/// The token a request presented, or nothing at all.
-fn presented_token(headers: &HeaderMap) -> &str {
-    headers
-        .get(TOKEN_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-}
-
-fn unauthorized() -> DeskError {
-    DeskError::new(
-        401,
-        "unauthorized",
-        format!(
-            "this route needs the {} header holding the token the operator's token file \
-             carries",
-            TOKEN_HEADER.to_ascii_uppercase()
-        ),
-    )
 }
 
 /// Drop a request the desk has not answered within [`REQUEST_TIMEOUT`], so one slow
@@ -791,6 +772,7 @@ fn number(value: Option<&Value>) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desk::TOKEN_HEADER;
     use std::path::{Path, PathBuf};
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
