@@ -358,9 +358,9 @@ pub fn ingest_csv(
 
     let (added, updated, collapsed) = if intraday {
         let before = book.bar_count(symbol).unwrap_or(0);
-        let after = book
-            .upsert_bars(symbol, &bars)
+        book.upsert_bars(symbol, &bars)
             .with_context(|| format!("cannot archive {symbol} into MyBook"))?;
+        let after = book.bar_count(symbol).unwrap_or(0);
         let added = after.saturating_sub(before);
         (added, bars.len().saturating_sub(added), 0)
     } else {
@@ -3372,6 +3372,19 @@ VWCEd_EQ = "global-equities"
         let again = ingest_csv("VWCEd_EQ", &input, Some("EUR"), &intraday, true).unwrap();
         assert_eq!(again.value["bars_added"], json!(0));
         assert_eq!(again.value["bars_now_stored"], json!(6));
+
+        // Incremental batch: 1 overlapping timestamp + 2 new timestamps on the same day.
+        let incremental_csv = dir.path().join("incremental.csv");
+        std::fs::write(
+            &incremental_csv,
+            "date,open,high,low,close,volume\n             2026-03-04T08:00:00Z,100.60,101.60,100.20,101.00,250000\n             2026-03-04T16:00:00Z,101.60,102.60,101.20,102.00,250000\n             2026-03-05T00:00:00Z,102.60,103.60,102.20,103.00,250000\n",
+        )
+        .unwrap();
+        let inc = ingest_csv("VWCEd_EQ", &incremental_csv, Some("EUR"), &intraday, true).unwrap();
+        assert_eq!(inc.value["bars_added"], json!(2));
+        assert_eq!(inc.value["bars_updated"], json!(1));
+        assert_eq!(inc.value["bars_collapsed"], json!(0));
+        assert_eq!(inc.value["bars_now_stored"], json!(8));
     }
 
     #[test]

@@ -37,6 +37,7 @@ use chrono::{NaiveDate, SecondsFormat, Utc};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 use lucina_trading_broker::bitvavo::{CANDLE_INTERVALS, MAX_CANDLE_LIMIT};
 use lucina_trading_broker::BitvavoClient;
@@ -62,6 +63,8 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 pub const MAX_SYMBOLS: usize = 20;
 /// How many cost regimes one sweep may name.
 pub const MAX_REGIMES: usize = 6;
+/// Maximum characters a custom regime label may carry.
+pub const MAX_REGIME_LABEL_LEN: usize = 64;
 /// How many CPU-bound rule runs one sweep may have in flight at once.
 pub const SWEEP_CONCURRENCY: usize = 4;
 /// Candle interval `POST /compute/ingest` reads when the caller names none.
@@ -148,6 +151,7 @@ pub struct Compute {
     paths: Paths,
     bind_addr: SocketAddr,
     rule_count: usize,
+    permits: Arc<Semaphore>,
 }
 
 impl Compute {
@@ -161,7 +165,12 @@ impl Compute {
             paths: config.paths.clone(),
             bind_addr,
             rule_count: Registry::builtin().len(),
+            permits: Arc::new(Semaphore::new(SWEEP_CONCURRENCY)),
         })
+    }
+
+    pub fn permits(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.permits)
     }
 
     pub fn token(&self) -> &Token {
@@ -382,41 +391,59 @@ async fn not_found(
 
 /// That the server is up, what it can see and how many rules it holds.
 async fn health(State(compute): State<Arc<Compute>>) -> Json<Value> {
-    let book = compute.book();
-    let health = book.check_health();
-    let symbols = if health.available {
-        book.stored_symbols().map_or(0, |symbols| symbols.len())
-    } else {
-        0
-    };
+    let paths = compute.paths().clone();
+    let rule_count = compute.rule_count();
+    let (available, symbols) = tokio::task::spawn_blocking(move || {
+        let book = paths.mybook();
+        let health = book.check_health();
+        let symbols = if health.available {
+            book.stored_symbols().map_or(0, |symbols| symbols.len())
+        } else {
+            0
+        };
+        (health.available, symbols)
+    })
+    .await
+    .unwrap_or((false, 0));
     Json(json!({
         "ok": true,
         "role": "compute",
-        "mybook_available": health.available,
+        "mybook_available": available,
         "symbols": symbols,
-        "strategies": compute.rule_count(),
+        "strategies": rule_count,
     }))
 }
 
 /// Every symbol the archive holds, how long its history is and what cadence it reads as.
 async fn archives(State(compute): State<Arc<Compute>>) -> Result<Json<Value>, DeskError> {
-    let book = compute.book();
-    let symbols = book
-        .stored_symbols()
-        .map_err(|error| DeskError::internal(format!("cannot list the archive: {error}")))?;
-    let mut rows = Vec::with_capacity(symbols.len());
-    for symbol in symbols {
-        let bars = book.load_bars(&symbol).map_err(|error| {
-            DeskError::internal(format!("cannot read bars for {symbol}: {error}"))
-        })?;
-        rows.push(json!({
-            "symbol": symbol,
-            "bars": bars.len(),
-            "first_bar": bars.first().map(|bar| bar.timestamp.to_rfc3339_opts(SecondsFormat::Secs, true)),
-            "last_bar": bars.last().map(|bar| bar.timestamp.to_rfc3339_opts(SecondsFormat::Secs, true)),
-            "periods_per_year": (bars.len() >= 2).then(|| periods_per_year_of(&bars)),
-        }));
-    }
+    let _permit = compute
+        .permits()
+        .acquire_owned()
+        .await
+        .map_err(|error| DeskError::internal(error.to_string()))?;
+    let paths = compute.paths().clone();
+    let rows = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, DeskError> {
+        let book = paths.mybook();
+        let symbols = book
+            .stored_symbols()
+            .map_err(|error| DeskError::internal(format!("cannot list the archive: {error}")))?;
+        let mut rows = Vec::with_capacity(symbols.len());
+        for symbol in symbols {
+            let bars = book.load_bars(&symbol).map_err(|error| {
+                DeskError::internal(format!("cannot read bars for {symbol}: {error}"))
+            })?;
+            rows.push(json!({
+                "symbol": symbol,
+                "bars": bars.len(),
+                "first_bar": bars.first().map(|bar| bar.timestamp.to_rfc3339_opts(SecondsFormat::Secs, true)),
+                "last_bar": bars.last().map(|bar| bar.timestamp.to_rfc3339_opts(SecondsFormat::Secs, true)),
+                "periods_per_year": (bars.len() >= 2).then(|| periods_per_year_of(&bars)),
+            }));
+        }
+        Ok(rows)
+    })
+    .await
+    .map_err(|error| DeskError::internal(format!("the archive worker stopped: {error}")))??;
     Ok(Json(json!({
         "archives": rows,
         "count": rows.len(),
@@ -447,7 +474,10 @@ async fn ingest(
             "'days' must be between 1 and {MAX_CANDLE_LIMIT}, got {days}"
         )));
     }
-    let symbol = optional_text(&body, "symbol")?;
+    let symbol = match optional_text(&body, "symbol")? {
+        Some(raw) => Some(valid_symbol(&compute.book(), &raw)?),
+        None => None,
+    };
 
     let run = commands::IngestBitvavoRun {
         market,
@@ -472,6 +502,11 @@ async fn strategies(
 ) -> Result<Json<Value>, DeskError> {
     let body = parse_json(&body)?;
     let request = rule_request(&compute, &body)?;
+    let _permit = compute
+        .permits()
+        .acquire_owned()
+        .await
+        .map_err(|error| DeskError::internal(error.to_string()))?;
     Ok(Json(compute_blocking(request).await?))
 }
 
@@ -508,17 +543,27 @@ async fn sweep(
 
     let splits = match oos_from {
         None => vec![(SPLIT_FULL, None, None)],
-        Some(oos_from) => vec![
-            (SPLIT_FULL, None, None),
-            (SPLIT_IN_SAMPLE, None, Some(oos_from - chrono::Duration::days(1))),
-            (SPLIT_OUT_OF_SAMPLE, Some(oos_from), None),
-        ],
+        Some(oos_from) => {
+            let is_end = oos_from.pred_opt().ok_or_else(|| {
+                DeskError::bad_request(format!(
+                    "'oos_from' ({oos_from}) has no preceding UTC day for an in-sample split"
+                ))
+            })?;
+            vec![
+                (SPLIT_FULL, None, None),
+                (SPLIT_IN_SAMPLE, None, Some(is_end)),
+                (SPLIT_OUT_OF_SAMPLE, Some(oos_from), None),
+            ]
+        }
     };
 
-    // One permit per rule run, so a sweep of twenty symbols and six regimes cannot put
-    // a hundred and twenty backtests on the machine at once.
-    let permits = Arc::new(Semaphore::new(SWEEP_CONCURRENCY));
-    let mut pending = Vec::with_capacity(symbols.len() * regimes.len() * splits.len());
+    // Process-wide semaphore + JoinSet: concurrency is bounded across every concurrent
+    // request, and dropping JoinSet on timeout or an early error aborts every remaining
+    // queued task immediately instead of leaking detached CPU work.
+    let permits = compute.permits();
+    let total = symbols.len() * regimes.len() * splits.len();
+    let mut jobs: JoinSet<(usize, Result<Value, DeskError>)> = JoinSet::new();
+    let mut index = 0usize;
     for symbol in &symbols {
         for regime in &regimes {
             for &(split, split_from, split_to) in &splits {
@@ -531,35 +576,39 @@ async fn sweep(
                     fee_bps: regime.fee_bps,
                     slippage_bps: regime.slippage_bps,
                 };
-                let permit = permits
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .map_err(|error| DeskError::internal(error.to_string()))?;
+                let permits = Arc::clone(&permits);
                 let regime = regime.clone();
-                pending.push(tokio::spawn(async move {
-                    let _permit = permit;
-                    let mut value = compute_blocking(request).await?;
-                    value["split"] = json!(split);
-                    value["regime"] = regime.value();
-                    Ok::<Value, DeskError>(value)
-                }));
+                let slot = index;
+                index += 1;
+                jobs.spawn(async move {
+                    let permit = match permits.acquire_owned().await {
+                        Ok(permit) => permit,
+                        Err(error) => return (slot, Err(DeskError::internal(error.to_string()))),
+                    };
+                    let outcome = async move {
+                        let _permit = permit;
+                        let mut value = compute_blocking(request).await?;
+                        value["split"] = json!(split);
+                        value["regime"] = regime.value();
+                        Ok(value)
+                    }
+                    .await;
+                    (slot, outcome)
+                });
             }
         }
     }
 
-    // Awaited in the order they were spawned, so the answer reads symbol by symbol,
-    // regime by regime, whole window before its halves.
-    let mut results = Vec::with_capacity(pending.len());
-    for job in pending {
-        let value = match job.await {
-            Ok(answered) => answered?,
-            Err(error) => {
-                return Err(DeskError::internal(format!("the sweep worker stopped: {error}")))
-            }
-        };
-        results.push(value);
+    // Reassembled in deterministic spawn order: symbol by symbol, regime by regime,
+    // whole window before its halves.
+    let mut slots: Vec<Option<Value>> = vec![None; total];
+    while let Some(joined) = jobs.join_next().await {
+        let (slot, outcome) = joined.map_err(|error| {
+            DeskError::internal(format!("the sweep worker stopped: {error}"))
+        })?;
+        slots[slot] = Some(outcome?);
     }
+    let results: Vec<Value> = slots.into_iter().flatten().collect();
 
     Ok(Json(json!({
         "symbols": symbols,
@@ -774,6 +823,17 @@ fn bps(body: &Value, name: &str, default: f64) -> Result<f64, DeskError> {
     }
 }
 
+/// One required cost in basis points: custom regimes must state both fee and slippage
+/// explicitly so a partial regime never silently runs cost-free.
+fn required_bps(body: &Value, name: &str) -> Result<f64, DeskError> {
+    match body.get(name) {
+        None | Some(Value::Null) => Err(DeskError::bad_request(format!(
+            "each custom regime must specify '{name}'"
+        ))),
+        Some(_) => bps(body, name, 0.0),
+    }
+}
+
 /// One end of the window. A silent misreading of a date would quietly backtest the wrong
 /// history, so anything that is not `YYYY-MM-DD` is refused.
 fn day(body: &Value, name: &str) -> Result<Option<NaiveDate>, DeskError> {
@@ -804,20 +864,32 @@ fn window(body: &Value) -> Result<(Option<NaiveDate>, Option<NaiveDate>), DeskEr
 /// The rule ids the caller named, checked against the registry before any work starts. An
 /// empty list means every rule the registry holds, which is what the CLI does too.
 fn strategy_ids(body: &Value, registry: &Registry) -> Result<Vec<String>, DeskError> {
+    let max_rules = registry.len();
     let ids: Vec<String> = match body.get("strategies") {
         None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(rows)) => rows
-            .iter()
-            .map(|row| {
-                row.as_str()
+        Some(Value::Array(rows)) => {
+            if rows.len() > max_rules {
+                return Err(DeskError::bad_request(format!(
+                    "'strategies' may name at most {max_rules} rules, got {}",
+                    rows.len()
+                )));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            let mut deduped = Vec::with_capacity(rows.len());
+            for row in rows {
+                let id = row
+                    .as_str()
                     .map(str::trim)
                     .filter(|id| !id.is_empty())
-                    .map(str::to_string)
                     .ok_or_else(|| {
                         DeskError::bad_request("every 'strategies' entry must be a rule id")
-                    })
-            })
-            .collect::<Result<Vec<_>, DeskError>>()?,
+                    })?;
+                if seen.insert(id.to_string()) {
+                    deduped.push(id.to_string());
+                }
+            }
+            deduped
+        }
         Some(_) => {
             return Err(DeskError::bad_request(
                 "'strategies' must be a list of rule ids",
@@ -883,10 +955,16 @@ fn regime_list(body: &Value) -> Result<Vec<Regime>, DeskError> {
     }
     rows.iter()
         .map(|row| {
+            let label = text(row, "label")?;
+            if label.chars().count() > MAX_REGIME_LABEL_LEN {
+                return Err(DeskError::bad_request(format!(
+                    "regime 'label' must be at most {MAX_REGIME_LABEL_LEN} characters"
+                )));
+            }
             Ok(Regime {
-                label: text(row, "label")?,
-                fee_bps: bps(row, "fee_bps", 0.0)?,
-                slippage_bps: bps(row, "slippage_bps", 0.0)?,
+                label,
+                fee_bps: required_bps(row, "fee_bps")?,
+                slippage_bps: required_bps(row, "slippage_bps")?,
             })
         })
         .collect()
@@ -1387,6 +1465,32 @@ mod tests {
             (
                 "/compute/ingest".to_string(),
                 json!({ "market": "BTC-EUR", "days": MAX_CANDLE_LIMIT + 1 }),
+            ),
+            (
+                "/compute/ingest".to_string(),
+                json!({ "market": "BTC-EUR", "symbol": "../escape" }),
+            ),
+            (
+                "/compute/strategies".to_string(),
+                json!({ "symbol": "BTCEUR_4H", "strategies": vec!["sma-cross"; Registry::builtin().len() + 1] }),
+            ),
+            (
+                "/compute/sweep".to_string(),
+                json!({
+                    "symbols": ["BTCEUR_1D"],
+                    "regimes": [{ "label": "partial", "fee_bps": 15.0 }]
+                }),
+            ),
+            (
+                "/compute/sweep".to_string(),
+                json!({
+                    "symbols": ["BTCEUR_1D"],
+                    "regimes": [{ "label": "x".repeat(MAX_REGIME_LABEL_LEN + 1), "fee_bps": 15.0, "slippage_bps": 2.0 }]
+                }),
+            ),
+            (
+                "/compute/sweep".to_string(),
+                json!({ "symbols": ["BTCEUR_1D"], "oos_from": NaiveDate::MIN.to_string() }),
             ),
         ];
         for (target, body) in cases {
