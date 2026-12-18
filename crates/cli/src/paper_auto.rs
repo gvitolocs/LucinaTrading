@@ -227,8 +227,8 @@ pub fn parse_markets(raw: &str) -> Result<Vec<String>> {
         if trimmed.is_empty() {
             continue;
         }
-        let normalized = normalize_market(trimmed)
-            .map_err(|error| anyhow!("--markets: {error}"))?;
+        let normalized =
+            normalize_market(trimmed).map_err(|error| anyhow!("--markets: {error}"))?;
         if !is_eur_market(&normalized) {
             return Err(anyhow!(
                 "--markets: '{trimmed}' is not a Bitvavo EUR market such as BTC-EUR"
@@ -402,6 +402,8 @@ pub struct StrategyVote {
     pub weight: f64,
     /// The explored share actually used this cycle.
     pub effective_weight: f64,
+    /// Whether the rule's folded stance over these bars is long: the conviction the sleeve
+    /// counts, whether or not a new bar was evolved this cycle.
     pub shadow_in_position: bool,
     pub shadow_return_bps: f64,
     pub ewma_return: f64,
@@ -729,8 +731,9 @@ pub fn factor_adjustment(
         }
         EventRisk::Elevated => {
             out.multiplier *= 0.75;
-            out.notes
-                .push("elevated event risk on the wire trims the size to three quarters".to_string());
+            out.notes.push(
+                "elevated event risk on the wire trims the size to three quarters".to_string(),
+            );
         }
         EventRisk::Low => {}
     }
@@ -943,19 +946,40 @@ pub fn flip_cost_bps(fee_bps: f64, slippage_bps: f64, spread_bps: f64) -> f64 {
     fee_bps + slippage_bps + spread_bps / 2.0
 }
 
-/// Read the bar that just closed into one rule's shadow book and move its weight.
+/// Fold a rule's causal signal history the exact way `registry::backtest` does:
+/// `Enter` => long, `Exit` => flat, `Hold` => keep prior stance.
+///
+/// A `Hold` carries no intent of its own, so the newest stance alone never says whether
+/// the rule was long: only the fold of the whole history does.
+pub fn rule_in_position(signals: &[Signal]) -> bool {
+    let mut long = false;
+    for &sig in signals {
+        match sig {
+            Signal::Enter => long = true,
+            Signal::Exit => long = false,
+            Signal::Hold => {}
+        }
+    }
+    long
+}
+
+/// Read the bars that just closed into one rule's shadow book and move its weight.
 ///
 /// Nothing is counted twice: a rule whose `shadow_last_bar_ts` for this market is
 /// already at or past the newest bar's timestamp returns `None`, so a fifteen-minute
 /// poll of a four-hour archive evolves the sleeve once per candle and not once per
 /// poll. The bar's return is earned only while the rule was virtually long, and a
 /// stance flip pays its leg's friction.
-pub fn evolve_shadow(
+///
+/// `signals` is the rule's whole causal history over `bars`, the same length or shorter,
+/// folded by [`rule_in_position`]: a rule that entered an earlier bar and is merely
+/// holding is long, and one that exited and is holding is flat.
+pub fn evolve_shadow_with_signals(
     state: &mut PaperAutoState,
     id: &str,
     market: &str,
     bars: &[Bar],
-    signal: Signal,
+    signals: &[Signal],
     cost_bps: f64,
 ) -> Option<ShadowReading> {
     if bars.len() < 2 {
@@ -966,20 +990,29 @@ pub fn evolve_shadow(
     if !last.close.is_finite() || !prior.close.is_finite() || prior.close <= 0.0 {
         return None;
     }
-    let evolution = state.strategy_weights.entry(id.to_string()).or_insert_with(|| {
-        StrategyEvolution::fresh(1.0 / DEFAULT_PAPER_STRATEGIES.len() as f64)
-    });
+    let evolution = state
+        .strategy_weights
+        .entry(id.to_string())
+        .or_insert_with(|| StrategyEvolution::fresh(1.0 / DEFAULT_PAPER_STRATEGIES.len() as f64));
     if let Some(seen) = evolution.shadow_last_bar_ts.get(market) {
         if *seen >= last.timestamp {
             return None;
         }
     }
 
-    let was_long = evolution.shadow_in_position.get(market).copied().unwrap_or(false);
-    let now_long = match signal {
-        Signal::Enter => true,
-        Signal::Exit => false,
-        Signal::Hold => was_long,
+    let now_long = rule_in_position(signals);
+    // The stance the rule was in entering the closed bar: the book's own once this market
+    // has been read before, otherwise the fold of every signal but the newest, which keeps
+    // the reading causal. Deriving it from the history is also what lets a book that
+    // recorded a stance wrong heal on the next closed bar instead of staying wrong.
+    let was_long = if evolution.shadow_last_bar_ts.contains_key(market) {
+        evolution
+            .shadow_in_position
+            .get(market)
+            .copied()
+            .unwrap_or(false)
+    } else {
+        rule_in_position(&signals[..signals.len().saturating_sub(1)])
     };
     let flipped = was_long != now_long;
     let gross = if was_long {
@@ -1006,9 +1039,15 @@ pub fn evolve_shadow(
         0.0
     };
     evolution.shadow_cum_return += net;
-    evolution.shadow_in_position.insert(market.to_string(), now_long);
-    evolution.shadow_last_close.insert(market.to_string(), last.close);
-    evolution.shadow_last_bar_ts.insert(market.to_string(), last.timestamp);
+    evolution
+        .shadow_in_position
+        .insert(market.to_string(), now_long);
+    evolution
+        .shadow_last_close
+        .insert(market.to_string(), last.close);
+    evolution
+        .shadow_last_bar_ts
+        .insert(market.to_string(), last.timestamp);
     evolution.updates += 1;
 
     let risk_adjusted =
@@ -1163,11 +1202,7 @@ pub fn closest_trigger(triggers: &[TriggerWatch]) -> Option<&TriggerWatch> {
     triggers
         .iter()
         .filter(|trigger| !trigger.met)
-        .min_by(|left, right| {
-            left.distance_pct
-                .abs()
-                .total_cmp(&right.distance_pct.abs())
-        })
+        .min_by(|left, right| left.distance_pct.abs().total_cmp(&right.distance_pct.abs()))
 }
 
 // ---------------------------------------------------------------------------
@@ -1244,8 +1279,10 @@ pub fn apply_trade(
         state.total_slippage_eur += slippage_eur;
         state.trades_count += 1;
 
-        let position = state.positions.entry(market.to_string()).or_insert_with(|| {
-            PaperPosition {
+        let position = state
+            .positions
+            .entry(market.to_string())
+            .or_insert_with(|| PaperPosition {
                 market: market.to_string(),
                 quantity: 0.0,
                 avg_entry_eur: fill,
@@ -1253,8 +1290,7 @@ pub fn apply_trade(
                 unrealised_pnl_eur: 0.0,
                 opened_at: now,
                 peak_price_eur: quote.mid,
-            }
-        });
+            });
         let held_cost = position.avg_entry_eur * position.quantity;
         position.quantity += quantity;
         position.avg_entry_eur = (held_cost + notional_eur) / position.quantity;
@@ -1549,7 +1585,9 @@ fn judge_market(
                 .unwrap_or(0.0),
         };
 
-        let reading = evolve_shadow(state, id, &item.market, &item.bars, signal, cost_bps);
+        let in_position = rule_in_position(&signals);
+        let reading =
+            evolve_shadow_with_signals(state, id, &item.market, &item.bars, &signals, cost_bps);
         if let Some(reading) = &reading {
             let reason = if reading.flipped {
                 format!(
@@ -1582,7 +1620,10 @@ fn judge_market(
         let gross = registry_backtest(*strategy, &item.bars, 1.0, gross_costs);
         let net = registry_backtest(*strategy, &item.bars, 1.0, live_costs);
         let edge = gross_edge_bps(gross.trades, gross.total_return);
-        let verdict = net.edge.as_ref().map(|edge| edge.verdict.as_str().to_string());
+        let verdict = net
+            .edge
+            .as_ref()
+            .map(|edge| edge.verdict.as_str().to_string());
 
         let evolution = state.strategy_weights.get(id);
         votes.push(StrategyVote {
@@ -1592,12 +1633,11 @@ fn judge_market(
             target_fraction,
             weight: evolution.map(|evolution| evolution.weight).unwrap_or(0.0),
             effective_weight: 0.0,
-            shadow_in_position: evolution
-                .and_then(|evolution| evolution.shadow_in_position.get(&item.market))
-                .copied()
-                .unwrap_or(false),
+            shadow_in_position: in_position,
             shadow_return_bps: reading.as_ref().map_or(0.0, |r| r.shadow_return_bps),
-            ewma_return: evolution.map(|evolution| evolution.ewma_return).unwrap_or(0.0),
+            ewma_return: evolution
+                .map(|evolution| evolution.ewma_return)
+                .unwrap_or(0.0),
             ewma_vol: evolution.map(|evolution| evolution.ewma_vol).unwrap_or(0.0),
             shadow_cum_return: evolution
                 .map(|evolution| evolution.shadow_cum_return)
@@ -1635,9 +1675,11 @@ fn judge_market(
         }
     }
 
+    // Conviction is the rules' folded stance, not their newest word: a rule holding long
+    // wants in and one holding flat does not, whatever its last signal read.
     let long_weight: f64 = votes
         .iter()
-        .filter(|vote| vote.signal != "stay out")
+        .filter(|vote| vote.shadow_in_position)
         .map(|vote| vote.effective_weight * vote.target_fraction)
         .sum();
 
@@ -1645,7 +1687,10 @@ fn judge_market(
     // bars. A rule with no completed round trip has nothing to say about the hurdle.
     let measurable: Vec<(f64, f64)> = votes
         .iter()
-        .filter_map(|vote| vote.gross_edge_bps.map(|edge| (vote.effective_weight, edge)))
+        .filter_map(|vote| {
+            vote.gross_edge_bps
+                .map(|edge| (vote.effective_weight, edge))
+        })
         .collect();
     let measured_total: f64 = measurable.iter().map(|(weight, _)| weight).sum();
     let weighted_gross_edge_bps = if measured_total > 0.0 {
@@ -1715,7 +1760,10 @@ fn judge_market(
         None => "hold".to_string(),
     };
     let action_reason = match &trade {
-        Some(trade) => format!("{}: {:.6} at {:.2} EUR", trade.side, trade.quantity, trade.fill_price),
+        Some(trade) => format!(
+            "{}: {:.6} at {:.2} EUR",
+            trade.side, trade.quantity, trade.fill_price
+        ),
         None => {
             let delta = plan.target_eur - current_notional_eur;
             if delta.abs() < NO_TRADE_BAND * equity_eur && plan.target_eur > 0.0 {
@@ -1761,12 +1809,7 @@ fn judge_market(
     thinking.push(format!(
         "{} the book says {} EUR mid across {:.1} bps, so one round trip costs {:.1} bps all \
          in ({:.1} fee + {:.1} slippage, both sides, plus the spread)",
-        prefix,
-        book.mid,
-        book.spread_bps,
-        live_round_trip_bps,
-        state.fee_bps,
-        state.slippage_bps
+        prefix, book.mid, book.spread_bps, live_round_trip_bps, state.fee_bps, state.slippage_bps
     ));
     if let Some(sentiment) = sentiment_value {
         thinking.push(format!(
@@ -1803,7 +1846,7 @@ fn judge_market(
          gross round trip is {weighted_gross_edge_bps:.1} bps against {live_round_trip_bps:.1} bps of live friction, \
          so the fee hurdle is {gate}",
         prefix,
-        votes.iter().filter(|vote| vote.signal != "stay out").count()
+        votes.iter().filter(|vote| vote.shadow_in_position).count()
     ));
     for vote in &votes {
         thinking.push(format!(
@@ -1831,7 +1874,11 @@ fn judge_market(
     thinking.push(format!(
         "{} position: {} ({:.2} EUR held), target {:.2} EUR, factor {:.2}x",
         prefix,
-        if position.is_some() { "holding" } else { "flat" },
+        if position.is_some() {
+            "holding"
+        } else {
+            "flat"
+        },
         current_notional_eur,
         plan.target_eur,
         factor.multiplier
@@ -1953,9 +2000,7 @@ pub fn run_cycle(
         .iter()
         .map(|id| id.to_string())
         .collect();
-    let selected = catalogue
-        .select(&ids)
-        .map_err(|reason| anyhow!(reason))?;
+    let selected = catalogue.select(&ids).map_err(|reason| anyhow!(reason))?;
     let gross_costs = RuleCosts::default();
     let live_costs = RuleCosts {
         fee_bps: state.fee_bps,
@@ -2065,8 +2110,7 @@ pub fn load_state(path: Option<&Path>) -> Option<PaperAutoState> {
 /// Write the state atomically: unique sibling temp file, fsync, then rename, so a
 /// reader never sees a half-written bankroll and a crash never loses the old one.
 pub fn save_state(state: &PaperAutoState, path: &Path) -> Result<()> {
-    let body =
-        serde_json::to_string_pretty(state).context("the paper state does not serialise")?;
+    let body = serde_json::to_string_pretty(state).context("the paper state does not serialise")?;
     write_atomic_bytes(path, body.as_bytes())
 }
 
@@ -2096,8 +2140,7 @@ pub fn append_thought(entry: &ThoughtEntry, path: &Path) -> Result<()> {
             trim_thought_log(path)?;
         }
     }
-    let line =
-        serde_json::to_string(entry).context("the thinking entry does not serialise")?;
+    let line = serde_json::to_string(entry).context("the thinking entry does not serialise")?;
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -2398,13 +2441,12 @@ impl PaperAuto {
             ),
             format!("state          {}", self.config.state_file.display()),
             format!("thinking       {}", self.config.thinking_log.display()),
-            format!(
-                "archive        {} · writable",
-                health.root.display(),
-            ),
+            format!("archive        {} · writable", health.root.display(),),
         ];
         for market in &self.config.markets {
-            let stored = self.book.bar_count(&archive_symbol(market, &self.config.interval));
+            let stored = self
+                .book
+                .bar_count(&archive_symbol(market, &self.config.interval));
             lines.push(format!(
                 "roster         {market} · {} archived bar(s)",
                 stored.unwrap_or(0)
@@ -2413,9 +2455,15 @@ impl PaperAuto {
         lines.push(format!(
             "cycles         {cycles} completed · equity {:.2} EUR · {} trade(s) · max drawdown \
              {:.2}%",
-            state.as_ref().map(|state| state.equity_eur()).unwrap_or(0.0),
+            state
+                .as_ref()
+                .map(|state| state.equity_eur())
+                .unwrap_or(0.0),
             state.as_ref().map(|state| state.trades_count).unwrap_or(0),
-            state.as_ref().map(|state| state.max_drawdown_pct).unwrap_or(0.0),
+            state
+                .as_ref()
+                .map(|state| state.max_drawdown_pct)
+                .unwrap_or(0.0),
         ));
         if let Some(thought) = last {
             lines.push(format!(
@@ -2516,6 +2564,27 @@ mod tests {
         ]
     }
 
+    /// `closes` as bars stepping four hours apart from `start`, so a test can hand a rule
+    /// a history of any length and fold a matching signal history against it.
+    fn bars_from_closes(symbol: &str, closes: &[f64], start: DateTime<Utc>) -> Vec<Bar> {
+        closes
+            .iter()
+            .enumerate()
+            .map(|(index, close)| {
+                Bar::new(
+                    symbol,
+                    start + chrono::Duration::hours(index as i64 * 4),
+                    *close,
+                    *close * 1.01,
+                    *close * 0.99,
+                    *close,
+                    1_000.0,
+                    Some("EUR"),
+                )
+            })
+            .collect()
+    }
+
     /// A deterministic price path: a slow drift plus a bounded shock, so the rules see
     /// something to react to and every number in the assertions is reproducible.
     fn fixture_bars(
@@ -2597,20 +2666,41 @@ mod tests {
             vec!["BTC-EUR".to_string(), "ETH-EUR".to_string()],
             "markets are uppercased and deduplicated"
         );
-        assert!(parse_markets("BTC-EUR,,ETH-EUR").is_ok(), "an empty slot is skipped");
-        assert!(parse_markets("BTC-USD").is_err(), "a USD market is not the paper book");
-        assert!(parse_markets("   ").is_err(), "a roster that names nothing is refused");
+        assert!(
+            parse_markets("BTC-EUR,,ETH-EUR").is_ok(),
+            "an empty slot is skipped"
+        );
+        assert!(
+            parse_markets("BTC-USD").is_err(),
+            "a USD market is not the paper book"
+        );
+        assert!(
+            parse_markets("   ").is_err(),
+            "a roster that names nothing is refused"
+        );
         assert!(parse_markets("").is_err());
 
-        assert_eq!(check_interval(DEFAULT_INTERVAL).expect("the default cadence reads"), "4h");
+        assert_eq!(
+            check_interval(DEFAULT_INTERVAL).expect("the default cadence reads"),
+            "4h"
+        );
         for interval in CANDLE_INTERVALS {
-            assert!(check_interval(interval).is_ok(), "{interval} is a real cadence");
+            assert!(
+                check_interval(interval).is_ok(),
+                "{interval} is a real cadence"
+            );
         }
-        assert!(check_interval("3h").is_err(), "Bitvavo has no three-hour candle");
+        assert!(
+            check_interval("3h").is_err(),
+            "Bitvavo has no three-hour candle"
+        );
         assert!(check_interval("").is_err());
 
         assert!(check_capital(1_000.0).is_ok());
-        assert!(check_capital(0.0).is_err(), "a paper engine needs a bankroll");
+        assert!(
+            check_capital(0.0).is_err(),
+            "a paper engine needs a bankroll"
+        );
         assert!(check_capital(-1.0).is_err());
         assert!(check_capital(f64::NAN).is_err());
         assert!(check_capital(f64::INFINITY).is_err());
@@ -2624,12 +2714,19 @@ mod tests {
 
         assert!(check_poll_secs(MIN_POLL_SECS).is_ok());
         assert!(check_poll_secs(DEFAULT_POLL_SECS).is_ok());
-        assert!(check_poll_secs(MIN_POLL_SECS - 1).is_err(), "a faster poll hammers the venue");
+        assert!(
+            check_poll_secs(MIN_POLL_SECS - 1).is_err(),
+            "a faster poll hammers the venue"
+        );
         assert!(check_poll_secs(0).is_err());
 
         assert_eq!(archive_symbol("BTC-EUR", "4h"), "BTCEUR_4H");
         assert_eq!(archive_symbol("ETH-EUR", "15m"), "ETHEUR_15M");
-        assert_eq!(archive_symbol("BTC-EUR", "1d"), "BTCEUR", "a daily bar carries no suffix");
+        assert_eq!(
+            archive_symbol("BTC-EUR", "1d"),
+            "BTCEUR",
+            "a daily bar carries no suffix"
+        );
     }
 
     // -- the seed and the exploration ----------------------------------------
@@ -2640,7 +2737,10 @@ mod tests {
         let draws: Vec<f64> = (0..4_000).map(|_| rng.next_normal()).collect();
         assert!(draws.iter().all(|value| value.is_finite()));
         let mean: f64 = draws.iter().sum::<f64>() / draws.len() as f64;
-        assert!(mean.abs() < 0.2, "the draws are centred on zero, mean {mean}");
+        assert!(
+            mean.abs() < 0.2,
+            "the draws are centred on zero, mean {mean}"
+        );
         let variance: f64 = draws
             .iter()
             .map(|value| (value - mean) * (value - mean))
@@ -2660,7 +2760,10 @@ mod tests {
         let mut bounded = Rng::new(11);
         for _ in 0..512 {
             let unit = bounded.next_unit();
-            assert!(unit >= 0.0 && unit < 1.0, "the unit variate stays in [0, 1): {unit}");
+            assert!(
+                unit >= 0.0 && unit < 1.0,
+                "the unit variate stays in [0, 1): {unit}"
+            );
         }
         // The seed is read from the clock and urandom; all a test can say is that it
         // produces a generator that works.
@@ -2709,7 +2812,10 @@ mod tests {
 
         let mut empty: BTreeMap<String, f64> = BTreeMap::new();
         clamp_and_renormalise(&mut empty);
-        assert!(empty.is_empty(), "an empty sleeve is left alone, not divided by zero");
+        assert!(
+            empty.is_empty(),
+            "an empty sleeve is left alone, not divided by zero"
+        );
     }
 
     // -- online hedge weight evolution ----------------------------------------
@@ -2728,31 +2834,32 @@ mod tests {
         }
 
         let cost = flip_cost_bps(DEFAULT_FEE_BPS, DEFAULT_SLIPPAGE_BPS, FALLBACK_SPREAD_BPS);
-        assert!((cost - 19.0).abs() < 1e-12, "a leg costs 15 + 3 + half of 2 bps");
+        assert!(
+            (cost - 19.0).abs() < 1e-12,
+            "a leg costs 15 + 3 + half of 2 bps"
+        );
 
-        // Put every rule virtually long over the bar that just closed, then let one read
-        // a rising bar and another read a falling one.
-        for evolution in state.strategy_weights.values_mut() {
-            evolution.shadow_in_position.insert("BTC-EUR".to_string(), true);
-        }
+        // Both rules entered on an earlier bar and hold over the one that just closed, so
+        // each earns or loses the real bar return with no flip friction between them.
         let rising = two_bars("BTCEUR_4H", 100.0, 102.0, at);
         let falling = two_bars("BTCEUR_4H", 100.0, 98.0, at);
+        let history = [Signal::Enter, Signal::Hold];
 
-        let winner = evolve_shadow(
+        let winner = evolve_shadow_with_signals(
             &mut state,
             DEFAULT_PAPER_STRATEGIES[0],
             "BTC-EUR",
             &rising,
-            Signal::Hold,
+            &history,
             cost,
         )
         .expect("a new bar evolves");
-        let loser = evolve_shadow(
+        let loser = evolve_shadow_with_signals(
             &mut state,
             DEFAULT_PAPER_STRATEGIES[1],
             "BTC-EUR",
             &falling,
-            Signal::Hold,
+            &history,
             cost,
         )
         .expect("a new bar evolves");
@@ -2772,8 +2879,14 @@ mod tests {
 
         let won = state.strategy_weights[DEFAULT_PAPER_STRATEGIES[0]].weight;
         let lost = state.strategy_weights[DEFAULT_PAPER_STRATEGIES[1]].weight;
-        assert!(won > even, "the rule that earned went up: {won} against {even}");
-        assert!(lost < even, "the rule that lost went down: {lost} against {even}");
+        assert!(
+            won > even,
+            "the rule that earned went up: {won} against {even}"
+        );
+        assert!(
+            lost < even,
+            "the rule that lost went down: {lost} against {even}"
+        );
         assert!(
             (won - even * (HEDGE_ETA * MAX_RISK_ADJUSTED).exp()).abs() < 1e-12,
             "the update is the multiplicative one: {won}"
@@ -2787,19 +2900,14 @@ mod tests {
 
         // A stance flip pays the leg's friction, and earns nothing over the bar that
         // formed it: the rule was not long while that bar traded.
-        let mut flipping = PaperAutoState::fresh(
-            1_000.0,
-            DEFAULT_FEE_BPS,
-            DEFAULT_SLIPPAGE_BPS,
-            0.0,
-            at,
-        );
-        let opening = evolve_shadow(
+        let mut flipping =
+            PaperAutoState::fresh(1_000.0, DEFAULT_FEE_BPS, DEFAULT_SLIPPAGE_BPS, 0.0, at);
+        let opening = evolve_shadow_with_signals(
             &mut flipping,
             DEFAULT_PAPER_STRATEGIES[0],
             "BTC-EUR",
             &rising,
-            Signal::Enter,
+            &[Signal::Enter],
             cost,
         )
         .expect("the first stance is a flip");
@@ -2810,12 +2918,12 @@ mod tests {
             opening.shadow_return_bps
         );
 
-        let exiting = evolve_shadow(
+        let exiting = evolve_shadow_with_signals(
             &mut flipping,
             DEFAULT_PAPER_STRATEGIES[0],
             "BTC-EUR",
             &two_bars("BTCEUR_4H", 102.0, 100.0, at + chrono::Duration::hours(4)),
-            Signal::Exit,
+            &[Signal::Enter, Signal::Exit],
             cost,
         )
         .expect("the newer candle evolves");
@@ -2835,27 +2943,38 @@ mod tests {
         let cost = flip_cost_bps(DEFAULT_FEE_BPS, DEFAULT_SLIPPAGE_BPS, FALLBACK_SPREAD_BPS);
         let id = DEFAULT_PAPER_STRATEGIES[0];
         let bars = two_bars("BTCEUR_4H", 100.0, 102.0, at);
+        let entered = [Signal::Enter];
 
-        assert!(evolve_shadow(&mut state, id, "BTC-EUR", &bars, Signal::Enter, cost).is_some());
+        let first = evolve_shadow_with_signals(&mut state, id, "BTC-EUR", &bars, &entered, cost);
+        assert!(first.is_some(), "the newest candle is read once");
         let after_first = state.strategy_weights[id].clone();
 
         // A four-hour candle is read every fifteen minutes: nine more polls of the very
         // same bar must change nothing at all.
         for _ in 0..9 {
-            let again = evolve_shadow(&mut state, id, "BTC-EUR", &bars, Signal::Enter, cost);
+            let again =
+                evolve_shadow_with_signals(&mut state, id, "BTC-EUR", &bars, &entered, cost);
             assert!(again.is_none(), "the same candle is not read twice");
         }
-        assert_eq!(state.strategy_weights[id], after_first, "the book is untouched");
+        assert_eq!(
+            state.strategy_weights[id], after_first,
+            "the book is untouched"
+        );
         assert_eq!(after_first.updates, 1);
         assert_eq!(
             after_first.shadow_last_bar_ts["BTC-EUR"],
             bars.last().expect("the fixture has a bar").timestamp
         );
-        assert!(after_first.shadow_in_position["BTC-EUR"], "the rule went long");
+        assert!(
+            after_first.shadow_in_position["BTC-EUR"],
+            "the rule went long"
+        );
 
-        // The next candle is a new bar and is read.
+        // The next candle is a new bar and is read: the rule entered on the candle before
+        // it and is holding over this one.
         let later = two_bars("BTCEUR_4H", 102.0, 104.0, at + chrono::Duration::hours(4));
-        let second = evolve_shadow(&mut state, id, "BTC-EUR", &later, Signal::Hold, cost)
+        let holding = [Signal::Enter, Signal::Hold];
+        let second = evolve_shadow_with_signals(&mut state, id, "BTC-EUR", &later, &holding, cost)
             .expect("the newer candle evolves");
         assert!(second.was_long, "the first candle put the rule long");
         assert!(!second.flipped);
@@ -2890,13 +3009,17 @@ mod tests {
                     1 => Signal::Hold,
                     _ => Signal::Exit,
                 };
-                evolve_shadow(&mut state, id, "BTC-EUR", &bars, signal, cost);
+                evolve_shadow_with_signals(&mut state, id, "BTC-EUR", &bars, &[signal], cost);
             }
 
             let mut projected = shares(&state);
             clamp_and_renormalise(&mut projected);
             for (id, weight) in &projected {
-                state.strategy_weights.get_mut(id).expect("the roster").weight = *weight;
+                state
+                    .strategy_weights
+                    .get_mut(id)
+                    .expect("the roster")
+                    .weight = *weight;
             }
             assert_sleeve_is_a_simplex_inside_the_band(&projected);
         }
@@ -2906,6 +3029,220 @@ mod tests {
             assert!(evolution.ewma_vol >= 0.0);
             assert!(evolution.shadow_cum_return.is_finite());
         }
+    }
+
+    // -- the shadow stance and the folded conviction --------------------------
+
+    #[test]
+    fn rule_in_position_folds_enter_hold_exit_like_backtest() {
+        assert!(!rule_in_position(&[]), "no history is no stance");
+        assert!(rule_in_position(&[Signal::Enter]));
+        assert!(!rule_in_position(&[Signal::Exit]));
+        assert!(
+            !rule_in_position(&[Signal::Hold]),
+            "a bare hold says nothing"
+        );
+        assert!(rule_in_position(&[
+            Signal::Enter,
+            Signal::Hold,
+            Signal::Hold
+        ]));
+        assert!(!rule_in_position(&[
+            Signal::Enter,
+            Signal::Hold,
+            Signal::Exit
+        ]));
+        assert!(!rule_in_position(&[Signal::Exit, Signal::Hold]));
+        assert!(rule_in_position(&[
+            Signal::Exit,
+            Signal::Enter,
+            Signal::Hold
+        ]));
+    }
+
+    #[test]
+    fn cold_start_hold_after_prior_enter_tracks_long_and_scores_bar_return() {
+        let at = now();
+        let mut state =
+            PaperAutoState::fresh(1_000.0, DEFAULT_FEE_BPS, DEFAULT_SLIPPAGE_BPS, 0.0, at);
+        let even = 1.0 / DEFAULT_PAPER_STRATEGIES.len() as f64;
+        let cost = flip_cost_bps(DEFAULT_FEE_BPS, DEFAULT_SLIPPAGE_BPS, FALLBACK_SPREAD_BPS);
+        let id = DEFAULT_PAPER_STRATEGIES[5];
+
+        // The shape read wrong live: the rule entered an earlier bar of the same archive and
+        // is only holding over the bar that just closed, on a market the shadow book has
+        // never seen before.
+        let bars = bars_from_closes("ETHEUR_4H", &[100.0, 99.0, 96.0], at);
+        let signals = [Signal::Enter, Signal::Hold, Signal::Hold];
+        let reading = evolve_shadow_with_signals(&mut state, id, "ETH-EUR", &bars, &signals, cost)
+            .expect("the first closed bar evolves");
+        let earned = (96.0 - 99.0) / 99.0 * 10_000.0;
+
+        assert!(
+            reading.was_long,
+            "the rule was long before the book saw this market"
+        );
+        assert!(reading.now_long, "holding after an enter is still long");
+        assert!(
+            !reading.flipped,
+            "a stance the rule never left is not a flip"
+        );
+        assert!(
+            (reading.shadow_return_bps - earned).abs() < 1e-9,
+            "the closed bar's real return is scored, not a flat zero: {}",
+            reading.shadow_return_bps
+        );
+        assert!(
+            earned < 0.0,
+            "the drop the rule held through is its loss: {earned}"
+        );
+        assert!(
+            state.strategy_weights[id].shadow_in_position["ETH-EUR"],
+            "the book records the rule long, which is what the sleeve reads"
+        );
+        let weight = state.strategy_weights[id].weight;
+        assert!(
+            weight < even,
+            "the rule that lost the bar lost share: {weight}"
+        );
+        assert_eq!(state.strategy_weights[id].updates, 1);
+    }
+
+    #[test]
+    fn hold_after_exit_stays_flat_and_adds_zero_conviction() {
+        let at = now();
+        let mut state =
+            PaperAutoState::fresh(1_000.0, DEFAULT_FEE_BPS, DEFAULT_SLIPPAGE_BPS, 0.0, at);
+        let cost = flip_cost_bps(DEFAULT_FEE_BPS, DEFAULT_SLIPPAGE_BPS, FALLBACK_SPREAD_BPS);
+        let id = DEFAULT_PAPER_STRATEGIES[5];
+
+        let bars = two_bars("ETHEUR_4H", 100.0, 97.0, at);
+        let signals = [Signal::Exit, Signal::Hold];
+        let reading = evolve_shadow_with_signals(&mut state, id, "ETH-EUR", &bars, &signals, cost)
+            .expect("the closed bar evolves");
+
+        assert!(!reading.was_long, "the fold of a prior exit is flat");
+        assert!(!reading.now_long, "and a hold after it stays flat");
+        assert!(!reading.flipped);
+        assert_eq!(
+            reading.shadow_return_bps, 0.0,
+            "a flat rule earns nothing over the bar"
+        );
+        assert!(
+            !rule_in_position(&signals),
+            "so the rule adds no long conviction to the sleeve"
+        );
+        assert!(
+            !state.strategy_weights[id].shadow_in_position["ETH-EUR"],
+            "and the book records it flat"
+        );
+        assert_eq!(state.strategy_weights[id].updates, 1);
+    }
+
+    #[test]
+    fn existing_stuck_false_state_self_heals_to_true_on_next_bar_when_rule_holds_long() {
+        let at = now();
+        let mut state =
+            PaperAutoState::fresh(1_000.0, DEFAULT_FEE_BPS, DEFAULT_SLIPPAGE_BPS, 0.0, at);
+        let cost = flip_cost_bps(DEFAULT_FEE_BPS, DEFAULT_SLIPPAGE_BPS, FALLBACK_SPREAD_BPS);
+        let id = DEFAULT_PAPER_STRATEGIES[5];
+
+        // A book written while the newest stance alone was read: it had seen this market and
+        // recorded a rule that was holding long as flat.
+        let evolution = state.strategy_weights.get_mut(id).expect("the roster");
+        evolution
+            .shadow_in_position
+            .insert("ETH-EUR".to_string(), false);
+        evolution
+            .shadow_last_bar_ts
+            .insert("ETH-EUR".to_string(), at);
+
+        let bars = two_bars("ETHEUR_4H", 99.0, 96.0, at);
+        let signals = [Signal::Enter, Signal::Hold];
+        let reading = evolve_shadow_with_signals(&mut state, id, "ETH-EUR", &bars, &signals, cost)
+            .expect("the newer candle evolves");
+        assert!(
+            reading.now_long,
+            "the fold of the history says the rule is long"
+        );
+        assert!(
+            !reading.was_long,
+            "the stuck false is what the book believed"
+        );
+        assert!(
+            reading.flipped,
+            "so the healing bar pays the leg it never paid before"
+        );
+        assert!(
+            (reading.shadow_return_bps - (-cost)).abs() < 1e-9,
+            "a rule the book believed flat earns 0 over the bar and pays one leg of entry friction: {}",
+            reading.shadow_return_bps
+        );
+        assert!(
+            state.strategy_weights[id].shadow_in_position["ETH-EUR"],
+            "the book heals to long on the next closed bar"
+        );
+    }
+
+    #[test]
+    fn the_sleeve_counts_only_the_rules_whose_folded_stance_is_long() {
+        let at = now();
+        let bars = fixture_bars(
+            "BTCEUR_4H",
+            600,
+            at - chrono::Duration::hours(2400),
+            chrono::Duration::hours(4),
+            7,
+        );
+        let evidence = vec![MarketEvidence::new("BTC-EUR", "BTCEUR_4H", bars.clone())];
+        let mut state = PaperAutoState::fresh(
+            1_000.0,
+            DEFAULT_FEE_BPS,
+            DEFAULT_SLIPPAGE_BPS,
+            DEFAULT_EXPLORATION_TEMP,
+            at,
+        );
+        let report = run_cycle(&mut state, &evidence, 1, at, 11).expect("the cycle runs");
+        let market = &report.thought.markets[0];
+        let votes = &market.votes;
+
+        let ids: Vec<String> = DEFAULT_PAPER_STRATEGIES
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
+        let catalogue = Registry::builtin();
+        let selected = catalogue.select(&ids).expect("the roster selects");
+        for vote in votes {
+            let rule = selected
+                .iter()
+                .find(|candidate| candidate.id() == vote.strategy.as_str())
+                .expect("the roster voted");
+            assert_eq!(
+                vote.shadow_in_position,
+                rule_in_position(&rule.signals(&bars)),
+                "{}'s folded stance is what the sleeve reads",
+                vote.strategy
+            );
+        }
+
+        let counted: f64 = votes
+            .iter()
+            .filter(|vote| vote.shadow_in_position)
+            .map(|vote| vote.effective_weight * vote.target_fraction)
+            .sum();
+        assert!(
+            (market.long_weight - counted).abs() < 1e-12,
+            "conviction is the folded stance and nothing else"
+        );
+        let wanting_in = votes.iter().filter(|vote| vote.shadow_in_position).count();
+        assert!(
+            report
+                .thought
+                .thinking
+                .iter()
+                .any(|line| line.contains(&format!("{wanting_in} of the 6 rules want in"))),
+            "the narrative counts the same rules the conviction counts"
+        );
     }
 
     // -- the factor adjustment and the fee hurdle -----------------------------
@@ -2944,12 +3281,21 @@ mod tests {
         );
 
         let crowded = factor_adjustment(EventRisk::Low, Some(50.0), CROWDED_FUNDING_BPS + 0.1, 0.0);
-        assert!((crowded.multiplier - 0.80).abs() < 1e-12, "crowded longs trim the size");
+        assert!(
+            (crowded.multiplier - 0.80).abs() < 1e-12,
+            "crowded longs trim the size"
+        );
         let at_hurdle = factor_adjustment(EventRisk::Low, Some(50.0), CROWDED_FUNDING_BPS, 0.0);
-        assert_eq!(at_hurdle.multiplier, 1.0, "funding exactly at the hurdle does not trim");
+        assert_eq!(
+            at_hurdle.multiplier, 1.0,
+            "funding exactly at the hurdle does not trim"
+        );
 
         let bearish = factor_adjustment(EventRisk::Low, Some(50.0), 0.0, BEARISH_NEWS_SCORE);
-        assert!((bearish.multiplier - 0.80).abs() < 1e-12, "bearish headlines trim the size");
+        assert!(
+            (bearish.multiplier - 0.80).abs() < 1e-12,
+            "bearish headlines trim the size"
+        );
 
         let everything = factor_adjustment(EventRisk::High, Some(95.0), 20.0, -0.9);
         assert!(
@@ -2992,7 +3338,10 @@ mod tests {
         assert!((share - 0.50).abs() < 1e-12);
 
         let standing = plan_exposure(0.80, 1.0, "clear", 1_000.0, 2, 0.0);
-        assert!((standing.target_eur - 400.0).abs() < 1e-9, "half the book at 0.8 conviction");
+        assert!(
+            (standing.target_eur - 400.0).abs() < 1e-9,
+            "half the book at 0.8 conviction"
+        );
         assert!((standing.gross_target_eur - standing.target_eur).abs() < 1e-12);
 
         let halved = plan_exposure(0.80, 0.50, "clear", 1_000.0, 2, 0.0);
@@ -3002,11 +3351,17 @@ mod tests {
         );
 
         let timid = plan_exposure(0.10, 1.0, "clear", 1_000.0, 2, 200.0);
-        assert_eq!(timid.target_eur, 0.0, "too little conviction means standing aside");
+        assert_eq!(
+            timid.target_eur, 0.0,
+            "too little conviction means standing aside"
+        );
         assert!(timid.reason.contains("stands aside"));
 
         let blocked_flat = plan_exposure(0.80, 1.0, "blocked", 1_000.0, 2, 0.0);
-        assert_eq!(blocked_flat.target_eur, 0.0, "a blocked hurdle buys nothing");
+        assert_eq!(
+            blocked_flat.target_eur, 0.0,
+            "a blocked hurdle buys nothing"
+        );
         assert!(
             blocked_flat.gross_target_eur > 0.0,
             "but the sleeve still wanted the size"
@@ -3024,17 +3379,19 @@ mod tests {
     #[test]
     fn a_paper_buy_pays_the_offer_plus_slippage_plus_fee_and_never_overspends() {
         let at = now();
-        let mut state = PaperAutoState::fresh(
-            1_000.0,
-            DEFAULT_FEE_BPS,
-            DEFAULT_SLIPPAGE_BPS,
-            0.0,
-            at,
-        );
+        let mut state =
+            PaperAutoState::fresh(1_000.0, DEFAULT_FEE_BPS, DEFAULT_SLIPPAGE_BPS, 0.0, at);
         let book = flat_book();
 
-        let bought = apply_trade(&mut state, "BTC-EUR", book, 500.0, at, "the sleeve wants in")
-            .expect("a 500 EUR target clears the band on a 1000 EUR book");
+        let bought = apply_trade(
+            &mut state,
+            "BTC-EUR",
+            book,
+            500.0,
+            at,
+            "the sleeve wants in",
+        )
+        .expect("a 500 EUR target clears the band on a 1000 EUR book");
         assert_eq!(bought.side, "buy");
         assert_eq!(bought.market, "BTC-EUR");
         assert!((bought.mid_price - 100.0).abs() < 1e-12);
@@ -3058,10 +3415,12 @@ mod tests {
         );
         assert_eq!(bought.realised_pnl_eur, 0.0, "a buy realises nothing");
 
-        assert!(state.cash_eur > 0.0, "cash never goes negative: {}", state.cash_eur);
         assert!(
-            (state.cash_eur - (1_000.0 - bought.notional_eur - bought.fee_eur)).abs() < 1e-9
+            state.cash_eur > 0.0,
+            "cash never goes negative: {}",
+            state.cash_eur
         );
+        assert!((state.cash_eur - (1_000.0 - bought.notional_eur - bought.fee_eur)).abs() < 1e-9);
         assert!((state.total_fees_eur - bought.fee_eur).abs() < 1e-12);
         assert!((state.total_slippage_eur - bought.slippage_eur).abs() < 1e-12);
         assert_eq!(state.total_realised_pnl_eur, 0.0);
@@ -3069,7 +3428,10 @@ mod tests {
         assert_eq!(state.recent_trades.len(), 1);
         assert_eq!(state.recent_trades[0].reason, "the sleeve wants in");
 
-        let held = state.positions.get("BTC-EUR").expect("the position is recorded");
+        let held = state
+            .positions
+            .get("BTC-EUR")
+            .expect("the position is recorded");
         assert!((held.quantity - bought.quantity).abs() < 1e-12);
         assert!(
             (held.avg_entry_eur - bought.fill_price).abs() < 1e-12,
@@ -3083,16 +3445,10 @@ mod tests {
     #[test]
     fn a_paper_sell_pays_the_bid_minus_slippage_minus_fee_and_records_the_realised_pnl() {
         let at = now();
-        let mut state = PaperAutoState::fresh(
-            1_000.0,
-            DEFAULT_FEE_BPS,
-            DEFAULT_SLIPPAGE_BPS,
-            0.0,
-            at,
-        );
+        let mut state =
+            PaperAutoState::fresh(1_000.0, DEFAULT_FEE_BPS, DEFAULT_SLIPPAGE_BPS, 0.0, at);
         let book = flat_book();
-        let bought =
-            apply_trade(&mut state, "BTC-EUR", book, 500.0, at, "in").expect("bought");
+        let bought = apply_trade(&mut state, "BTC-EUR", book, 500.0, at, "in").expect("bought");
         let entry = state.positions["BTC-EUR"].avg_entry_eur;
         let cash_after_buy = state.cash_eur;
 
@@ -3111,10 +3467,11 @@ mod tests {
             "the sell fills at the bid pushed further against it: {}",
             sold.fill_price
         );
-        assert!((sold.quantity - bought.quantity).abs() < 1e-12, "the whole position went");
         assert!(
-            (sold.slippage_eur - sold.quantity * (100.0 - sold.fill_price)).abs() < 1e-12
+            (sold.quantity - bought.quantity).abs() < 1e-12,
+            "the whole position went"
         );
+        assert!((sold.slippage_eur - sold.quantity * (100.0 - sold.fill_price)).abs() < 1e-12);
 
         let fee = sold.quantity * sold.fill_price * (DEFAULT_FEE_BPS / 10_000.0);
         assert!((sold.fee_eur - fee).abs() < 1e-12);
@@ -3125,7 +3482,11 @@ mod tests {
             sold.realised_pnl_eur
         );
         // Exact accounting identity: equity - initial == realised + unrealised - total_fees.
-        let unrealised: f64 = state.positions.values().map(|pos| pos.unrealised_pnl_eur).sum();
+        let unrealised: f64 = state
+            .positions
+            .values()
+            .map(|pos| pos.unrealised_pnl_eur)
+            .sum();
         assert!(
             ((state.equity_eur() - state.initial_capital_eur)
                 - (state.total_realised_pnl_eur + unrealised - state.total_fees_eur))
@@ -3141,33 +3502,32 @@ mod tests {
         assert!(
             (state.cash_eur - (cash_after_buy + sold.notional_eur - sold.fee_eur)).abs() < 1e-9
         );
-        assert!(
-            (state.total_realised_pnl_eur - realised).abs() < 1e-12
-        );
+        assert!((state.total_realised_pnl_eur - realised).abs() < 1e-12);
         assert!(
             (state.total_fees_eur - bought.fee_eur - fee).abs() < 1e-12,
             "both legs are charged"
         );
         assert_eq!(state.trades_count, 2);
         assert_eq!(state.recent_trades.len(), 2);
-        assert!(state.positions.is_empty(), "a full exit leaves no paper dust");
+        assert!(
+            state.positions.is_empty(),
+            "a full exit leaves no paper dust"
+        );
     }
 
     #[test]
     fn the_no_trade_band_suppresses_a_tiny_weight_wiggle() {
         let at = now();
-        let mut state = PaperAutoState::fresh(
-            1_000.0,
-            DEFAULT_FEE_BPS,
-            DEFAULT_SLIPPAGE_BPS,
-            0.0,
-            at,
-        );
+        let mut state =
+            PaperAutoState::fresh(1_000.0, DEFAULT_FEE_BPS, DEFAULT_SLIPPAGE_BPS, 0.0, at);
         let book = flat_book();
         apply_trade(&mut state, "BTC-EUR", book, 500.0, at, "in").expect("bought");
         let held = state.notional_eur("BTC-EUR");
         let band = NO_TRADE_BAND * state.equity_eur();
-        assert!((band - 50.0).abs() < 1.0, "the band is 5% of equity: {band}");
+        assert!(
+            (band - 50.0).abs() < 1.0,
+            "the band is 5% of equity: {band}"
+        );
 
         let wiggle = apply_trade(
             &mut state,
@@ -3204,7 +3564,10 @@ mod tests {
         let book = flat_book();
         let mut dust = PaperAutoState::fresh(3.0, DEFAULT_FEE_BPS, DEFAULT_SLIPPAGE_BPS, 0.0, at);
         let refused = apply_trade(&mut dust, "BTC-EUR", book, 500.0, at, "over-reach");
-        assert!(refused.is_none(), "a 3 EUR bankroll cannot clear the 5 EUR floor");
+        assert!(
+            refused.is_none(),
+            "a 3 EUR bankroll cannot clear the 5 EUR floor"
+        );
         assert!(dust.cash_eur > 0.0);
         assert_eq!(dust.trades_count, 0);
         assert!(dust.positions.is_empty());
@@ -3217,7 +3580,10 @@ mod tests {
             "cash is never overspent, even on a greedy target: {}",
             small.cash_eur
         );
-        assert!(small.total_fees_eur > 0.0, "the fee was charged on the capped fill");
+        assert!(
+            small.total_fees_eur > 0.0,
+            "the fee was charged on the capped fill"
+        );
         assert!(
             (small.cash_eur + bought.notional_eur + bought.fee_eur - 10.0).abs() < 1e-9,
             "the bankroll is spent exactly once"
@@ -3235,15 +3601,9 @@ mod tests {
         assert_eq!(book.mid, 123.45);
         assert_eq!(book.spread_bps, FALLBACK_SPREAD_BPS);
         assert!(book.stale, "a missing context is a stale book");
-        assert!(
-            (book.ask - 123.45 * (1.0 + FALLBACK_SPREAD_BPS / 20_000.0)).abs() < 1e-9
-        );
-        assert!(
-            (book.bid - 123.45 * (1.0 - FALLBACK_SPREAD_BPS / 20_000.0)).abs() < 1e-9
-        );
-        assert!(
-            (book.round_trip_bps(DEFAULT_FEE_BPS, DEFAULT_SLIPPAGE_BPS) - 38.0).abs() < 1e-12
-        );
+        assert!((book.ask - 123.45 * (1.0 + FALLBACK_SPREAD_BPS / 20_000.0)).abs() < 1e-9);
+        assert!((book.bid - 123.45 * (1.0 - FALLBACK_SPREAD_BPS / 20_000.0)).abs() < 1e-9);
+        assert!((book.round_trip_bps(DEFAULT_FEE_BPS, DEFAULT_SLIPPAGE_BPS) - 38.0).abs() < 1e-12);
         assert!((book.buy_fill(3.0) - book.ask * 1.0003).abs() < 1e-12);
         assert!((book.sell_fill(3.0) - book.bid * 0.9997).abs() < 1e-12);
     }
@@ -3271,7 +3631,10 @@ mod tests {
             .find(|trigger| trigger.kind == "entry")
             .expect("the breakout level is watched");
         assert_eq!(entry.name, "BTC-EUR breakout level");
-        assert!((entry.current_value - last).abs() < 1e-9, "the close is what is measured");
+        assert!(
+            (entry.current_value - last).abs() < 1e-9,
+            "the close is what is measured"
+        );
         assert!(entry.threshold_value > 0.0);
         assert!(
             (entry.distance_pct - (entry.threshold_value - last) / last * 100.0).abs() < 1e-9,
@@ -3317,9 +3680,16 @@ mod tests {
             .iter()
             .find(|trigger| trigger.kind == "exit")
             .expect("holding a position quotes the Chandelier stop");
-        assert!(!stop.met, "a peak at the close leaves the stop below the price");
+        assert!(
+            !stop.met,
+            "a peak at the close leaves the stop below the price"
+        );
         assert!(stop.threshold_value < last);
-        assert!(stop.distance_pct < 0.0, "the stop is {:.2}% below the close", stop.distance_pct);
+        assert!(
+            stop.distance_pct < 0.0,
+            "the stop is {:.2}% below the close",
+            stop.distance_pct
+        );
 
         let deep = PaperPosition {
             market: "BTC-EUR".to_string(),
@@ -3377,9 +3747,16 @@ mod tests {
         );
         let first = run_cycle(&mut state, &evidence, 1, at, 11).expect("the cycle runs");
         assert_eq!(first.cycle, 1);
-        assert!(first.thought.paper_only, "the engine has no order path to lie about");
+        assert!(
+            first.thought.paper_only,
+            "the engine has no order path to lie about"
+        );
         assert!(first.equity_eur.is_finite() && first.equity_eur > 0.0);
-        assert!(state.cash_eur >= 0.0, "paper cash never goes negative: {}", state.cash_eur);
+        assert!(
+            state.cash_eur >= 0.0,
+            "paper cash never goes negative: {}",
+            state.cash_eur
+        );
         assert_eq!(state.cycles, 1);
         assert!(state.last_thought.is_some());
 
@@ -3388,7 +3765,10 @@ mod tests {
         assert_eq!(market.bars, 600);
         assert_eq!(market.symbol, "BTCEUR_4H");
         assert_eq!(market.votes.len(), DEFAULT_PAPER_STRATEGIES.len());
-        assert_eq!(market.effective_weights.len(), DEFAULT_PAPER_STRATEGIES.len());
+        assert_eq!(
+            market.effective_weights.len(),
+            DEFAULT_PAPER_STRATEGIES.len()
+        );
         assert_sleeve_is_a_simplex_inside_the_band(&market.effective_weights);
         assert_sleeve_is_a_simplex_inside_the_band(&shares(&state));
         assert!(!market.triggers.is_empty());
@@ -3411,9 +3791,15 @@ mod tests {
 
         // No live context, so the book is stale and the last archived close stands in.
         assert!(!market.book_answered);
-        assert!(market.notes.iter().any(|note| note.contains("book did not answer")));
+        assert!(market
+            .notes
+            .iter()
+            .any(|note| note.contains("book did not answer")));
         assert!((market.mid_price - market.last_close.expect("a close")).abs() < 1e-9);
-        assert_eq!(market.event_risk, "low", "no context means the risk reads low");
+        assert_eq!(
+            market.event_risk, "low",
+            "no context means the risk reads low"
+        );
         assert!(market.factor_size_mult > 0.0);
 
         assert!(
@@ -3455,7 +3841,10 @@ mod tests {
         assert_eq!(reloaded.cycles, 1);
         assert!(reloaded.paper_only);
         assert_eq!(reloaded.cash_eur, state.cash_eur);
-        assert_eq!(reloaded.strategy_weights.len(), state.strategy_weights.len());
+        assert_eq!(
+            reloaded.strategy_weights.len(),
+            state.strategy_weights.len()
+        );
         for (id, got) in &reloaded.strategy_weights {
             let want = &state.strategy_weights[id];
             assert!((got.weight - want.weight).abs() < 1e-12);
@@ -3468,7 +3857,11 @@ mod tests {
             }
         }
         assert_eq!(
-            reloaded.last_thought.as_ref().expect("the last thought").cycle,
+            reloaded
+                .last_thought
+                .as_ref()
+                .expect("the last thought")
+                .cycle,
             1
         );
         assert!(load_state(Some(&temp.path().join("absent.json"))).is_none());
@@ -3479,9 +3872,14 @@ mod tests {
         for bar in &mut later[0].bars {
             bar.timestamp += chrono::Duration::hours(4);
         }
-        let second =
-            run_cycle(&mut reloaded, &later, 2, at + chrono::Duration::hours(4), 11)
-                .expect("the second cycle runs");
+        let second = run_cycle(
+            &mut reloaded,
+            &later,
+            2,
+            at + chrono::Duration::hours(4),
+            11,
+        )
+        .expect("the second cycle runs");
         assert_eq!(second.cycle, 2);
         append_thought(&second.thought, &log_path).expect("the second thinking appends");
 
@@ -3499,10 +3897,16 @@ mod tests {
             "the page is bounded"
         );
         assert!(read_recent_thoughts(None, THOUGHT_PAGE).is_empty());
-        assert!(read_recent_thoughts(Some(&temp.path().join("absent.jsonl")), THOUGHT_PAGE).is_empty());
+        assert!(
+            read_recent_thoughts(Some(&temp.path().join("absent.jsonl")), THOUGHT_PAGE).is_empty()
+        );
 
         let raw = std::fs::read_to_string(&log_path).expect("the log reads");
-        assert_eq!(raw.lines().count(), 2, "one line per cycle, none of them blank");
+        assert_eq!(
+            raw.lines().count(),
+            2,
+            "one line per cycle, none of them blank"
+        );
         assert!(raw.starts_with('{'), "the log opens with a json object");
         assert!(
             raw.trim_end().ends_with('}'),
@@ -3523,10 +3927,16 @@ mod tests {
         let temp = tempfile::tempdir().expect("a temporary directory");
         let path = temp.path().join("paper-auto-state.json");
         std::fs::write(&path, "{ not json").expect("the junk writes");
-        assert!(load_state(Some(&path)).is_none(), "a corrupt state reads as nothing");
+        assert!(
+            load_state(Some(&path)).is_none(),
+            "a corrupt state reads as nothing"
+        );
 
         std::fs::write(&path, "{\"version\": 99}").expect("a foreign version writes");
-        assert!(load_state(Some(&path)).is_none(), "an older or newer state is refused");
+        assert!(
+            load_state(Some(&path)).is_none(),
+            "an older or newer state is refused"
+        );
 
         let mut state =
             PaperAutoState::fresh(1_000.0, DEFAULT_FEE_BPS, DEFAULT_SLIPPAGE_BPS, 0.0, now());
@@ -3725,8 +4135,14 @@ mod tests {
         let empty_ev = vec![MarketEvidence::new("BTC-EUR", "BTC4H", Vec::new())];
         let report = run_cycle(&mut state, &empty_ev, 1, at, 42).expect("cycle succeeds degraded");
         assert!(report.trades.is_empty(), "must not liquidate on empty bars");
-        assert!(state.positions.contains_key("BTC-EUR"), "position preserved");
-        assert_eq!(state.total_realised_pnl_eur, 0.0, "no fabricated -100% loss");
+        assert!(
+            state.positions.contains_key("BTC-EUR"),
+            "position preserved"
+        );
+        assert_eq!(
+            state.total_realised_pnl_eur, 0.0,
+            "no fabricated -100% loss"
+        );
         assert_eq!(report.thought.markets[0].action, "hold");
     }
 
@@ -3756,7 +4172,10 @@ mod tests {
         ctx.venue.bid = Some(-10.0);
         ctx.venue.ask = Some(0.0);
         let q = quote(Some(&ctx), 100.0);
-        assert!(q.is_valid(), "extreme spread clamped to keep positive bid/ask");
+        assert!(
+            q.is_valid(),
+            "extreme spread clamped to keep positive bid/ask"
+        );
         assert!(q.bid > 0.0 && q.ask > q.bid);
         assert!((q.spread_bps - MAX_SPREAD_BPS).abs() < 1e-9);
 
@@ -3773,7 +4192,13 @@ mod tests {
     #[test]
     fn blocked_fee_gate_and_extreme_fear_contrarian_gate_are_enforced() {
         let at = now();
-        let bars = fixture_bars("BTC4H", 120, at - chrono::Duration::hours(480), chrono::Duration::hours(4), 17);
+        let bars = fixture_bars(
+            "BTC4H",
+            120,
+            at - chrono::Duration::hours(480),
+            chrono::Duration::hours(4),
+            17,
+        );
         let mut state = PaperAutoState::fresh(1_000.0, 500.0, 200.0, 0.0, at);
         state.positions.insert(
             "BTC-EUR".to_string(),
@@ -3852,4 +4277,3 @@ mod tests {
         );
     }
 }
-
