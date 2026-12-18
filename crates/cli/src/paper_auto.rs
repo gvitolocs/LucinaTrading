@@ -87,6 +87,10 @@ pub const STATE_VERSION: u32 = 1;
 pub const MAX_RECENT_TRADES: usize = 100;
 /// Thinking lines the desk answers at once.
 pub const THOUGHT_PAGE: usize = 20;
+/// Live headlines the engine folds into each market's thought, highest relevance first.
+pub const MAX_THOUGHT_HEADLINES: usize = 3;
+/// The most characters a headline title keeps in the thinking record, cut on a char boundary.
+pub const MAX_HEADLINE_TITLE_CHARS: usize = 140;
 /// The thinking log is trimmed once it grows past this many bytes.
 pub const MAX_THOUGHT_LOG_BYTES: u64 = 20 * 1024 * 1024;
 /// The thinking log is trimmed back down to this many bytes.
@@ -145,6 +149,20 @@ pub const EXTREME_FEAR: f64 = 15.0;
 pub const CROWDED_FUNDING_BPS: f64 = 5.0;
 /// Headlines this bearish trim sizing.
 pub const BEARISH_NEWS_SCORE: f64 = -0.5;
+/// Sizing is never scaled above this, however clean the wire reads.
+pub const MAX_FACTOR_MULTIPLIER: f64 = 1.25;
+/// A perp premium this wide means contango crowding, so the size is trimmed.
+pub const CROWDED_BASIS_BPS: f64 = 25.0;
+/// Funding this negative means shorts are paying longs: a squeeze setup, so the size grows.
+pub const SQUEEZE_FUNDING_BPS: f64 = -3.0;
+/// Headlines this bullish confirm a long, so the size grows.
+pub const BULLISH_NEWS_SCORE: f64 = 0.50;
+/// Fear is only a contrarian tailwind when the wire is not also bearish past this score.
+pub const CONTRARIAN_NEWS_FLOOR: f64 = -0.25;
+/// An order book this lopsided (either side) is read as evidence; positive is bid-heavy.
+pub const BOOK_IMBALANCE_THRESHOLD: f64 = 0.40;
+/// A day that has already moved this much is treated as extended, so the size is trimmed.
+pub const EXTENDED_MOVE_24H_PCT: f64 = 6.0;
 /// A day narrower than this cannot clear Bitvavo's round trip.
 pub const MIN_DAILY_ATR_PCT: f64 = 1.50;
 /// The Chandelier trail multiple the convex breakout rule stops on.
@@ -417,6 +435,20 @@ pub struct StrategyVote {
     pub edge_verdict: Option<String>,
 }
 
+/// One headline the engine kept from the wire, trimmed to what the thinking record needs.
+///
+/// It carries only the fields the paper engine reads back — the title, where it ran, how the
+/// lexicon scored it and which high-impact terms it hit — so a state file stays small and a
+/// headline that changes shape in `signals_ext` cannot break an older state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HeadlineDigest {
+    pub title: String,
+    pub source: String,
+    pub score: f64,
+    #[serde(default)]
+    pub risk_hits: Vec<String>,
+}
+
 /// One market's complete reading: what was seen, what was judged, what was done.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MarketThought {
@@ -438,6 +470,31 @@ pub struct MarketThought {
     pub factor_size_mult: f64,
     pub factor_notes: Vec<String>,
     pub contrarian_note: Option<String>,
+    /// The wire headlines that drove the score, top [`MAX_THOUGHT_HEADLINES`] by relevance.
+    #[serde(default)]
+    pub top_headlines: Vec<HeadlineDigest>,
+    /// `(bid_size - ask_size) / (bid_size + ask_size)`: positive is bid-heavy.
+    #[serde(default)]
+    pub book_imbalance: Option<f64>,
+    #[serde(default)]
+    pub change_24h_pct: Option<f64>,
+    #[serde(default)]
+    pub volume_24h_quote: Option<f64>,
+    /// The perp's premium to its spot index, in basis points.
+    #[serde(default)]
+    pub basis_bps: Option<f64>,
+    /// Today's fear-and-greed minus the oldest of the seven, in index points.
+    #[serde(default)]
+    pub sentiment_delta_7d: Option<f64>,
+    /// The composite directional reading in `-1.0..=1.0`.
+    #[serde(default)]
+    pub external_score: f64,
+    /// Share of the four external feeds that answered, in `0.0..=1.0`.
+    #[serde(default)]
+    pub external_confidence: f64,
+    /// The regime the scenario engine recommends: `neutral`, `vol_spike` or `news_shock`.
+    #[serde(default)]
+    pub recommended_regime: String,
     pub fee_gate: String,
     /// The sleeve's weighted gross round-trip edge, in basis points.
     pub weighted_gross_edge_bps: f64,
@@ -716,6 +773,11 @@ impl FactorAdjustment {
 
 /// Scale the size by what the wire said. Every reading is optional: a feed that did
 /// not answer leaves its term out rather than guessing at it.
+///
+/// This is the original one-way throttle (it never grows the size past `1.0`). The live
+/// engine now sizes through [`factor_adjustment_full`], which reads the whole context and
+/// scales both ways; this signature is kept for its callers and its tests.
+#[allow(dead_code)]
 pub fn factor_adjustment(
     event_risk: EventRisk,
     sentiment_value: Option<f64>,
@@ -767,6 +829,218 @@ pub fn factor_adjustment(
     out
 }
 
+/// Every external reading the symmetric factor sizing needs, gathered from a live context.
+///
+/// Only the four fields the legacy throttle knew about (`event_risk`, `sentiment_value`,
+/// `funding_rate_bps`, `news_score`) have an eager value; the rest arrive as `Option`s so a
+/// feed that did not answer leaves its term out of the sizing rather than guessing at it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FactorInputs {
+    pub event_risk: EventRisk,
+    pub sentiment_value: Option<f64>,
+    pub funding_rate_bps: f64,
+    pub news_score: f64,
+    pub basis_bps: Option<f64>,
+    pub book_imbalance: Option<f64>,
+    pub change_24h_pct: Option<f64>,
+    pub recommended_regime: Option<&'static str>,
+}
+
+impl Default for FactorInputs {
+    fn default() -> Self {
+        Self {
+            event_risk: EventRisk::Low,
+            sentiment_value: None,
+            funding_rate_bps: 0.0,
+            news_score: 0.0,
+            basis_bps: None,
+            book_imbalance: None,
+            change_24h_pct: None,
+            recommended_regime: None,
+        }
+    }
+}
+
+/// Scale the size symmetrically from every external reading, inside a strict band.
+///
+/// Downside, crowding and shock readings trim; a fearful, squeeze or confirmatory wire grows
+/// the size, but a tailwind is only ever taken when the event risk is [`EventRisk::Low`] —
+/// fear is not a reason to lean into a market the wire says is about to move on an event.
+/// Every reading is finite-guarded and an absent one is skipped, so a feed that did not answer
+/// leaves its term out. The multiplier is finally clamped to
+/// `[MIN_FACTOR_MULTIPLIER, MAX_FACTOR_MULTIPLIER]`: whatever the whole wire says, it can move
+/// the size at most a quarter down or a quarter up.
+pub fn factor_adjustment_full(inputs: &FactorInputs) -> FactorAdjustment {
+    let mut out = FactorAdjustment::plain();
+    let low_risk = inputs.event_risk == EventRisk::Low;
+
+    // -- downside, crowding and shock throttles --------------------------------
+    match inputs.event_risk {
+        EventRisk::High => {
+            out.multiplier *= 0.50;
+            out.notes
+                .push("high event risk on the wire halves the size".to_string());
+        }
+        EventRisk::Elevated => {
+            out.multiplier *= 0.75;
+            out.notes.push(
+                "elevated event risk on the wire trims the size to three quarters".to_string(),
+            );
+        }
+        EventRisk::Low => {}
+    }
+    if let Some(value) = inputs.sentiment_value.filter(|value| value.is_finite()) {
+        if value >= EXTREME_GREED {
+            out.multiplier *= 0.75;
+            out.notes.push(format!(
+                "fear and greed at {value:.0} is extreme greed, so the size is trimmed"
+            ));
+        }
+    }
+    if inputs.funding_rate_bps.is_finite() && inputs.funding_rate_bps > CROWDED_FUNDING_BPS {
+        out.multiplier *= 0.80;
+        out.notes.push(format!(
+            "perp funding is +{:.1} bps, which is crowded long: the size is trimmed",
+            inputs.funding_rate_bps
+        ));
+    }
+    if let Some(basis) = inputs.basis_bps.filter(|value| value.is_finite()) {
+        if basis >= CROWDED_BASIS_BPS {
+            out.multiplier *= 0.85;
+            out.notes.push(format!(
+                "the perp trades {basis:+.1} bps over its index, which is contango crowding: the \
+                 size is trimmed"
+            ));
+        }
+    }
+    if inputs.news_score.is_finite() && inputs.news_score <= BEARISH_NEWS_SCORE {
+        out.multiplier *= 0.80;
+        out.notes.push(format!(
+            "headlines score {:+.2}, which is bearish: the size is trimmed",
+            inputs.news_score
+        ));
+    }
+    if let Some(imbalance) = inputs.book_imbalance.filter(|value| value.is_finite()) {
+        if imbalance <= -BOOK_IMBALANCE_THRESHOLD {
+            out.multiplier *= 0.90;
+            out.notes.push(format!(
+                "the book is ask-heavy at {imbalance:+.2}, an imbalance wall: the size is trimmed"
+            ));
+        }
+    }
+    // A volatility-spike regime and an already-extended day are the same warning twice, so the
+    // penalty is applied once however many of the two fire.
+    let regime_spike = inputs.recommended_regime == Some("vol_spike");
+    let extended = inputs
+        .change_24h_pct
+        .filter(|value| value.is_finite())
+        .is_some_and(|value| value.abs() >= EXTENDED_MOVE_24H_PCT);
+    if regime_spike || extended {
+        out.multiplier *= 0.85;
+        if regime_spike && extended {
+            out.notes.push(
+                "the wire reads a volatility spike and the day has already moved: the size is \
+                 trimmed"
+                    .to_string(),
+            );
+        } else if regime_spike {
+            out.notes.push(
+                "the wire recommends a volatility-spike regime, so the size is trimmed".to_string(),
+            );
+        } else {
+            out.notes.push(format!(
+                "the day has already moved {:+.2}%, which is extended: the size is trimmed",
+                inputs.change_24h_pct.unwrap_or(0.0)
+            ));
+        }
+    }
+
+    // -- bounded contrarian / confirmation tailwinds (low event risk only) -----
+    if let Some(value) = inputs.sentiment_value.filter(|value| value.is_finite()) {
+        if value <= EXTREME_FEAR {
+            out.contrarian_note = Some(format!(
+                "fear and greed at {value:.0} is extreme fear: capitulation is extreme, so only \
+                 a confirmed rule exit sells and noise does not"
+            ));
+            if low_risk
+                && inputs.news_score.is_finite()
+                && inputs.news_score > CONTRARIAN_NEWS_FLOOR
+            {
+                out.multiplier *= 1.10;
+                out.notes.push(format!(
+                    "fear and greed at {value:.0} with a clean wire is a contrarian tailwind, so \
+                     the size grows"
+                ));
+            }
+        }
+    }
+    if low_risk
+        && inputs.funding_rate_bps.is_finite()
+        && inputs.funding_rate_bps <= SQUEEZE_FUNDING_BPS
+    {
+        out.multiplier *= 1.10;
+        out.notes.push(format!(
+            "perp funding is {:+.1} bps, so shorts are paying longs: a squeeze tailwind, the size \
+             grows",
+            inputs.funding_rate_bps
+        ));
+    }
+    if low_risk && inputs.news_score.is_finite() && inputs.news_score >= BULLISH_NEWS_SCORE {
+        out.multiplier *= 1.10;
+        out.notes.push(format!(
+            "headlines score {:+.2}, which is bullish: a confirming wire grows the size",
+            inputs.news_score
+        ));
+    }
+    if let Some(imbalance) = inputs.book_imbalance.filter(|value| value.is_finite()) {
+        if low_risk && imbalance >= BOOK_IMBALANCE_THRESHOLD {
+            out.multiplier *= 1.05;
+            out.notes.push(format!(
+                "the book is bid-heavy at {imbalance:+.2}, which supports the size, so it grows"
+            ));
+        }
+    }
+
+    out.multiplier = out
+        .multiplier
+        .clamp(MIN_FACTOR_MULTIPLIER, MAX_FACTOR_MULTIPLIER);
+    out
+}
+
+/// Trim a headline title to at most [`MAX_HEADLINE_TITLE_CHARS`] characters, cutting cleanly
+/// on a UTF-8 char boundary and marking the cut with an ellipsis.
+fn truncate_title(text: &str) -> String {
+    if text.chars().count() <= MAX_HEADLINE_TITLE_CHARS {
+        return text.to_string();
+    }
+    // Keep three characters for the trailing "...", then slice at the char boundary.
+    let cut = text
+        .char_indices()
+        .nth(MAX_HEADLINE_TITLE_CHARS - 3)
+        .map(|(byte, _)| byte)
+        .unwrap_or(text.len());
+    format!("{}...", &text[..cut])
+}
+
+/// The top [`MAX_THOUGHT_HEADLINES`] wire headlines, digested for the thinking record.
+fn extract_headlines(context: Option<&ExternalContext>) -> Vec<HeadlineDigest> {
+    let Some(context) = context else {
+        return Vec::new();
+    };
+    context
+        .news
+        .headlines
+        .iter()
+        .take(MAX_THOUGHT_HEADLINES)
+        .map(|headline| HeadlineDigest {
+            title: truncate_title(&headline.title),
+            source: headline.source.clone(),
+            score: headline.score,
+            risk_hits: headline.risk_hits.clone(),
+        })
+        .collect()
+}
+
 /// The factor adjustment read off a live context, or left unscaled when none answered.
 pub fn factor_from_context(context: Option<&ExternalContext>) -> FactorAdjustment {
     let Some(context) = context else {
@@ -775,12 +1049,16 @@ pub fn factor_from_context(context: Option<&ExternalContext>) -> FactorAdjustmen
             .push("no live context answered, so sizing is left unscaled".to_string());
         return out;
     };
-    factor_adjustment(
-        context.news.event_risk,
-        context.sentiment.value,
-        context.funding.funding_rate_bps,
-        context.news.news_score,
-    )
+    factor_adjustment_full(&FactorInputs {
+        event_risk: context.news.event_risk,
+        sentiment_value: context.sentiment.value,
+        funding_rate_bps: context.funding.funding_rate_bps,
+        news_score: context.news.news_score,
+        basis_bps: context.funding.basis_bps,
+        book_imbalance: context.venue.book_imbalance,
+        change_24h_pct: context.venue.change_24h_pct,
+        recommended_regime: Some(context.recommended_regime),
+    })
 }
 
 /// Whether the sleeve's historical edge clears what a live round trip really costs.
@@ -824,8 +1102,14 @@ pub fn plan_exposure(
     current_notional_eur: f64,
 ) -> ExposurePlan {
     let share = (1.0 / market_count.max(1) as f64).min(MAX_MARKET_SHARE);
+    // A market's ceiling is its share of the equity, whatever the factor: even at full
+    // conviction and the largest allowed multiplier one market never holds more than
+    // MAX_MARKET_SHARE of the book.
+    let market_ceiling_eur = equity_eur * share;
     let gross_target_eur = if long_weight.is_finite() && equity_eur.is_finite() {
-        (equity_eur * share * long_weight.max(0.0) * factor.max(0.0)).max(0.0)
+        (equity_eur * share * long_weight.max(0.0) * factor.max(0.0))
+            .min(market_ceiling_eur)
+            .max(0.0)
     } else {
         0.0
     };
@@ -1490,6 +1774,38 @@ fn judge_market(
     let book = quote(item.context.as_ref(), item.last_close().unwrap_or(0.0));
     let live_round_trip_bps = book.round_trip_bps(state.fee_bps, state.slippage_bps);
 
+    // Everything the wider context carries, read once so both this market's records — the
+    // degraded one and the full one — carry the same view of the wire. Non-finite readings are
+    // dropped to `None`, so a feed that answered badly is not mistaken for evidence.
+    let ctx = item.context.as_ref();
+    let top_headlines = extract_headlines(ctx);
+    let book_imbalance = ctx
+        .and_then(|context| context.venue.book_imbalance)
+        .filter(|value| value.is_finite());
+    let change_24h_pct = ctx
+        .and_then(|context| context.venue.change_24h_pct)
+        .filter(|value| value.is_finite());
+    let volume_24h_quote = ctx
+        .and_then(|context| context.venue.volume_24h_quote)
+        .filter(|value| value.is_finite());
+    let basis_bps = ctx
+        .and_then(|context| context.funding.basis_bps)
+        .filter(|value| value.is_finite());
+    let sentiment_delta_7d = ctx
+        .and_then(|context| context.sentiment.delta_7d)
+        .filter(|value| value.is_finite());
+    let external_score = ctx
+        .map(|context| context.external_score)
+        .filter(|value| value.is_finite())
+        .unwrap_or(0.0);
+    let external_confidence = ctx
+        .map(|context| context.confidence)
+        .filter(|value| value.is_finite())
+        .unwrap_or(0.0);
+    let recommended_regime = ctx
+        .map(|context| context.recommended_regime.to_string())
+        .unwrap_or_default();
+
     // Degraded-data guard: if no bars or no valid positive price exist, preserve any
     // open position rather than running empty strategies or filling at price 0.
     if item.bars.is_empty() || !book.is_valid() {
@@ -1540,6 +1856,15 @@ fn judge_market(
             factor_size_mult: 1.0,
             factor_notes: Vec::new(),
             contrarian_note: None,
+            top_headlines,
+            book_imbalance,
+            change_24h_pct,
+            volume_24h_quote,
+            basis_bps,
+            sentiment_delta_7d,
+            external_score,
+            external_confidence,
+            recommended_regime,
             fee_gate: "blocked".to_string(),
             weighted_gross_edge_bps: 0.0,
             long_weight: 0.0,
@@ -1811,29 +2136,48 @@ fn judge_market(
          in ({:.1} fee + {:.1} slippage, both sides, plus the spread)",
         prefix, book.mid, book.spread_bps, live_round_trip_bps, state.fee_bps, state.slippage_bps
     ));
-    if let Some(sentiment) = sentiment_value {
-        thinking.push(format!(
-            "{} the wire says fear and greed {:.0} ({}), perp funding {:+.1} bps and headlines \
-             {:+.2} with {} event risk",
-            prefix,
-            sentiment,
-            item.context
-                .as_ref()
-                .and_then(|context| context.sentiment.classification.clone())
-                .unwrap_or_else(|| "unranked".to_string()),
-            item.context
-                .as_ref()
-                .map(|context| context.funding.funding_rate_bps)
-                .unwrap_or(0.0),
-            item.context
-                .as_ref()
-                .map(|context| context.news.news_score)
-                .unwrap_or(0.0),
-            item.context
-                .as_ref()
-                .map(|context| context.news.event_risk.to_string())
-                .unwrap_or_else(|| "low".to_string())
+    if let Some(context) = ctx {
+        let mut wire = match sentiment_value {
+            Some(sentiment) => format!(
+                "{} the wire says fear and greed {:.0} ({})",
+                prefix,
+                sentiment,
+                context
+                    .sentiment
+                    .classification
+                    .clone()
+                    .unwrap_or_else(|| "unranked".to_string())
+            ),
+            None => format!("{prefix} the wire says"),
+        };
+        wire.push_str(&format!(
+            ", perp funding {:+.1} bps and headlines {:+.2} with {} event risk",
+            context.funding.funding_rate_bps, context.news.news_score, context.news.event_risk
         ));
+        if let Some(basis) = basis_bps {
+            wire.push_str(&format!(", basis {basis:+.1} bps"));
+        }
+        if let Some(imbalance) = book_imbalance {
+            wire.push_str(&format!(", book imbalance {imbalance:+.2}"));
+        }
+        if let Some(change) = change_24h_pct {
+            wire.push_str(&format!(", day move {change:+.2}%"));
+        }
+        if let Some(delta) = sentiment_delta_7d {
+            wire.push_str(&format!(", sentiment 7d {delta:+.0}"));
+        }
+        if !recommended_regime.is_empty() {
+            wire.push_str(&format!(", regime {recommended_regime}"));
+        }
+        wire.push_str(&format!(", factor {:.2}x", factor.multiplier));
+        thinking.push(wire);
+        // Record what the news was, so a reader can see which headlines drove the score.
+        for headline in top_headlines.iter().take(2) {
+            thinking.push(format!(
+                "{prefix}   wire headline ({}, {:+.2}): {}",
+                headline.source, headline.score, headline.title
+            ));
+        }
     }
     for note in &factor.notes {
         thinking.push(format!("{prefix} sizing: {note}"));
@@ -1917,6 +2261,15 @@ fn judge_market(
         factor_size_mult: factor.multiplier,
         factor_notes: factor.notes.clone(),
         contrarian_note: factor.contrarian_note.clone(),
+        top_headlines,
+        book_imbalance,
+        change_24h_pct,
+        volume_24h_quote,
+        basis_bps,
+        sentiment_delta_7d,
+        external_score,
+        external_confidence,
+        recommended_regime,
         fee_gate: gate.to_string(),
         weighted_gross_edge_bps,
         long_weight,
@@ -3310,6 +3663,276 @@ mod tests {
             silent.multiplier, 1.0,
             "a feed that did not answer leaves the size alone"
         );
+    }
+
+    #[test]
+    fn fear_is_only_a_tailwind_when_the_event_risk_is_low() {
+        // Extreme fear with a clean wire and low event risk is a bounded contrarian buy.
+        let clean = factor_adjustment_full(&FactorInputs {
+            event_risk: EventRisk::Low,
+            sentiment_value: Some(10.0),
+            news_score: -0.20,
+            ..Default::default()
+        });
+        assert!(
+            (clean.multiplier - 1.10).abs() < 1e-12,
+            "fear with a clean wire grows the size: {}",
+            clean.multiplier
+        );
+        assert!(clean.contrarian_note.is_some());
+
+        // The very same fear under high event risk is only a caution: the half-size stands and
+        // the fear adds nothing, because leaning into a market the wire says is about to move on
+        // an event is exactly what the tailwind must never do.
+        let risky = factor_adjustment_full(&FactorInputs {
+            event_risk: EventRisk::High,
+            sentiment_value: Some(10.0),
+            news_score: -0.20,
+            ..Default::default()
+        });
+        assert!(
+            (risky.multiplier - 0.50).abs() < 1e-12,
+            "high event risk halves the size and the fear adds nothing: {}",
+            risky.multiplier
+        );
+        assert!(
+            risky.contrarian_note.is_some(),
+            "the contrarian caution is set whatever the event risk"
+        );
+    }
+
+    #[test]
+    fn a_fully_clean_wire_clamps_at_the_maximum_size() {
+        // Fear tailwind, squeeze funding, a bullish wire and a bid-heavy book all fire at once.
+        let squeeze = factor_adjustment_full(&FactorInputs {
+            event_risk: EventRisk::Low,
+            sentiment_value: Some(10.0),
+            funding_rate_bps: -5.0,
+            news_score: 0.60,
+            basis_bps: None,
+            book_imbalance: Some(0.50),
+            change_24h_pct: None,
+            recommended_regime: Some("neutral"),
+        });
+        assert!(
+            (squeeze.multiplier - MAX_FACTOR_MULTIPLIER).abs() < 1e-12,
+            "tailwinds together are capped, not multiplied without limit: {}",
+            squeeze.multiplier
+        );
+        assert!(squeeze.contrarian_note.is_some());
+    }
+
+    #[test]
+    fn a_frothy_and_extended_market_is_trimmed_once_not_twice() {
+        let both = factor_adjustment_full(&FactorInputs {
+            event_risk: EventRisk::Low,
+            sentiment_value: Some(50.0),
+            funding_rate_bps: 0.0,
+            news_score: 0.0,
+            basis_bps: Some(30.0),
+            book_imbalance: Some(-0.50),
+            change_24h_pct: Some(7.0),
+            recommended_regime: Some("vol_spike"),
+        });
+        let expected = 0.85 * 0.90 * 0.85; // frothy basis, ask wall, and ONE spike penalty
+        assert!(
+            (both.multiplier - expected).abs() < 1e-12,
+            "the volatility warning is counted once: {} against {expected}",
+            both.multiplier
+        );
+        assert_eq!(both.notes.len(), 3, "{:?}", both.notes);
+
+        // Removing the regime still trims for the extended day, by exactly the same amount.
+        let change_only = factor_adjustment_full(&FactorInputs {
+            event_risk: EventRisk::Low,
+            sentiment_value: Some(50.0),
+            funding_rate_bps: 0.0,
+            news_score: 0.0,
+            basis_bps: Some(30.0),
+            book_imbalance: Some(-0.50),
+            change_24h_pct: Some(7.0),
+            recommended_regime: Some("neutral"),
+        });
+        assert!(
+            (change_only.multiplier - both.multiplier).abs() < 1e-12,
+            "the regime and the day move are one warning, so dropping the regime changes nothing"
+        );
+
+        // And trimming for the regime alone, with no extended day, is the same penalty again.
+        let regime_only = factor_adjustment_full(&FactorInputs {
+            event_risk: EventRisk::Low,
+            sentiment_value: Some(50.0),
+            funding_rate_bps: 0.0,
+            news_score: 0.0,
+            basis_bps: Some(30.0),
+            book_imbalance: Some(-0.50),
+            change_24h_pct: None,
+            recommended_regime: Some("vol_spike"),
+        });
+        assert!(
+            (regime_only.multiplier - both.multiplier).abs() < 1e-12,
+            "the spike regime alone still trims once"
+        );
+    }
+
+    #[test]
+    fn a_market_never_holds_more_than_its_share_even_at_full_factor() {
+        // Full conviction and the largest allowed multiplier still cannot exceed MAX_MARKET_SHARE.
+        let capped = plan_exposure(1.0, MAX_FACTOR_MULTIPLIER, "clear", 1_000.0, 2, 0.0);
+        assert!(
+            (capped.gross_target_eur - 500.0).abs() < 1e-9,
+            "the gross target is capped at half the equity: {}",
+            capped.gross_target_eur
+        );
+        assert!(
+            (capped.target_eur - 500.0).abs() < 1e-9,
+            "and so is the live target: {}",
+            capped.target_eur
+        );
+        assert!(capped.max_market_share <= MAX_MARKET_SHARE + 1e-12);
+
+        // Standing aside for too little conviction beats any factor.
+        let timid = plan_exposure(0.10, MAX_FACTOR_MULTIPLIER, "clear", 1_000.0, 2, 300.0);
+        assert_eq!(
+            timid.target_eur, 0.0,
+            "a conviction below the floor stands aside even at 1.25x"
+        );
+    }
+
+    #[test]
+    fn headlines_are_kept_to_the_top_three_and_truncated_on_a_char_boundary() {
+        let mut ctx = test_context(100.0, 2.0, 50.0, 0.0, 0.0, EventRisk::Low);
+        // A title far longer than the cap, built from multi-byte characters so a naive byte
+        // cut would split a glyph or panic.
+        let long_title = "é".repeat(200);
+        let mut headlines = vec![scored_headline(&long_title, "utf8.com", -0.30, &["hack"])];
+        headlines.extend((0..4).map(|index| {
+            scored_headline(
+                &format!("Headline {index}"),
+                &format!("src{index}.com"),
+                0.1 * index as f64,
+                &[],
+            )
+        }));
+        ctx.news.headlines = headlines;
+
+        let digests = extract_headlines(Some(&ctx));
+        assert_eq!(
+            digests.len(),
+            MAX_THOUGHT_HEADLINES,
+            "only the top three survive"
+        );
+        assert_eq!(
+            digests[0].title.chars().count(),
+            MAX_HEADLINE_TITLE_CHARS,
+            "the long title is cut to exactly the cap on a char boundary"
+        );
+        assert!(digests[0].title.ends_with("..."));
+        assert!(
+            digests[0].title.chars().all(|c| c == 'é' || c == '.'),
+            "the cut never splits a multi-byte glyph"
+        );
+        assert_eq!(digests[0].source, "utf8.com");
+        assert_eq!(digests[0].risk_hits, vec!["hack".to_string()]);
+        assert_eq!(digests[1].title, "Headline 0");
+
+        // A short title is left exactly as it was.
+        assert_eq!(truncate_title("short"), "short");
+        assert_eq!(truncate_title(""), "");
+    }
+
+    #[test]
+    fn market_thought_reads_an_older_state_without_the_new_fields() {
+        let at = now();
+        let bars = fixture_bars(
+            "BTCEUR_4H",
+            600,
+            at - chrono::Duration::hours(2400),
+            chrono::Duration::hours(4),
+            7,
+        );
+        let mut ctx = test_context(100.0, 2.0, 50.0, 0.0, 0.0, EventRisk::Low);
+        ctx.news.headlines = vec![
+            scored_headline("Bitcoin ETF inflow approval", "coindesk.com", 0.5, &[]),
+            scored_headline(
+                "Exchange hack drains reserves",
+                "cointelegraph.com",
+                -0.5,
+                &["hack"],
+            ),
+        ];
+        let evidence = vec![MarketEvidence {
+            market: "BTC-EUR".to_string(),
+            symbol: "BTCEUR_4H".to_string(),
+            bars,
+            context: Some(ctx),
+            notes: Vec::new(),
+        }];
+        let mut state = PaperAutoState::fresh(
+            1_000.0,
+            DEFAULT_FEE_BPS,
+            DEFAULT_SLIPPAGE_BPS,
+            DEFAULT_EXPLORATION_TEMP,
+            at,
+        );
+        let report = run_cycle(&mut state, &evidence, 1, at, 11).expect("the cycle runs");
+        let thought = &report.thought.markets[0];
+
+        // The live reading carries the wider context through.
+        assert_eq!(thought.top_headlines.len(), 2);
+        assert_eq!(thought.top_headlines[0].source, "coindesk.com");
+        assert_eq!(thought.recommended_regime, "neutral");
+        assert!((thought.external_confidence - 1.0).abs() < 1e-12);
+        assert_eq!(thought.book_imbalance, Some(0.0));
+
+        // An older state that predates these fields still deserializes: every new field takes
+        // its default rather than refusing to read.
+        let mut value = serde_json::to_value(thought).expect("the thought serialises");
+        for key in [
+            "top_headlines",
+            "book_imbalance",
+            "change_24h_pct",
+            "volume_24h_quote",
+            "basis_bps",
+            "sentiment_delta_7d",
+            "external_score",
+            "external_confidence",
+            "recommended_regime",
+        ] {
+            value.as_object_mut().expect("an object").remove(key);
+        }
+        let older: MarketThought =
+            serde_json::from_value(value).expect("an older thought without the new fields reads");
+        assert!(older.top_headlines.is_empty());
+        assert_eq!(older.book_imbalance, None);
+        assert_eq!(older.change_24h_pct, None);
+        assert_eq!(older.volume_24h_quote, None);
+        assert_eq!(older.basis_bps, None);
+        assert_eq!(older.sentiment_delta_7d, None);
+        assert_eq!(older.external_score, 0.0);
+        assert_eq!(older.external_confidence, 0.0);
+        assert_eq!(older.recommended_regime, "");
+    }
+
+    /// A headline for the thinking record's extraction tests.
+    fn scored_headline(
+        title: &str,
+        source: &str,
+        score: f64,
+        risk_hits: &[&str],
+    ) -> crate::signals_ext::ScoredHeadline {
+        use crate::signals_ext::ScoredHeadline;
+        ScoredHeadline {
+            title: title.to_string(),
+            link: format!("https://{source}/story"),
+            source: source.to_string(),
+            published_at: None,
+            relevance: 2.0,
+            bullish_hits: Vec::new(),
+            bearish_hits: Vec::new(),
+            risk_hits: risk_hits.iter().map(|term| term.to_string()).collect(),
+            score,
+        }
     }
 
     #[test]
